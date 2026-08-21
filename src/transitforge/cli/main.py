@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+import json
+from pathlib import Path
+from typing import Optional
+
+import matplotlib.pyplot as plt
+import typer
+
+import yaml
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from transitforge.data.dataset_config import load_dataset_config
+from transitforge.data.dataset_manifest import DatasetManifest
+from transitforge.data.download import DownloadError, NoDataFoundError, download_light_curve
+from transitforge.data.prepare import prepare_dataset
+from transitforge.data.splits import SplitName, SplitRatios
+from transitforge.detectors.baseline.bls import BLSDetector
+from transitforge.evaluation.baseline_benchmark import (
+    StarBenchmarkOutcome,
+    compute_throughput,
+    recall_by_case,
+    run_baseline_benchmark,
+)
+from transitforge.evaluation.benchmark import DEFAULT_CASES, run_benchmark
+from transitforge.evaluation.recovery import classify_recovery
+from transitforge.evolution.budgets import load_budgets
+from transitforge.evolution.funnel import load_funnel_config
+from transitforge.evolution.loop import run_evolution
+from transitforge.evolution.store import EvolutionStore
+from transitforge.injection.inject import InjectionParams, inject_transit
+from transitforge.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
+from transitforge.preprocessing.clean import clean_light_curve
+from transitforge.utils.timing import Timer
+
+app = typer.Typer(help="TransitForge: LLM-driven exoplanet transit detector discovery.")
+
+
+@app.command()
+def demo(
+    tic_id: str = typer.Option("261136679", help="TIC ID for the target star (default: Pi Mensae)"),
+    sector: int = typer.Option(1, help="TESS sector to use"),
+    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
+    output_dir: Path = typer.Option(Path("output/demo"), help="Where to write plots"),
+    seed: int = typer.Option(42, help="Injection seed"),
+) -> None:
+    """Download real TESS data, inject a synthetic transit, run BLS, report
+    recovery, run a small injection/recovery benchmark, and print timing
+    stats."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with Timer() as timer:
+        typer.echo(f"Downloading TIC {tic_id} sector {sector} ...")
+        try:
+            lc, entry = download_light_curve(tic_id, cache_dir, sector=sector)
+        except (NoDataFoundError, DownloadError) as exc:
+            typer.echo(f"Failed to fetch light curve: {exc}", err=True)
+            raise typer.Exit(code=1) from None
+
+        typer.echo(f"Downloaded and cached: {entry.local_path}")
+
+        typer.echo("Cleaning light curve ...")
+        time, flux, flux_err, report = clean_light_curve(lc)
+        typer.echo(
+            f"  {report.n_points_in} -> {report.n_points_out} points "
+            f"(nan/quality removed={report.n_nan_removed}, sigma-clipped={report.n_sigma_clipped})"
+        )
+
+        base_params = InjectionParams(
+            period_days=3.5,
+            rp_rs=0.1,
+            t0_btjd=float(time[0]) + 0.5,
+            inclination_deg=89.0,
+            a_rs=10.0,
+            seed=seed,
+        )
+        typer.echo(f"Injecting synthetic transit: {base_params}")
+        injected_flux = inject_transit(time, flux, base_params)
+
+        plot_path = output_dir / "before_after_injection.png"
+        _plot_before_after(time, flux, injected_flux, plot_path)
+        typer.echo(f"Saved before/after plot: {plot_path}")
+
+        typer.echo("Running BLS baseline detector ...")
+        detector = BLSDetector()
+        result = detector.detect(time, injected_flux, flux_err)
+
+        top = result.candidates[0] if result.candidates else None
+        if top is None:
+            typer.echo("No candidates found.")
+        else:
+            status = classify_recovery(base_params.period_days, top.period_days)
+            typer.echo(
+                f"True period: {base_params.period_days:.4f} d | "
+                f"Recovered: {top.period_days:.4f} d | status={status.value} | "
+                f"score={top.score:.3f}"
+            )
+            typer.echo("Top candidates:")
+            for c in result.candidates:
+                typer.echo(
+                    f"  rank={c.rank} period={c.period_days:.4f}d "
+                    f"epoch={c.epoch_btjd:.4f} duration={c.duration_days:.4f}d "
+                    f"depth={c.depth_ppm:.1f}ppm score={c.score:.3f}"
+                )
+
+        typer.echo("Running injection/recovery benchmark ...")
+        bench_df = run_benchmark(time, flux, flux_err, base_params, detector)
+        typer.echo(bench_df.to_string(index=False))
+
+        recoverable = bench_df[bench_df["case"] != "control"]
+        n_recovered = recoverable["status"].isin(["exact", "harmonic"]).sum()
+        typer.echo(f"Recall (exact+harmonic) on non-control cases: {n_recovered}/{len(recoverable)}")
+
+    stats = timer.stats
+    typer.echo(
+        f"Run stats: wall={stats.wall_seconds:.2f}s cpu={stats.cpu_seconds:.2f}s "
+        f"peak_memory={stats.peak_memory_mb:.1f}MB" if stats.peak_memory_mb is not None
+        else f"Run stats: wall={stats.wall_seconds:.2f}s cpu={stats.cpu_seconds:.2f}s peak_memory=unavailable"
+    )
+
+
+@app.command(name="prepare-data")
+def prepare_data(
+    dataset_config: Path = typer.Option(
+        Path("configs/smoke_dataset.yaml"), help="Dataset config YAML"
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
+    output_manifest: Optional[Path] = typer.Option(
+        None, help="Override dataset manifest output path (default: <cache_dir>/datasets/<name>.json)"
+    ),
+    seed: int = typer.Option(42, help="Deterministic seed for split assignment"),
+    dev_ratio: float = typer.Option(0.5, help="Fraction of stars assigned to the dev split"),
+    validation_ratio: float = typer.Option(0.25, help="Fraction assigned to the validation split"),
+    holdout_ratio: float = typer.Option(0.25, help="Fraction assigned to the sealed holdout split"),
+) -> None:
+    """Download/cache every star in a dataset config and assign deterministic
+    dev/validation/holdout splits by TIC ID."""
+    config = load_dataset_config(dataset_config)
+    ratios = SplitRatios(dev=dev_ratio, validation=validation_ratio, holdout=holdout_ratio)
+
+    typer.echo(f"Preparing dataset '{config.name}' ({len(config.stars)} configured stars) ...")
+    manifest = prepare_dataset(config, cache_dir, seed, ratios, config_path=str(dataset_config))
+
+    n_ok = sum(1 for e in manifest.entries if e.status == "ok")
+    n_failed = len(manifest.entries) - n_ok
+    for entry in manifest.entries:
+        if entry.status == "ok":
+            typer.echo(f"  OK     TIC {entry.tic_id} sector={entry.resolved_sector} split={entry.split.value}")
+        else:
+            typer.echo(f"  FAILED TIC {entry.tic_id}: {entry.error}", err=True)
+
+    split_counts = {s.value: 0 for s in SplitName}
+    for entry in manifest.entries:
+        if entry.split is not None:
+            split_counts[entry.split.value] += 1
+    typer.echo(f"Summary: {n_ok} ok, {n_failed} failed. Splits: {split_counts}")
+
+    out_path = output_manifest or (cache_dir / "datasets" / f"{config.name}.json")
+    manifest.save(out_path)
+    typer.echo(f"Wrote dataset manifest: {out_path}")
+
+
+@app.command(name="benchmark-baseline")
+def benchmark_baseline(
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/transitforge/datasets/smoke.json"), help="Manifest produced by prepare-data"
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
+    output_dir: Path = typer.Option(Path("output/benchmark_baseline"), help="Where to write results"),
+    split: list[SplitName] = typer.Option(
+        [SplitName.DEV, SplitName.VALIDATION],
+        "--split",
+        help="Repeatable. Defaults to dev+validation. Holdout requires --allow-holdout.",
+    ),
+    allow_holdout: bool = typer.Option(
+        False, help="Required to include the holdout split (safety gate against accidental leakage)."
+    ),
+    seed: int = typer.Option(42, help="Injection-parameter sampling seed"),
+) -> None:
+    """Run the BLS baseline across a prepared dataset, produce reproducible
+    metrics/plots, and record detector throughput."""
+    if SplitName.HOLDOUT in split and not allow_holdout:
+        typer.echo("Refusing to include the holdout split without --allow-holdout.", err=True)
+        raise typer.Exit(code=1)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    manifest = DatasetManifest.load(dataset_manifest)
+    detector = BLSDetector()
+
+    typer.echo(
+        f"Running baseline benchmark on dataset '{manifest.dataset_name}', "
+        f"splits={[s.value for s in split]} ..."
+    )
+
+    with Timer() as timer:
+        combined_df, outcomes = run_baseline_benchmark(
+            manifest, cache_dir, detector, seed, splits=tuple(split), cases=DEFAULT_CASES
+        )
+    stats = timer.stats
+
+    recall_df = recall_by_case(combined_df)
+    throughput = compute_throughput(outcomes, n_cases=len(DEFAULT_CASES), wall_seconds=stats.wall_seconds)
+
+    typer.echo("Recall by difficulty case:")
+    typer.echo(recall_df.to_string(index=False))
+    typer.echo(
+        f"Stars: {throughput['n_stars_success']} ok, {throughput['n_stars_failed']} failed. "
+        f"Evaluations: {throughput['evaluations']}. "
+        f"Throughput: {throughput['end_to_end_evals_per_hour']:.1f} evals/hr end-to-end, "
+        f"{throughput['detector_only_evals_per_hour']:.1f} evals/hr detector-only."
+    )
+
+    csv_path = output_dir / "benchmark_results.csv"
+    combined_df.to_csv(csv_path, index=False)
+    typer.echo(f"Wrote results: {csv_path}")
+
+    recall_plot_path = output_dir / "recall_by_case.png"
+    _plot_recall_by_case(recall_df, recall_plot_path)
+
+    runtime_plot_path = output_dir / "runtime_distribution.png"
+    _plot_runtime_distribution(outcomes, runtime_plot_path)
+
+    summary = {
+        "dataset_name": manifest.dataset_name,
+        "seed": seed,
+        "splits": [s.value for s in split],
+        "n_stars_success": throughput["n_stars_success"],
+        "n_stars_failed": throughput["n_stars_failed"],
+        "failed_tic_ids": [o.tic_id for o in outcomes if o.error is not None],
+        "recall_by_case": recall_df.to_dict(orient="records"),
+        "throughput": throughput,
+        "wall_seconds": stats.wall_seconds,
+        "cpu_seconds": stats.cpu_seconds,
+        "peak_memory_mb": stats.peak_memory_mb,
+    }
+    summary_path = output_dir / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2))
+    typer.echo(f"Wrote summary: {summary_path}")
+
+
+@app.command(name="evolve")
+def evolve(
+    generations: int = typer.Option(3, help="Number of generations to run"),
+    population: int = typer.Option(3, help="Candidates proposed per generation"),
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/transitforge/datasets/smoke.json"), help="Manifest produced by prepare-data"
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
+    model: str = typer.Option("claude-sonnet-5", help="Anthropic model name"),
+    budgets_config: Path = typer.Option(Path("configs/budgets.yaml"), help="Budget limits YAML"),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"), "--funnel-config", help="Staged funnel config YAML"
+    ),
+    pricing_config: Path = typer.Option(Path("configs/llm_pricing.yaml"), help="LLM pricing YAML"),
+    seed: int = typer.Option(42, help="Injection-parameter sampling seed"),
+    output_dir: Path = typer.Option(Path("output/evolve"), help="Where to write the run summary"),
+) -> None:
+    """Run the autonomous LLM research loop: propose detector variants, sandbox-execute them,
+    benchmark through the staged funnel, and select each generation's champion. Never touches
+    the holdout split. Makes real, billed calls to the Anthropic API."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    budgets = load_budgets(budgets_config)
+    funnel_config = load_funnel_config(funnel_config_path)
+    pricing = yaml.safe_load(pricing_config.read_text())["models"]
+
+    try:
+        llm_provider = AnthropicProvider(model=model, max_output_tokens=budgets.llm_max_output_tokens)
+    except MissingAPIKeyError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+
+    manifest = DatasetManifest.load(dataset_manifest)
+    store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
+    store.init_schema()
+
+    typer.echo(
+        f"Starting evolve: generations={generations} population={population} "
+        f"model={model} dataset='{manifest.dataset_name}'"
+    )
+
+    summary = run_evolution(
+        generations,
+        population,
+        manifest,
+        cache_dir,
+        seed,
+        llm_provider,
+        store,
+        budgets,
+        funnel_config,
+        pricing,
+        on_progress=lambda msg: typer.echo(msg),
+    )
+    store.close()
+
+    typer.echo("\nChampion history:")
+    for record in summary.champion_history:
+        score_str = f"{record.champion_recall_score:.3f}" if record.champion_recall_score is not None else "n/a"
+        typer.echo(
+            f"  gen {record.generation}: champion={record.champion_candidate_id or 'baseline'} "
+            f"recall_score={score_str} promoted={record.promoted} candidates_tried={record.candidates_tried}"
+        )
+    typer.echo(
+        f"\nTotal cost: ${summary.total_cost_usd:.4f} | LLM calls: {summary.total_llm_calls} | "
+        f"stop_reason={summary.stop_reason or 'completed all generations'}"
+    )
+
+    summary_payload = {
+        "generations_run": summary.generations_run,
+        "champion_history": [
+            {
+                "generation": r.generation,
+                "champion_candidate_id": r.champion_candidate_id,
+                "champion_recall_score": r.champion_recall_score,
+                "promoted": r.promoted,
+                "candidates_tried": r.candidates_tried,
+            }
+            for r in summary.champion_history
+        ],
+        "total_cost_usd": summary.total_cost_usd,
+        "total_llm_calls": summary.total_llm_calls,
+        "stop_reason": summary.stop_reason,
+        "final_champion_recall_score": summary.final_champion_recall_score,
+    }
+    summary_path = output_dir / "evolve_summary.json"
+    summary_path.write_text(json.dumps(summary_payload, indent=2))
+    typer.echo(f"Wrote summary: {summary_path}")
+
+
+def _plot_before_after(time, flux_before, flux_after, path: Path) -> None:
+    fig, axes = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
+    axes[0].plot(time, flux_before, ".", markersize=1, color="tab:blue")
+    axes[0].set_title("Before injection")
+    axes[0].set_ylabel("Normalized flux")
+
+    axes[1].plot(time, flux_after, ".", markersize=1, color="tab:orange")
+    axes[1].set_title("After injection")
+    axes[1].set_ylabel("Normalized flux")
+    axes[1].set_xlabel("Time [BTJD]")
+
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def _plot_recall_by_case(recall_df, path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(8, 5))
+    if not recall_df.empty:
+        ax.bar(recall_df["case"], recall_df["recall"], color="tab:blue")
+    ax.set_ylim(0, 1.05)
+    ax.set_ylabel("Recall (exact + harmonic)")
+    ax.set_xlabel("Difficulty case")
+    ax.set_title("BLS baseline recall by difficulty")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def _plot_runtime_distribution(outcomes: list[StarBenchmarkOutcome], path: Path) -> None:
+    runtimes = [o.star_wall_seconds for o in outcomes if o.error is None]
+    fig, ax = plt.subplots(figsize=(8, 5))
+    if runtimes:
+        ax.hist(runtimes, bins=min(len(runtimes), 15), color="tab:orange")
+    ax.set_xlabel("Per-star wall time [s]")
+    ax.set_ylabel("Count")
+    ax.set_title("Per-star benchmark runtime distribution")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+if __name__ == "__main__":
+    app()

@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+from transitforge.sandbox.validate import validate_candidate_source
+
+_VALID_SOURCE = """
+import numpy as np
+from astropy.timeseries import BoxLeastSquares
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class MyDetector:
+    name = "my_detector"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        model = BoxLeastSquares(time, flux, dy=flux_err)
+        period_grid = np.linspace(0.5, 15.0, 100)
+        result = model.power(period_grid, [0.1])
+        idx = int(np.argmax(result.power))
+        candidate = Candidate(
+            period_days=float(result.period[idx]),
+            epoch_btjd=float(result.transit_time[idx]),
+            duration_days=float(result.duration[idx]),
+            depth_ppm=float(result.depth[idx] * 1e6),
+            score=float(result.power[idx]),
+            rank=1,
+        )
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[candidate], runtime_seconds=0.1, metadata={},
+        )
+
+DETECTOR = MyDetector()
+"""
+
+
+def test_valid_candidate_passes():
+    assert validate_candidate_source(_VALID_SOURCE) == []
+
+
+def test_sklearn_collections_functools_imports_allowed():
+    """Regression test: sklearn/collections/functools were missing from the original allowlist
+    for no security reason -- the spec explicitly lists scikit-learn as a dependency and asks
+    for candidates to explore structurally different approaches ('ensemble strategies'), which
+    was impossible without this."""
+    for source in (
+        "from sklearn.gaussian_process import GaussianProcessRegressor\nDETECTOR = None\n",
+        "import collections\nDETECTOR = None\n",
+        "from functools import lru_cache\nDETECTOR = None\n",
+    ):
+        assert validate_candidate_source(source) == []
+
+
+def test_time_import_allowed():
+    """Regression test: a live evolve run found every LLM-generated candidate independently
+    importing `time` (to compute runtime_seconds, as the contract requires and the baseline
+    detector itself does) and getting rejected, because `time` was missing from
+    ALLOWED_IMPORT_ROOTS -- wasting the whole run's LLM budget on stage0 rejections."""
+    violations = validate_candidate_source("import time\nDETECTOR = None\n")
+    assert violations == []
+
+
+def test_rejects_import_os():
+    violations = validate_candidate_source("import os\nDETECTOR = None\n")
+    assert any("os" in v for v in violations)
+
+
+def test_rejects_eval_call():
+    violations = validate_candidate_source("eval('1+1')\nDETECTOR = None\n")
+    assert any("eval" in v for v in violations)
+
+
+def test_rejects_open_call():
+    violations = validate_candidate_source("open('/etc/passwd')\nDETECTOR = None\n")
+    assert any("open" in v for v in violations)
+
+
+def test_rejects_dunder_import_call():
+    violations = validate_candidate_source("__import__('os')\nDETECTOR = None\n")
+    assert any("__import__" in v for v in violations)
+
+
+def test_rejects_subprocess_import():
+    violations = validate_candidate_source("import subprocess\nDETECTOR = None\n")
+    assert any("subprocess" in v for v in violations)
+
+
+def test_rejects_dunder_attribute_access():
+    violations = validate_candidate_source("x = (1).__class__.__mro__\nDETECTOR = None\n")
+    assert any("__mro__" in v for v in violations)
+
+
+def test_bare_class_attribute_is_allowed():
+    """Regression test: a live evolve run found candidate code doing a benign
+    `self.__class__.__name__`-style access getting rejected outright. Bare `.__class__` is
+    harmless -- reaching anything dangerous still requires chaining to a still-forbidden dunder
+    (`.__mro__`, `.__subclasses__`, `.__globals__`, ...), each caught independently."""
+    violations = validate_candidate_source("name = type(self).__class__.__name__\nDETECTOR = None\n")
+    assert violations == []
+
+
+def test_rejects_syntax_error():
+    violations = validate_candidate_source("def broken(:\n")
+    assert violations and "syntax error" in violations[0]

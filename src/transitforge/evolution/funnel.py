@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import pandas as pd
+import yaml
+from pydantic import BaseModel
+
+from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
+from transitforge.data.download import download_light_curve
+from transitforge.data.splits import SplitName
+from transitforge.evaluation.baseline_benchmark import recall_by_case
+from transitforge.evaluation.benchmark import DEFAULT_CASES, BenchmarkCase
+from transitforge.evaluation.recovery import RecoveryStatus, classify_recovery
+from transitforge.injection.inject import inject_transit
+from transitforge.injection.sampling import sample_base_params
+from transitforge.preprocessing.clean import clean_light_curve
+from transitforge.sandbox.runner import run_candidate_in_sandbox
+from transitforge.sandbox.validate import validate_candidate_source
+
+
+class _PreparedStarCache:
+    """In-process cache of cleaned light-curve arrays + sampled injection params, keyed by
+    (tic_id, resolved_sector, seed) -- both `clean_light_curve` and `sample_base_params` are pure
+    functions of those inputs, and the seed is fixed for a whole `evolve` run, so redoing this
+    work for every candidate/generation that touches the same star is pure waste. Downloads are
+    already cached to disk separately (`data/cache.py`'s CacheManifest); this only saves the
+    CPU-bound cleaning/sampling on top of that.
+
+    Deliberately NOT persisted to disk and NOT shared across separate `evolve` invocations (unlike
+    the SQLite store, which intentionally IS shared for dedup/lineage) -- one instance lives for
+    the lifetime of a single `run_evolution()` call. Implemented inline here (not a separate
+    module) so it keeps calling `download_light_curve`/`clean_light_curve`/`sample_base_params` via
+    the exact module-level names `tests/test_funnel.py` already monkeypatches.
+
+    Thread-safe via get-or-compute-UNDER-lock, not just lock-protected dict access -- otherwise
+    concurrent first-touches of the same star (multiple candidates racing at the start of a
+    generation) would duplicate the exact work this cache exists to avoid. Accepted cost: a cold
+    cache briefly serializes unrelated stars too; not worth per-key locking at this scale."""
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, int | None, int], tuple] = {}
+        self._lock = threading.Lock()
+
+    def get_or_prepare(self, entry: DatasetStarEntry, cache_dir: Path, seed: int) -> tuple:
+        key = (entry.tic_id, entry.resolved_sector, seed)
+        with self._lock:
+            if key in self._entries:
+                return self._entries[key]
+            lc, _cache_entry = download_light_curve(entry.tic_id, cache_dir, sector=entry.sector)
+            time_arr, flux_arr, flux_err, _report = clean_light_curve(lc)
+            base_params = sample_base_params(entry.tic_id, time_arr, seed)
+            prepared = (time_arr, flux_arr, flux_err, base_params)
+            self._entries[key] = prepared
+            return prepared
+
+
+class FunnelConfig(BaseModel):
+    stage1_n_dev_stars: int = 3
+    dev_promotion_fraction: float = 0.5
+    min_champion_margin: float = 0.0625
+    per_star_timeout_seconds: float = 20.0
+    # Stage 1 (the smoke test) always has zero crash tolerance -- its explicit purpose (per the
+    # spec) is "detect crashes, reject catastrophically bad detectors" cheaply. Stage 2/3 instead
+    # tolerate individual star/case crashes as isolated failures (scored as not_recovered, same
+    # as a real miss) UNLESS the crash rate for that stage exceeds this fraction, in which case
+    # the candidate is still rejected outright as too unstable to score meaningfully. Originally
+    # every stage had zero tolerance uniformly; a live run found that too strict -- one edge-case
+    # crash on a single star discarded an otherwise-evaluable candidate, unlike how
+    # `benchmark-baseline` treats individual star failures as isolated for the baseline itself.
+    max_crash_fraction: float = 0.5
+    # `control` (the no-injection case) is diagnostic-only -- an FPR signal that never gates
+    # promotion (recall_score_from_recall_by_case never reads it) and has no other consumer. Stage1
+    # (3 stars) and stage2 (the dev-split gate, ~20 stars) both pay for a control evaluation per
+    # star that can never influence whether a candidate advances. `easy` is deliberately NOT
+    # skipped here even though it's also excluded from recall_score -- it feeds
+    # evolution/context.py's monotonicity_warning, which has already caught a real candidate bug
+    # (easy recall lower than moderate) without needing to read source, and most candidates never
+    # reach stage3 (rejected at dev_promotion_fraction below), so disabling it pre-stage3 would
+    # silently remove that bug-catcher for the majority of every run -- not worth it for one fewer
+    # eval per star. Stage3 always runs the full case battery regardless of this dial.
+    skip_control_before_stage3: bool = True
+    # Stage3 (the promotion-driving validation pass) evaluates each star/case against this many
+    # distinct injection realizations instead of just the one ambient `--seed`, so a candidate is
+    # scored against more than a single static answer key. Seeds are derived deterministically as
+    # [seed, seed+1000, ..., seed+1000*(k-1)] -- see run_funnel. Stage1/stage2 stay single-seed
+    # (full rigor only where the promotion number actually comes from -- same reasoning already
+    # applied to skip_control_before_stage3). This reduces, but does not eliminate, the
+    # fixed-answer-key risk: every generation and candidate in one `evolve` invocation still sees
+    # the same fixed seed list, just more than one realization instead of exactly one.
+    stage3_injection_seeds: int = 2
+
+
+def load_funnel_config(path: Path) -> FunnelConfig:
+    return FunnelConfig.model_validate(yaml.safe_load(Path(path).read_text()))
+
+
+@dataclass
+class CandidateFunnelResult:
+    stage_reached: str  # "stage0" | "stage1" | "stage2" | "stage3"
+    passed: bool
+    recall_by_case: dict  # {stage_name: [ {case, n, recall, exact_recall}, ... ]}
+    recall_score: float | None
+    error: str | None
+    runtime_exceeded: bool
+    static_violations: list[str]
+    # Raw (pre-aggregation) stage3 rows -- carries tic_id/seed/case/status per evaluation, needed
+    # by evolution/context.py::paired_significance_test to pair a candidate's stage3 results
+    # against the champion's on identical (tic_id, seed, case) items. None unless stage3 actually
+    # ran (even if it then rejected -- a crash-tolerant reject still has real rows to compare).
+    stage3_raw_rows: list[dict] | None = None
+
+
+def recall_score_from_recall_by_case(recall_df: pd.DataFrame) -> float:
+    """mean(weak_recall, moderate_recall) -- the spec's stated primary objective ("maximize
+    weak-transit recall") while not collapsing on the easy case (easy recall is still recorded,
+    just not part of the promotion score)."""
+    scores = []
+    for case in ("weak", "moderate"):
+        row = recall_df[recall_df["case"] == case]
+        if not row.empty:
+            scores.append(float(row.iloc[0]["recall"]))
+    return sum(scores) / len(scores) if scores else 0.0
+
+
+def _run_stage(
+    candidate_source: str,
+    star_entries: list,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    remaining_budget_seconds: float,
+    star_cache: _PreparedStarCache,
+    crash_tolerant: bool = False,
+    cases: tuple[BenchmarkCase, ...] = DEFAULT_CASES,
+    max_concurrent_evaluations: int = 1,
+    seeds: tuple[int, ...] | None = None,
+) -> tuple[list[dict], float, bool, bool, str | None]:
+    """Returns (rows, elapsed_seconds_added, crashed, runtime_exceeded, crash_error). A star that
+    can't even be downloaded/cleaned is skipped (infra failure, same isolation philosophy as
+    evaluation/baseline_benchmark.py). `crash_error` carries the actual sandbox error/timeout
+    message (not just "crashed") so it's queryable later instead of requiring a manual re-run to
+    diagnose -- a real gap a live run hit.
+
+    When `crash_tolerant=False` (Stage 1, the smoke test -- per the spec, its job is "detect
+    crashes, reject catastrophically bad detectors" cheaply), any single sandbox error/timeout
+    instantly rejects the whole candidate, as before.
+
+    When `crash_tolerant=True` (Stage 2/3), an individual star/case crash is instead scored as
+    `not_recovered` (functionally: the candidate failed to detect that case, which is what a
+    crash means from the benchmark's perspective) and evaluation continues -- unless the crash
+    rate for this stage exceeds `funnel_config.max_crash_fraction`, in which case the candidate
+    is still rejected as too unstable to score meaningfully. A live run found the original
+    uniform zero-tolerance policy too strict: an otherwise-evaluable candidate that hit one
+    edge-case crash on a single star (out of 9-17) was discarded entirely, unlike how individual
+    star failures are treated as isolated for the baseline itself in
+    evaluation/baseline_benchmark.py.
+
+    `max_concurrent_evaluations` (from Budgets.max_concurrent_evaluations_per_candidate, default
+    1 = fully sequential, matching original behavior exactly): star x case evaluations are
+    independent (own tempdir, own subprocess) and are dispatched in batches of this size via a
+    thread pool rather than one at a time. Two precision costs, both bounded by batch size and
+    accepted as real tradeoffs, not bugs: (1) the runtime-budget check happens BETWEEN batches, so
+    overshoot can be up to (batch_size - 1) evaluations' worth of elapsed time instead of at most
+    one; (2) stage1's "reject on first crash" fast-path can run up to (batch_size - 1) extra
+    evaluations before the crash is observed and the stage aborts, instead of exactly one. Row
+    order matches input (star, case) enumeration order regardless of batching --
+    `ThreadPoolExecutor.map` preserves submission order in its results, it just executes them
+    concurrently -- so this is safe for `recall_by_case`'s order-independent pandas groupby either
+    way, but don't rely on ordering.
+
+    `seeds`: defaults to the single ambient `seed` (current behavior, used by stage1/stage2).
+    Stage3 passes multiple seeds (Lever 2 -- see FunnelConfig.stage3_injection_seeds); each
+    (star, case) pair is then evaluated once per seed against a distinct injection realization
+    from `_PreparedStarCache` (already keyed on (tic_id, resolved_sector, seed), so this is
+    additive, not a cache redesign)."""
+    stage_seeds = seeds if seeds is not None else (seed,)
+    work_items = [(entry, case, sd) for entry in star_entries for case in cases for sd in stage_seeds]
+
+    def _eval_one(item: tuple) -> tuple | None:
+        entry, case, sd = item
+        try:
+            time_arr, flux_arr, flux_err, base_params = star_cache.get_or_prepare(entry, cache_dir, sd)
+        except Exception:  # noqa: BLE001 -- infra failure, skip this star
+            return None
+
+        if case.rp_rs is None:
+            case_flux = flux_arr
+            true_period = None
+        else:
+            params = replace(base_params, rp_rs=case.rp_rs)
+            case_flux = inject_transit(time_arr, flux_arr, params)
+            true_period = params.period_days
+
+        sandbox_result = run_candidate_in_sandbox(
+            candidate_source, time_arr, case_flux, flux_err, timeout_seconds=funnel_config.per_star_timeout_seconds
+        )
+        return entry, case, sd, true_period, sandbox_result
+
+    rows: list[dict] = []
+    elapsed_added = 0.0
+    crash_count = 0
+    eval_count = 0
+    last_crash_error: str | None = None
+
+    idx = 0
+    batch_size = max(1, max_concurrent_evaluations)
+    while idx < len(work_items):
+        if remaining_budget_seconds - elapsed_added <= 0:
+            return rows, elapsed_added, False, True, None
+
+        batch = work_items[idx : idx + batch_size]
+        idx += len(batch)
+
+        if batch_size == 1:
+            batch_results = [_eval_one(item) for item in batch]
+        else:
+            with ThreadPoolExecutor(max_workers=batch_size) as executor:
+                batch_results = list(executor.map(_eval_one, batch))
+
+        intolerant_crash_error: str | None = None
+
+        for result in batch_results:
+            if result is None:
+                continue  # star infra failure, skip (matches original per-star `continue`)
+            entry, case, sd, true_period, sandbox_result = result
+            elapsed_added += sandbox_result.elapsed_seconds
+
+            if sandbox_result.error is not None:
+                crash_error = f"{entry.tic_id}/{case.label}/seed{sd}: {sandbox_result.error}"
+                if not crash_tolerant:
+                    if intolerant_crash_error is None:
+                        intolerant_crash_error = crash_error
+                    continue
+                crash_count += 1
+                eval_count += 1
+                last_crash_error = crash_error
+                if true_period is not None:
+                    rows.append(
+                        {
+                            "tic_id": entry.tic_id,
+                            "seed": sd,
+                            "case": case.label,
+                            "injected_rp_rs": case.rp_rs,
+                            "true_period_days": true_period,
+                            "recovered_period_days": None,
+                            "status": RecoveryStatus.NOT_RECOVERED.value,
+                            "top_score": None,
+                        }
+                    )
+                continue
+
+            eval_count += 1
+            candidates = sandbox_result.detection_result.candidates
+            top = candidates[0] if candidates else None
+
+            if true_period is None:
+                status = None
+            elif top is None:
+                status = RecoveryStatus.NOT_RECOVERED
+            else:
+                status = classify_recovery(true_period, top.period_days)
+
+            rows.append(
+                {
+                    "tic_id": entry.tic_id,
+                    "seed": sd,
+                    "case": case.label,
+                    "injected_rp_rs": case.rp_rs,
+                    "true_period_days": true_period,
+                    "recovered_period_days": top.period_days if top else None,
+                    "status": status.value if status else None,
+                    "top_score": top.score if top else None,
+                }
+            )
+
+        if intolerant_crash_error is not None:
+            return rows, elapsed_added, True, False, intolerant_crash_error
+
+        if elapsed_added >= remaining_budget_seconds:
+            return rows, elapsed_added, False, True, None
+
+    if crash_tolerant and eval_count > 0 and (crash_count / eval_count) > funnel_config.max_crash_fraction:
+        return (
+            rows,
+            elapsed_added,
+            True,
+            False,
+            f"crash rate {crash_count}/{eval_count} exceeded max_crash_fraction "
+            f"({funnel_config.max_crash_fraction}); last error: {last_crash_error}",
+        )
+
+    return rows, elapsed_added, False, False, None
+
+
+def run_funnel(
+    candidate_source: str,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    max_candidate_runtime_seconds: float,
+    champion_recall_score: float | None,
+    star_cache: "_PreparedStarCache | None" = None,
+    max_concurrent_evaluations: int = 1,
+) -> CandidateFunnelResult:
+    """Stage 0-3 staged funnel. Only ever reads `manifest.stars_in_split(SplitName.DEV)` /
+    `(SplitName.VALIDATION)` -- no parameter here accepts or can express SplitName.HOLDOUT, so
+    the holdout split is unreachable from this function by construction. Do not add a parameter
+    that threads the raw manifest or a holdout split into this function without re-reviewing
+    that invariant.
+
+    `star_cache`: pass a shared `_PreparedStarCache` (see evolution/loop.py) so repeated candidates
+    across a generation/run reuse cleaned star data. Defaults to a fresh, single-use cache when
+    omitted (e.g. in tests/one-off calls) -- functionally identical to no caching at all."""
+    violations = validate_candidate_source(candidate_source)
+    if violations:
+        return CandidateFunnelResult("stage0", False, {}, None, "; ".join(violations), False, violations)
+
+    if star_cache is None:
+        star_cache = _PreparedStarCache()
+
+    cumulative_seconds = 0.0
+
+    pre_stage3_cases = (
+        tuple(c for c in DEFAULT_CASES if c.rp_rs is not None) if funnel_config.skip_control_before_stage3 else DEFAULT_CASES
+    )
+    stage3_seeds = tuple(seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds)))
+
+    dev_stars = manifest.stars_in_split(SplitName.DEV)
+    stage1_stars = dev_stars[: funnel_config.stage1_n_dev_stars]
+
+    _rows, added, crashed, exceeded, crash_error = _run_stage(
+        candidate_source, stage1_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
+        star_cache, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
+    )
+    cumulative_seconds += added
+    if exceeded:
+        return CandidateFunnelResult("stage1", False, {}, None, "candidate runtime budget exceeded", True, [])
+    if crashed:
+        return CandidateFunnelResult("stage1", False, {}, None, f"crashed on stage1 smoke test: {crash_error}", False, [])
+
+    stage2_rows, added, crashed, exceeded, crash_error = _run_stage(
+        candidate_source, dev_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
+        star_cache, crash_tolerant=True, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
+    )
+    cumulative_seconds += added
+    if exceeded:
+        return CandidateFunnelResult("stage2", False, {}, None, "candidate runtime budget exceeded", True, [])
+    if crashed:
+        return CandidateFunnelResult("stage2", False, {}, None, f"crashed on stage2 development benchmark: {crash_error}", False, [])
+
+    stage2_recall_df = recall_by_case(pd.DataFrame(stage2_rows))
+    stage2_score = recall_score_from_recall_by_case(stage2_recall_df)
+    stage_metrics = {"stage2": stage2_recall_df.to_dict(orient="records")}
+
+    threshold = funnel_config.dev_promotion_fraction * champion_recall_score if champion_recall_score else 0.0
+    if stage2_score < threshold:
+        return CandidateFunnelResult("stage2", False, stage_metrics, stage2_score, None, False, [])
+
+    validation_stars = manifest.stars_in_split(SplitName.VALIDATION)
+    stage3_rows, added, crashed, exceeded, crash_error = _run_stage(
+        candidate_source, validation_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
+        star_cache, crash_tolerant=True, max_concurrent_evaluations=max_concurrent_evaluations, seeds=stage3_seeds,
+    )
+    cumulative_seconds += added
+    if exceeded:
+        return CandidateFunnelResult(
+            "stage3", False, stage_metrics, stage2_score, "candidate runtime budget exceeded", True, [], stage3_rows
+        )
+    if crashed:
+        return CandidateFunnelResult(
+            "stage3", False, stage_metrics, stage2_score, f"crashed on stage3 validation benchmark: {crash_error}", False, [],
+            stage3_rows,
+        )
+
+    stage3_recall_df = recall_by_case(pd.DataFrame(stage3_rows))
+    stage3_score = recall_score_from_recall_by_case(stage3_recall_df)
+    stage_metrics["stage3"] = stage3_recall_df.to_dict(orient="records")
+
+    return CandidateFunnelResult("stage3", True, stage_metrics, stage3_score, None, False, [], stage3_rows)

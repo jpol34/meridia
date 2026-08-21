@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time as time_module
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import psutil
+
+from transitforge.detectors.base import DetectionResult
+
+_DEFAULT_MEMORY_LIMIT_MB = 512.0
+
+
+@dataclass
+class SandboxResult:
+    detection_result: DetectionResult | None
+    error: str | None
+    timed_out: bool
+    memory_killed: bool
+    elapsed_seconds: float
+    metadata_rejected: bool = False
+
+
+def _minimal_env() -> dict:
+    """Explicit minimal environment: no inherited secrets (ANTHROPIC_API_KEY etc.), just what's
+    needed for a Python subprocess to start and for numpy/scipy/pandas/astropy to import cleanly
+    on Windows (astropy resolves a per-user config directory via USERPROFILE/HOME at import
+    time and raises if it can't)."""
+    env = {}
+    for key in (
+        "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "TEMP", "TMP",
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+    ):
+        value = os.environ.get(key)
+        if value:
+            env[key] = value
+    return env
+
+
+def run_candidate_in_sandbox(
+    source: str,
+    time: np.ndarray,
+    flux: np.ndarray,
+    flux_err: np.ndarray | None,
+    timeout_seconds: float,
+    memory_limit_mb: float = _DEFAULT_MEMORY_LIMIT_MB,
+) -> SandboxResult:
+    """Run a single candidate detector against one light curve, out of process. `timeout_seconds`
+    is a per-invocation cap -- callers running a candidate across many stars/cases (see
+    evolution/funnel.py) are responsible for their own cumulative budget."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        candidate_path = tmp_path / "candidate.py"
+        candidate_path.write_text(source, encoding="utf-8")
+
+        input_path = tmp_path / "input.npz"
+        np.savez(
+            input_path,
+            time=time,
+            flux=flux,
+            flux_err=flux_err if flux_err is not None else np.array([]),
+        )
+        output_path = tmp_path / "output.json"
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "transitforge.sandbox.worker",
+            str(candidate_path),
+            str(input_path),
+            str(output_path),
+        ]
+
+        start = time_module.perf_counter()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=tmp_dir,
+            env=_minimal_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        memory_killed = False
+        stop_event = threading.Event()
+
+        def _watchdog() -> None:
+            nonlocal memory_killed
+            try:
+                ps_proc = psutil.Process(proc.pid)
+            except psutil.NoSuchProcess:
+                return
+            while not stop_event.wait(0.1):
+                try:
+                    rss_mb = ps_proc.memory_info().rss / (1024.0 * 1024.0)
+                except psutil.NoSuchProcess:
+                    return
+                if rss_mb > memory_limit_mb:
+                    memory_killed = True
+                    proc.kill()
+                    return
+
+        watchdog = threading.Thread(target=_watchdog, daemon=True)
+        watchdog.start()
+
+        timed_out = False
+        try:
+            proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            proc.communicate()
+        finally:
+            stop_event.set()
+            watchdog.join(timeout=1.0)
+
+        elapsed = time_module.perf_counter() - start
+
+        if timed_out:
+            return SandboxResult(None, "sandbox timed out", True, memory_killed, elapsed)
+        if memory_killed:
+            return SandboxResult(None, "sandbox exceeded memory limit", False, True, elapsed)
+        if not output_path.exists():
+            return SandboxResult(None, "sandbox produced no output (crashed)", False, False, elapsed)
+
+        payload = json.loads(output_path.read_text(encoding="utf-8"))
+        if payload.get("status") != "ok":
+            return SandboxResult(None, payload.get("error", "unknown sandbox error"), False, False, elapsed)
+
+        detection_result = DetectionResult.model_validate(payload["detection_result"])
+        return SandboxResult(
+            detection_result, None, False, False, elapsed, metadata_rejected=bool(payload.get("metadata_rejected"))
+        )

@@ -1,0 +1,725 @@
+# Research Log
+
+## 2026-08-20 — Milestone 1: demo harness built and verified
+
+**Scope:** Prove the scientific harness works end-to-end on real data before building anything
+LLM/evolution-related, per the project's own staging instructions.
+
+**Target chosen:** TIC 261136679 (Pi Mensae), Sector 1, SPOC 2-minute cadence, PDCSAP flux.
+Chosen for being a bright, well-characterized TESS target with reliable SPOC PDCSAP availability
+across many sectors (confirmed via `lightkurve.search_lightcurve`, 42 available data products).
+No fallback target was wired in for Milestone 1 — a single hardcoded target keeps the demo simple;
+this is noted as a limitation in the README.
+
+**What was built:** `TransitDetector` Protocol + `DetectionResult`/`Candidate` models,
+deterministic `batman`-based injection, real TESS download + local JSON cache manifest, cleaning
+(NaN/quality/sigma-clip/normalize), `BLSDetector` baseline with an explicit bounded period
+(0.5–15 d) and duration grid, exact/harmonic/not-recovered classification, a small
+easy/moderate/weak/control injection-recovery benchmark, wall/CPU/peak-memory timing, and a
+`transitforge` CLI exposing all of this as `demo`.
+
+**Findings:**
+
+- `batman-package` installed cleanly via a plain `pip install` on Windows/Python 3.13 (prebuilt
+  wheel available), *but* importing it failed with `ModuleNotFoundError: No module named
+  'distutils'` — Python 3.12+ removed the stdlib `distutils` module, and batman's `openmp.py`
+  still imports it directly. Fixed by adding `setuptools` as an explicit dependency; setuptools
+  installs a `.pth`-based shim that transparently restores `import distutils` at interpreter
+  startup, so no code changes to batman usage were needed. This was flagged as a low-risk item in
+  planning (wheel availability was confirmed) but the actual failure mode (distutils removal, not
+  compiler absence) was different from what was anticipated — worth remembering for any future
+  Python-3.12+/Windows dependency that predates the distutils removal.
+- Minor API-name gotcha: `lightkurve.LightCurve.remove_nan()` does not exist; the correct method
+  is `remove_nans()` (plural). Caught immediately by running the interactive smoke test before
+  wiring into the CLI, per the plan's own sequencing.
+- An unconstrained `BoxLeastSquares.autopower()` call was avoided per the (adversarially reviewed)
+  plan by passing an explicit period grid (0.5–15 days, 5000 points) and duration grid
+  (`np.linspace(0.05, 0.3, 10)` days) directly to `.power()`. Actual measured runtime for BLS
+  alone on this ~18k-point light curve was well under a second; the full `demo` run (including a
+  live MAST download) took ~3.4s wall-clock end-to-end. The demo is comfortably snappy.
+- On the real Pi Mensae Sector 1 curve (18,264 cadences; sigma-clipping removed only 7 points, no
+  NaN/quality removals — this sector's data was already clean), the BLS baseline recovered the
+  injected 3.5-day period **exactly** (within 0.03%) at all three injected difficulty levels
+  (Rp/Rs = 0.12, 0.06, 0.025), and produced no spuriously strong top candidate on the
+  no-injection control (control top score ~2.0e3 vs. ~1.7e4–8.6e6 for the injected cases — a
+  wide, reassuring margin).
+- Caveat on the above: Rp/Rs=0.025 on this particular bright, high-cadence, low-noise SPOC target
+  is not actually a hard "near detection threshold" case — it was trivially recovered. A
+  meaningful weak-signal benchmark (the actual scientific target of this whole project) will
+  require a proper SNR-binned dataset across many, noisier stars — that's explicitly out of scope
+  for Milestone 1 and is next up (`prepare-data` / `benchmark baseline` milestones).
+
+**No negative findings against the harness itself** — every step of the demo worked as designed
+once the two small compatibility issues above were fixed. Full pytest suite (9 tests, no network
+required) passes.
+
+**Next:** `prepare-data` (smoke + default datasets with deterministic TIC-ID splits) and
+`benchmark baseline` (throughput measurement to size later experiments), per the original spec's
+staged milestones.
+
+## 2026-08-21 — Milestone 2: `prepare-data` + `benchmark-baseline` built and verified
+
+**Scope:** Build a reproducible multi-star smoke dataset with deterministic train/validation/
+holdout splits, and run the BLS baseline across it to get a real recall-by-difficulty curve and
+detector throughput measurement — the last piece needed before the LLM evolution loop, per the
+project's own staging.
+
+**Star list:** Rather than a dynamic MAST query, `configs/smoke_dataset.yaml` is a static curated
+list of 24 TIC IDs, chosen by querying the NASA Exoplanet Archive TAP service for confirmed
+TESS-discovered planet hosts with `disc_year < 2020` (i.e. early sectors) — a confirmed discovery
+implies a usable SPOC light curve exists. This was a deliberate design choice (adversarially
+reviewed before building) over dynamic discovery, for full reproducibility independent of MAST
+catalog changes over time.
+
+**Design decisions worth recording:**
+
+- Split assignment is a pure `sha256(seed:tic_id)` hash, not dependent on dataset order/size — a
+  star's split stays stable even when a larger dataset is added later sharing the same seed.
+- `injection/sampling.py`'s per-star injection parameters are **not** independently sampled
+  (period/a_rs/inclination each drawn separately) — an adversarial plan review correctly flagged
+  that this could silently produce zero-depth, grazing, or off-grid-duration transits, corrupting
+  recall numbers without ever erroring. Fixed by deriving a_rs from period via Kepler's third law,
+  sampling impact parameter b non-grazing, deriving inclination from b, and rejection-sampling
+  against an analytic duration check bounded to the BLS duration grid. Every sampled star/seed
+  combination is geometrically valid and searchable by construction.
+- `benchmark-baseline` refuses the holdout split without `--allow-holdout` — code-level leakage
+  prevention, not just documented convention, per the spec's explicit requirement.
+- CLI command names are flat (`prepare-data`, `benchmark-baseline`), not the spec's illustrative
+  nested `benchmark baseline` — a nested single-command Typer sub-app collapses identically to how
+  the top-level app collapsed when only `demo` existed, which would have broken the literal
+  two-word invocation. Confirmed by reading Typer's actual collapse behavior in the existing code
+  before deciding, not assumed.
+
+**Findings:**
+
+- `prepare-data` against the real 24-star list succeeded on **all 24 stars, zero failures** on
+  the first live run — the curated-list approach (choosing confirmed discoveries specifically
+  because a discovery implies usable SPOC data) worked as hypothesized; no TIC ID swapping was
+  needed. Splits: 9 dev / 8 validation / 7 holdout.
+- `benchmark-baseline` (dev+validation, 17 stars, 68 injection/recovery evaluations) found a
+  genuinely difficulty-dependent recall curve: **94.1% (easy) / 64.7% (moderate) / 17.6% (weak)**
+  recall (exact+harmonic). This is a materially different — and more scientifically useful —
+  result than Milestone 1's single-star demo, where even the Rp/Rs=0.025 "weak" case was
+  trivially recovered on that one bright, high-cadence, low-noise target (flagged explicitly as a
+  limitation in the M1 entry above). Across 17 different real stars with real noise
+  characteristics, the weak case is now genuinely near the BLS baseline's detection threshold —
+  exactly the regime the evolution loop needs to have a real chance to improve on.
+- Measured throughput: **~1331 evaluations/hour end-to-end** (183.9s wall-clock for 68
+  evaluations, including per-star MAST `search_lightcurve` calls — see caveat below — and
+  cleaning), **~6383 evaluations/hour detector-only** (38.4s of pure BLS compute across the same
+  68 evaluations). The ~3.5x gap between these two numbers is almost entirely MAST search
+  round-trip latency, not detector compute — worth remembering when sizing later staged-funnel
+  experiments: Stage 0/1 (cheap elimination) should avoid repeated MAST searches if possible, or
+  the search overhead will dominate.
+- Caveat noted during the live run, not previously obvious from the code: `download_light_curve`
+  always calls `lightkurve.search_lightcurve` (a MAST network round-trip) even when the actual
+  FITS file is already cached — only the download step itself is cached, not the search. This
+  meant `benchmark-baseline` took noticeably longer than a naive "cache hit = no network" reading
+  of the design would suggest (each of the 17 stars' calls involved a live search). This is a
+  pre-existing Milestone 1 behavior, not something this milestone introduced, and is now
+  documented as a known limitation in `README.md` rather than fixed here (out of scope creep for
+  M2; worth revisiting if a future staged-funnel benchmark needs to avoid MAST entirely for cheap
+  candidate elimination).
+- Full pytest suite: 29 tests (9 existing + 20 new), all no-network, all pass.
+
+**No negative findings against the harness design itself.** The adversarially-reviewed injection
+sampling scheme produced valid geometry on every one of the 17 live stars (no `RuntimeError` from
+the rejection-sampling bound), and the resulting recall curve is a believable, difficulty-ordered
+result rather than an artifact of bad sampling.
+
+**Next:** Per the spec's own staging, the LLM provider abstraction, sandboxed candidate execution,
+and the generate→evaluate→modify evolution loop (`transitforge evolve --generations 3
+--population 3`), sized using the throughput numbers measured here. Sealed-holdout enforcement
+should be extended in code as that loop is built (currently only a CLI-level gate on
+`benchmark-baseline`). The ~200-500 star "default" dataset remains deferred until there's a clear
+reason to scale past the smoke dataset, per the spec's stop/go criteria.
+
+## 2026-08-21 — Milestone 3: `evolve` built, adversarially reviewed, and run live
+
+**Scope:** Build the autonomous LLM research loop (`transitforge evolve --generations 3
+--population 3`) — LLM provider abstraction, subprocess sandbox for untrusted candidate code, a
+staged benchmarking funnel, champion promotion, SQLite lineage/cost tracking, and budget
+enforcement — per the spec's "Third milestone" section specifically (not the full spec's later
+Docker/dashboard/full-SQLite-entity-list/FPR-gated-metrics sections, which stay deferred to
+Milestone 4).
+
+**Plan revised before building, not after:** adversarial review (`plan-critic`) of the initial
+plan found two real security holes before any code was written: (1) an AST-only static check
+can't catch candidate code reaching `os`/`subprocess` via an attribute chain through an
+already-imported library (e.g. `pandas.io.common.os`), since that's neither an `Import` node nor
+a dunder-`getattr` call; (2) nothing stopped arbitrary file reads via allowed libraries
+(`numpy.load`/`pandas.read_csv`), which combined with an unconstrained `DetectionResult.metadata`
+dict would have let a candidate exfiltrate holdout/ground-truth file contents. Also flagged:
+unsound budget preflight (checking only past spend, not a call's worst-case cost), ambiguous
+per-candidate vs. per-star timeout semantics, and noise-prone champion promotion given only 8
+validation stars. All were fixed in the plan before implementation — see the plan file for the
+full before/after. This is the same "plan → adversarial review → build → test-for-real" workflow
+used for Milestones 1-2, and it caught real design bugs (not just style nits) before a line of
+security-critical code was written.
+
+**Sandbox design, in the end:** two independent layers. Stage 0 (`sandbox/validate.py`) is an AST
+import-allowlist + forbidden-call check — necessary but explicitly documented as *not sufficient*.
+The actual security boundary is runtime neutering inside the worker subprocess
+(`sandbox/worker.py`): before any candidate code executes, the real `os.system`/`open`/`remove`,
+`subprocess.Popen`/`run`, `socket.socket`, `shutil.rmtree`/`copy*`, `io.open`, and `builtins.open`
+callables are monkeypatched to raise unconditionally, on the actual module objects — so however
+candidate code reaches one of those modules, the function it calls is already disabled. This
+required pre-importing everything a legitimate candidate is allowed to use (numpy/scipy/pandas/
+astropy/transitforge.detectors.base) *before* neutering — the first implementation attempt
+neutered too early and broke even fully benign candidates, because `transitforge.detectors.base`
+(and its pydantic dependency) had never been imported in the worker process yet, so the
+candidate's own `import` statement triggered disk I/O through the now-patched `io.open`. Caught
+immediately by the test suite (all sandbox tests failed with a spurious "SandboxViolation" on
+trivially safe code) before ever reaching a live run.
+
+**Bugs found and fixed during the live run itself (this is exactly what "test for real" is for):**
+
+- `sandbox/validate.py`'s import allowlist was missing the `time` module. Every one of the first 4
+  live candidates independently imported `time` (needed to compute `DetectionResult.runtime_
+  seconds`, which the contract requires and the baseline detector itself does) and got rejected
+  at Stage 0 before ever running — 100% of the first attempt's LLM budget spent for zero
+  benchmark value. Fixed by adding `time` to the allowlist and the system prompt; the killed run
+  was restarted clean. Added a regression test.
+- Stage 0 rejections left no queryable record of *why* — `recall_by_case` is empty for a stage0
+  reject, so the metrics-insertion loop in `loop.py` never ran, meaning diagnosing the `time` bug
+  above required manually re-running `validate_candidate_source` against the stored source rather
+  than just querying the database. Fixed: `loop.py` now always persists the rejection reason even
+  when there are no per-case records.
+- `FORBIDDEN_DUNDER_ATTRS` blocked bare `.__class__` access, which is a common, harmless idiom
+  (`self.__class__.__name__`, `type(x) == y.__class__`) — a live candidate hit this and was
+  rejected at Stage 0 for no real security reason: reaching anything dangerous still requires
+  chaining to `.__mro__`/`.__subclasses__`/`.__globals__`, each independently caught by its own
+  AST node regardless of what it's chained onto. Removed `__class__` from the forbidden set with
+  a comment explaining why it's safe to allow.
+- `llm_max_output_tokens=4000` was too tight: a full hypothesis + Python detector module routinely
+  hit the cap mid-code-block, so the fenced-code-block parser couldn't find a closing ` ``` ` on
+  the first try. Every one of generation 1's 3 candidates needed the one bounded repair retry;
+  generation 2's all 3 candidates failed even the repair retry and were recorded as
+  `llm_invalid_output` — a whole generation contributing zero benchmark evaluations. Raised the
+  default to 8000 in `configs/budgets.yaml` for future runs (not retroactively fixable for this
+  run without re-spending the budget).
+
+**Live run results** (after the fixes above, clean restart, real `claude-sonnet-5` calls against
+the real smoke dataset, `--generations 3 --population 3`):
+
+- Baseline (generation 0 champion): validation `recall_score` (mean of weak+moderate recall over
+  the 8 validation stars) = **0.500**.
+- 9 candidate slots used across 3 generations: 1 reached Stage 3 (full validation), 2 crashed at
+  Stage 1 (instant reject, cheap), 1 was rejected at Stage 0 (the `__class__` false positive
+  above), 5 ended as `llm_invalid_output` (the token-truncation issue above, concentrated in
+  generation 2 — all 3 of that generation's candidates failed).
+- The one candidate that reached Stage 3 (hypothesis: BLS underperforms on weak transits because
+  it runs on minimally-detrended flux with a coarse period grid; implemented a detrending step
+  before BLS) scored **0.4375** on validation (easy 100%, moderate 75%, weak 12.5% recall) —
+  *below* the baseline's 0.500, and also below its own Stage 2 development score (0.333: easy
+  88.9%, moderate 44.4%, weak 22.2%), i.e. it looked directionally promising on dev but regressed
+  on validation. Correctly did **not** get promoted (both because it scored lower, and because
+  `min_champion_margin` requires improvement, not just non-regression).
+- **The baseline was never beaten.** Champion stayed at the BLS baseline through all 3
+  generations. This is a legitimate negative result for this specific run, not a bug — reported
+  honestly per the spec's scientific-integrity requirement, not glossed over.
+- Cost: **$1.14 total, 18 LLM calls** — well under the $25 budget; no budget stop was triggered.
+  Wall-clock: baseline ~3 min, then roughly 3-9 min per generation depending on how many
+  candidates reached the expensive later funnel stages (the one Stage-3-reaching candidate took
+  ~2m52s end-to-end across its 20-star, 80-evaluation run — about 2.15s/evaluation including
+  subprocess spawn + fresh numpy/scipy/pandas/astropy import overhead per sandbox call, well
+  under the 300s per-candidate runtime cap).
+
+**Interpretation:** given the real bugs above (missing `time` import, `llm_max_output_tokens` too
+tight) ate a large fraction of this run's candidate slots for reasons unrelated to algorithm
+quality, this is a genuinely small, underpowered sample (effectively 1 real algorithmic attempt
+out of 9 slots) — not strong evidence that LLM-guided search *can't* beat BLS here, just that this
+particular run didn't produce a confirmed win. Combined with the pre-existing champion-promotion
+statistical-power caveat (8 validation stars, fixed seed, 1/16 resolution — see README
+Limitations), the honest read is: the harness works end-to-end, the one real attempt was a
+reasonable, well-motivated hypothesis that didn't pan out, and a real answer to the core
+hypothesis needs a larger `--population`/`--generations` run now that the token-truncation and
+allowlist bugs are fixed, not a re-interpretation of this run's small sample.
+
+**No negative findings against the harness/sandbox design itself** — the security-relevant fixes
+were all caught before or during this same session (adversarial review pre-build, test suite
+during build, live run for the two remaining live-only bugs), and none required weakening any
+actual security boundary; the `__class__` fix strictly reduces false positives without reducing
+coverage.
+
+**Next:** A larger run (`--population` and/or `--generations` increased) to get a real read on the
+core hypothesis, now that the two budget-wasting bugs are fixed. `evaluate-holdout` for the
+eventual frozen finalist. Milestone 4 (dashboard, full SQLite entity list, ~200-500 star default
+dataset, FPR-gated metrics) per the spec's own staging.
+
+## 2026-08-21 — Dial-tuning pass on `evolve`: two more live bugs, a critical self-review, and a dataset expansion
+
+**Scope:** Following the Milestone 3 entry above, a `--population 5` run surfaced two more real
+bugs live, and a deliberately critical self-review (prompted by the question "do we risk losing
+possible progress due to possibly arbitrary imposed restrictions?") found several sandbox/funnel
+policies that were tighter than justified. All were fixed and turned into explicit, documented
+config dials rather than silently changed defaults.
+
+**Bugs found live (same "test for real" pattern as the Milestone 3 entry):**
+
+- `sandbox/worker.py`'s pre-import list was a fixed guess (`numpy`, `scipy`, `pandas`,
+  `astropy.stats`, `astropy.timeseries`) rather than derived from what a candidate actually
+  imports. `import scipy` alone does not load `scipy.signal` -- every candidate in a generation
+  that reached for `scipy.signal.savgol_filter` (the obvious first detrending idea, and it was
+  the *first* idea 4 different candidates converged on independently) got a spurious
+  `SandboxViolation` on that submodule's first-ever import happening after neutering. A fixed
+  list is fundamentally whack-a-mole (this is the second time it bit, after `time`). Fixed
+  properly this time: `_pre_import_candidate_modules` now AST-parses the candidate's own source
+  and pre-imports whatever it actually references, at its exact dotted path, before neutering --
+  eliminates the whole class of bug rather than patching one more entry.
+- `evolution/funnel.py`/`loop.py`'s error-persistence fix from the Milestone 3 entry only covered
+  the case where `recall_by_case` was completely empty (Stage 0 rejections). A live candidate hit
+  a variant: Stage 2 succeeded (producing real records) and Stage 3 then crashed -- the crash
+  reason was silently dropped again, in a different way, and the logged `recall_score` was
+  actually just the carried-over Stage 2 score, misleadingly presented as a Stage 3 result. Fixed
+  by checking `stage_reached not in recall_by_case` (catches both cases) instead of `not
+  recall_by_case`. Immediately paid off: the very next live crash (a genuine 20s-per-star timeout
+  on one candidate's weak case) was diagnosable directly from the database instead of requiring a
+  manual re-run.
+
+**Critical self-review, prompted by an explicit "assess critically, don't just agree" ask, found
+three more restrictions that were tighter than justified -- not security bugs, but design choices
+that risked discarding real candidate ideas for reasons unrelated to algorithm quality:**
+
+1. **`sklearn` was missing from the import allowlist for no security reason.** The project spec
+   explicitly lists scikit-learn as a dependency and asks for "ensemble strategies" and
+   "materially different approaches" -- every candidate so far had converged on BLS-plus-
+   detrending variants, plausibly in part because nothing structurally different was reachable.
+   Added `sklearn`, `collections`, `functools` to `sandbox/validate.py`'s allowlist and told the
+   LLM about it in the system prompt.
+2. **Every stage had zero crash tolerance, not just Stage 1.** Stage 1's zero-tolerance is
+   correct (it's an explicit smoke test -- "detect crashes, reject catastrophically bad
+   detectors" per the spec). Applying the same policy to Stage 2 (9→20 stars) and Stage 3 (8→14)
+   meant a candidate that was robust on all but one star got fully discarded for a single
+   edge-case crash, unlike how `benchmark-baseline` treats individual star failures as isolated
+   for the baseline itself. Fixed: Stage 2/3 now score an individual crash as `not_recovered`
+   (functionally correct -- a crash means no detection) and only reject the whole candidate if the
+   crash rate for that stage exceeds `funnel.max_crash_fraction` (new dial, default 0.5).
+3. **The repair-retry count (1) and the file-access policy (block everything) were both
+   arbitrary-ish choices that turned out to have real costs.** `llm_max_repair_attempts` is now
+   a `budgets.yaml` dial (raised default to 2) instead of a hardcoded single retry. The file-access
+   policy change was bigger and is covered separately below.
+
+**The file-access policy change is the most consequential fix this session, and it's a genuine,
+disclosed security tradeoff, not a pure improvement.** Testing `sklearn` end-to-end (per fix #1
+above) immediately broke: `IsolationForest.fit()` internally calls
+`importlib.metadata.entry_points()` (via its `narwhals` dependency, checking if the input might be
+a dataframe), which reads the package's own `entry_points.txt` via `io.open` on *every* call --
+completely benign, unrelated to any candidate action, but exactly the function the sandbox had
+unconditionally blocked. Discussed explicitly with the user before changing it (three options: 
+keep the full block and patch around sklearn specifically; switch to a path-based allowlist
+restricting reads to site-packages/stdlib; or switch to a mode-based policy blocking writes but
+allowing reads). Chose the last: `os.open`/`io.open`/`builtins.open` are now write/append/create/
+truncate-blocked, not read-blocked. Reasoning: the path-patching approach is the same whack-a-mole
+class that already cost real time twice this session (`time`, then `scipy.signal`) -- any other
+library doing similar internal metadata/config/cache access (matplotlib's font cache, joblib's
+memory cache, more of sklearn's own ecosystem) would hit the same wall, discovered one live-run
+failure at a time. The accepted residual risk (a candidate could now read arbitrary files it can
+guess the path to) is real but bounded: candidate code is never given any actual filesystem path
+(only `time`/`flux`/`flux_err` arrays), so exfiltrating a specific file requires guessing its path
+blind, and even a successful read can only smuggle data out through `DetectionResult.metadata`,
+capped at 2KB of primitive values -- not a channel for a real file's contents at meaningful scale.
+Destructive operations (write, delete, rename, execute, network) remain fully blocked; this was
+never a defense against those. `README.md`'s Sandbox security model and Limitations sections were
+rewritten to state this plainly rather than leave the earlier (now inaccurate) "closes arbitrary
+file reads too" claim standing.
+
+**Dataset expansion, prompted by a direct cost/benefit question ("what's the real cost of adding
+more stars -- API cost, compute, or both?"):** established that star count is decoupled from LLM
+API cost (driven only by population x generations x (1 + repair attempts)) but scales compute/
+wall-clock roughly linearly, and interacts directly with `max_candidate_runtime_seconds` (a fixed
+budget, not one that scales with dataset size automatically). Expanded `configs/smoke_dataset.yaml`
+from 24 to 50 stars, sourced via the same NASA Exoplanet Archive TAP methodology as the original 24
+(confirmed TESS-discovered planet hosts, widened from `disc_year < 2020` to `disc_year <= 2020` to
+get enough new entries) -- 26 new stars, all downloaded successfully on the first `prepare-data`
+run (50/50, 0 failures). New splits: 20 dev / 14 validation / 16 holdout (up from 9/8/7) -- the
+original 24 stars kept their exact prior split assignment, confirming the split-hashing design
+decision from Milestone 2 (`assign_split` is a pure function of `(seed, tic_id)`, independent of
+dataset order/size) actually holds under a real dataset growth, not just in theory. Validation
+resolution nearly doubled (8→14 stars). Raised `max_candidate_runtime_seconds` from 300 to 600
+(a full-funnel candidate now touches ~41 stars x 4 cases = ~164 evaluations vs. ~80 before, at the
+~2.15s/eval measured rate that's ~6 min not ~3). Recalculated `min_champion_margin` from 0.0625
+(1/16, "one star's worth of swing" at n=8) to 0.0357 (1/28, the same design intent at n=14) --
+leaving the old value unchanged after growing the dataset would have silently made promotion
+stricter than originally intended, not just more statistically resolved.
+
+**All of the above are still judgment calls, not fully calibrated against real noise-floor data on
+this dataset** -- `configs/funnel.yaml`, `configs/budgets.yaml` now say so explicitly in their
+header comments. The point of this session wasn't to arrive at "correct" values, it was to turn
+every one of these into an explicit, documented, reasoned dial instead of an implicit, untested
+assumption baked into the code.
+
+**Next:** a live run against the expanded 50-star dataset with all of the above fixes in place --
+results to be appended once it completes.
+
+**External review, filtered critically:** a second model was asked what it thought of this
+process (given only a one-line description, not the actual code) and suggested several things --
+reviewed against what's actually implemented rather than accepted at face value. Most of it
+turned out to already be standard practice here (injecting into real light curves rather than
+synthetic noise -- a Milestone 1 design requirement, not a gap; harmonic-aware recovery
+classification via `classify_recovery`; correlated/red noise and stellar variability, which come
+free from injecting into real data) or already on our own documented limitations list
+(FPR-controlled recall/ROC-PR, eccentric orbits -- explicitly deferred in the original spec, not
+overlooked). One suggestion was genuinely new and worth keeping: **grazing transits (impact
+parameter b > 0.8)** are a real, currently-untested failure mode directly relevant to the core
+hypothesis -- V-shaped, short-duration transits that plausibly mimic stellar variability and are
+exactly the kind of ambiguous signal a better algorithm might handle better than BLS.
+`injection/sampling.py` currently hard-restricts `b` to `[0, 0.5]` (deliberately non-grazing, per
+Milestone 2's adversarial review, to avoid ambiguous/zero-depth geometry corrupting automated
+scoring). Adding a grazing/very-weak difficulty tier would need real rework of the
+validity-check/rejection-sampling logic (not just widening a bound), so it's future-milestone
+scope, not a quick add -- logged here rather than acted on.
+
+**Clarification worth recording precisely, prompted by a direct question ("are we determining if
+an algo is better by speed, accuracy, or some matrix?"):** `evolve`'s only promotion metric,
+`recall_score`, is accuracy-only (mean of weak+moderate recall on the validation split), gated by
+a runtime pass/fail cutoff, not a combined speed+accuracy score and NOT false-positive-aware.
+Concretely: the no-injection control case's top BLS score is recorded as diagnostic data only,
+never compared against a threshold or folded into `recall_score` -- meaning nothing in the current
+promotion logic would penalize a candidate that games recall by becoming more trigger-happy
+(reporting high-confidence candidates regardless of whether a real signal is present). This is the
+same FPR gap already listed in Limitations, but stated here in its sharpest, most concrete form
+(a specific gaming vector, not just "no FPR metric yet") because it changes how any future
+"champion beat baseline" result from `evolve` should be read: as "recovered more weak/moderate
+transits," not as "is a better detector," until FPR gating exists to close this gap. Added to
+README's Limitations in the same words.
+
+## 2026-08-21 — Within-generation concurrency for `evolve`
+
+**Scope:** the `population` candidates within a generation were running strictly sequentially
+(one LLM call + one full funnel evaluation at a time), leaving an obvious win on the table --
+they're independent of each other (each proposed against the same fixed champion, only compared
+against siblings after all finish). Generations themselves are NOT parallelizable this way
+(generation N+1's prompt depends on generation N's actual promotion decision), so this is scoped
+specifically to within-generation candidate dispatch, via a `ThreadPoolExecutor` bounded by a new
+`max_concurrent_candidates` dial (default 4, sized for this machine's 8 logical CPUs with
+headroom for MAST network calls and OS overhead).
+
+**Two real thread-safety fixes were required, not just wrapping the loop in an executor:**
+
+- `EvolutionStore`: sqlite3 connections aren't safe for concurrent use across threads by default.
+  Opened with `check_same_thread=False` + WAL mode, every public method now holds an internal
+  lock for its full read-modify-write. Verified with a dedicated test: 16 threads each inserting
+  a candidate + metrics + LLM call concurrently, confirming no lost writes.
+- `BudgetTracker`: without changes, concurrent candidates could all pass
+  `check_before_llm_call`'s "not over budget yet" check before any of their cost was actually
+  committed to the store, overshooting `max_llm_calls_per_generation` by up to
+  `max_concurrent_candidates` calls' worth instead of one. Fixed with a reserve/release pattern:
+  the worst-case cost/call-count is reserved (under a lock) the moment the check passes, and
+  released once the real cost is committed via `store.insert_llm_call`.
+
+**A genuine concurrency bug was caught by the test suite itself, not a live run -- the reserve/
+release ORDER matters and is easy to get backwards.** The first version of the concurrency test
+released the reservation *after* committing the real cost (`insert_llm_call` then
+`release_reservation`), matching what seemed like the obvious "do the work, then record it, then
+release" order. That's wrong: it creates a window where the same call is counted TWICE
+simultaneously (once as a still-active reservation, once as a newly-committed row), inflating
+`calls_so_far` for any other thread checking during that window and causing spurious rejections
+well before the real limit. With 8 threads racing for 5 slots, only 3 ever got through. The
+production code in `loop.py` already had the correct order (release before commit, not after) --
+the bug was isolated to the test's simulation of that order being backwards, but it's exactly the
+kind of subtle ordering mistake that would have been very easy to introduce in the real code too,
+and the fix (and the reasoning for why the order matters) is now captured in both the code comment
+and the test itself as a regression guard.
+
+**Design choice, given explicit "don't over-engineer the budget precision, we're talking a couple
+bucks a generation" guidance:** the reserve/release scheme is deliberately simple, not a fully
+strict distributed-budget system -- a brief under-count window is possible (erring toward
+allowing slightly more than the exact limit, never toward silently blowing past it by a lot), which
+is the acceptable direction to be imprecise in given the stated low stakes.
+
+**Expected effect on future runs:** a generation that used to take ~6-9 minutes (mostly LLM
+call latency + sequential funnel evaluation) should drop to roughly ~2-3 minutes at concurrency 4,
+bounded by whichever single candidate takes longest, not the sum of all of them. Not yet confirmed
+against a live run -- next live run will be the first real-world test of this.
+
+**Next:** run `evolve` live again with concurrency enabled to confirm the expected wall-clock win
+and that nothing about real Anthropic API latency/response variability breaks the reserve/release
+assumptions under genuine (not simulated) concurrency.
+
+## Future-milestone idea: "blind/discovery mode" (not scoped, not started)
+
+Prompted by a question about whether the project has a "eureka threshold" -- could `evolve`'s
+detector ever claim to find a real, previously-undiscovered transiting planet, not just recover
+one we already know about?
+
+Under the current design, no, and not by accident: every benchmark (`benchmark-baseline`,
+`evolve`'s funnel) runs on stars chosen specifically *because* they already have a confirmed,
+published planet (the smoke dataset is built from `disc_year <= 2020` confirmed discoveries). The
+whole scoring methodology is injection-recovery -- we plant a synthetic signal on top of a real
+light curve and check whether the detector finds the signal we planted. Ground truth only exists
+because the star's status is already known going in. A detection on one of these stars is recovery
+of a planted signal, never a discovery, no matter how good the detector gets.
+
+A genuine discovery capability would need a structurally different mode: run the detector *blind*
+against real, un-vetted light curves with no injected signal and no known answer, flag candidate
+signals above some significance threshold, and hand those off for actual astronomical vetting
+(independent follow-up photometry, radial-velocity confirmation, etc. -- confirmation this project
+has no ability to do itself). That's a search/discovery pipeline, not a recall-benchmarking
+harness, and it's a meaningfully different system from what `evolve` is today (different inputs,
+no ground truth to score against, different notion of "success," and a real false-positive-rate
+requirement since a blind claim without FPR control is close to worthless).
+
+Not scoping this now -- flagging it as a distinct, much later possibility if the project ever
+wants to move from "does our detector generalize better than BLS" to "did our detector find
+something real." Would need its own milestone, its own success criteria, and explicit FPR
+handling (itself still an open gap in the current recall-only scoring -- see the note above on
+`recall_score` not being FPR-aware).
+
+## Duplicate-candidate detection dial
+
+Prompted by a question about what actually stops a candidate from being reused/re-proposed across
+generations. Answer at the time: nothing did, structurally -- every candidate is a fresh LLM call,
+so there's no code path that copies a prior candidate wholesale into a new generation. But there
+was a real gap underneath that: no dedup check existed, and `summarize_recent_candidates` only
+shows the last 5 candidates, so the LLM proposing an exact repeat of something tried many
+generations earlier would go undetected and burn a full funnel run (minutes of wall-clock) for
+zero new information.
+
+Added `Budgets.skip_duplicate_candidates` (default `true`). Exact-match only: source is
+whitespace-stripped and SHA-256 hashed, checked against a set seeded from every `source_code`
+already in the store (so it also catches a repeat against an *earlier run* sharing the same DB
+file, not just the current process) plus every candidate hash seen so far in the current run,
+including concurrently-running siblings in the same generation (checked/inserted under a lock so
+two identical concurrent proposals in the same generation can't both slip through). A duplicate
+is persisted with status `skipped_duplicate` -- keeps the lineage/candidate_id, never runs the
+funnel, never gets a score.
+
+Deliberately did NOT do fuzzy/AST-level similarity detection. That would need its own tuned
+threshold, and the failure mode of a too-loose threshold (skipping a genuinely different candidate
+because it superficially resembles an old one) is worse than the failure mode of a too-strict one
+(occasionally missing a near-duplicate that isn't byte-identical) -- exact match after whitespace
+normalization is the safe minimal version of this feature, matching the session's broader
+"tunable dial, not a clever heuristic" pattern.
+
+Verified via two new tests in `test_evolution_loop.py`: a provider that always returns identical
+source confirms the funnel only actually runs once across `population=3`, with the other two
+persisted as `skipped_duplicate`; a second test confirms `skip_duplicate_candidates=false` is a
+real escape hatch (funnel runs for all 3). Existing tests needed `FakeLLMProvider` updated to vary
+its returned source per call -- they were unknowingly relying on every call returning identical
+canned source, which the new dedup logic now correctly collapses into one evaluated candidate,
+breaking assertions that expected each proposal to be independently scored.
+
+## Live-run concurrency validation notes
+
+First live run with concurrency enabled (`population=5`, `generations=3`) surfaced a real anomaly:
+the final summary reported `candidates_tried=0` for generation 1, despite the SQLite store
+clearly containing 4 real candidates from that exact run (matching total cost/call count), 3 of
+which reached a terminal stage (two `stage3`, one `rejected_at_stage1`). `candidates_tried` is
+computed as `sum(1 for r in results if r.candidate_id is not None)` -- a candidate only reaches
+`_evaluate_one_candidate`'s final return with a real `candidate_id` after fully completing
+`store.insert_candidate` through `store.update_candidate_status`, so this shouldn't be reachable
+with real persisted candidates in the DB.
+
+Attempted to reproduce with a smaller, cheaper debug run (population=3, tight $5/6-call budget,
+temporary debug logging of the raw `results` tuples) -- it did NOT reproduce; `candidates_tried=3`
+matched reality exactly. At the time, concluded this was an unexplained, real-API-timing-dependent
+anomaly not worth chasing further. **That conclusion was wrong** -- see below.
+
+## Root cause found: per-generation call budget leaked across separate `evolve` invocations
+
+A third live run (started to validate the new duplicate-candidate dial) reproduced the exact same
+symptom -- `candidates_tried=0`, zero candidates evaluated, exactly 10/10 LLM calls burned before
+any candidate completed. This time the DB was inspected directly: the "new" run's `llm_calls`
+rows were byte-identical to the *first* live run's, timestamps included (02:42-03:25, over an
+hour before this third run started). The debug run that failed to reproduce the bug had used
+`--cache-dir .cache/transitforge_debug` (a fresh DB); the two live runs that hit it both used the
+default cache dir, sharing the same persistent `evolve.db`.
+
+The actual bug: `BudgetTracker.check_before_llm_call` enforces `max_llm_calls_per_generation` via
+`store.total_llm_calls_this_generation(generation)`, which counts every `llm_calls` row ever
+inserted with that generation number -- across *every* `evolve` invocation that has ever used this
+DB file, not just the current one. Every invocation restarts its own generation counter at 1, so a
+second invocation against the same cache dir inherits whatever generation-1 spend a completely
+unrelated prior invocation already used, and can be budget-denied before making a single real
+call. This wasn't a concurrency race at all -- it reproduced identically whether population was 5
+or 3, and had nothing to do with real API timing; it was a plain scoping bug that just happened to
+only surface with the shared default cache dir, which is what every live run that night used.
+
+**Fix:** added a `run_id` (a `uuid4` generated once per `run_evolution()` call) to the `llm_calls`
+table via an idempotent `ALTER TABLE` migration (existing DBs predate the column), and scoped
+`total_llm_calls_this_generation` to `(generation, run_id)` when a run_id is given.
+`BudgetTracker` now takes an optional `run_id` and passes it through. The DB itself intentionally
+stays shared/persistent across invocations -- that's what makes cross-run duplicate-candidate
+detection and full lineage possible -- only the per-generation *call-count budget* needed
+per-invocation scoping. `max_external_spend_usd` was deliberately left as a lifetime-cumulative
+check across the whole DB; its own docstring ("raise a value explicitly and re-run to continue
+past a stop") reads as an intentional total-experiment ceiling, not a per-invocation one, and nothing
+found so far calls that into question. Added a regression test
+(`test_second_run_sharing_a_store_does_not_inherit_first_runs_generation_budget`) that runs
+`run_evolution` twice against the same store with a call cap sized for exactly one run's worth of
+calls, confirming the second run isn't blocked by the first's usage. Full suite: 92/92 passing.
+
+**Lesson for next time:** when a live-run anomaly doesn't reproduce in a smaller repro, check
+whether the repro actually matches the failing run's *environment* (same DB/cache dir), not just
+its population/budget parameters -- the debug run's fresh `--cache-dir` was silently the one
+variable that mattered, and treating "didn't reproduce" as "can't reproduce, drop it" nearly let a
+real, deterministic bug ship as a shrugged-off flake.
+
+## Funnel wall-clock reduction (3 dials)
+
+With `evolve` genuinely working live, the next question was practical: a candidate reaching
+stage3 costs roughly 150 sandboxed subprocess evaluations, dominating wall-clock. Scoped three
+levers to cut this without weakening what the funnel proves, then ran the plan through
+`plan-critic` before building -- worth doing even though the ideas felt obviously right, per the
+project's own "adversarial review before building" workflow step.
+
+Review found two real gaps that would have silently broken existing tests, and one tradeoff that
+was underscoped:
+- Original draft skipped both `easy` and `control` before stage3. Review pointed out `easy` feeds
+  `monotonicity_warning`, which already caught a real candidate bug, and most candidates never
+  reach stage3 -- so disabling `easy` early would have removed that bug-catcher for the majority of
+  every run for a marginal extra eval saved. Revised to skip only `control` (`FunnelConfig.
+  skip_control_before_stage3`), which has no equivalent proven value.
+- Original draft planned a separate `star_cache.py` module for the new prepared-star cache. Review
+  found every test in `test_funnel.py` monkeypatches `download_light_curve`/`clean_light_curve`/
+  `sample_base_params` directly on the `funnel` module -- a separate module with its own imports
+  would silently stop honoring those patches. Fixed by implementing `_PreparedStarCache` inline in
+  `funnel.py`, calling those functions through the same module-level names tests already patch.
+- Named two precision regressions from batching star/case evaluations
+  (`max_concurrent_evaluations_per_candidate`) that the original draft left implicit: runtime-budget
+  overshoot bound widens from "one eval" to "`batch_size - 1` evals," and stage1's first-crash
+  fast-reject can run a few extra evals before aborting. Both bounded by the (small, default 2)
+  batch size and now documented explicitly rather than discovered later as a surprise.
+
+One thing the review flagged as a required prerequisite turned out to be less work than expected
+on closer analysis during implementation: `test_funnel.py`'s `_make_indexed_crash_sandbox` fake
+crashes by call-order index, which review worried would break under concurrent dispatch. On
+inspection, the tests that use it only assert on aggregate crash *count/ratio* within a stage, not
+on which specific star/case crashed -- and stage boundaries stay strictly sequential even with
+intra-stage batching, so the total crash count per stage is unaffected by reordering. The actual
+fix needed was much smaller: the fake's shared call counter wasn't thread-safe (`counter["i"] += 1`
+without a lock), which real concurrent dispatch would race. Added a lock; no test redesign
+required. Worth noting as a case where the review correctly flagged risk in an area, but the
+specific mitigation it anticipated wasn't quite the mitigation actually needed -- verifying against
+what the tests actually assert (not just what they superficially look coupled to) found a simpler,
+equally-correct fix.
+
+Also found while building: `ThreadPoolExecutor.map` preserves input order in its results (it
+parallelizes execution, not the result ordering), so the "row order becomes batch-dependent" caveat
+from the plan turned out to be moot in practice -- rows still come back in star/case enumeration
+order. Left the caveat in the code comment anyway since it's still true that nothing *guarantees*
+this if the implementation changes (e.g. to `as_completed`), and `recall_by_case`'s groupby is
+order-independent regardless.
+
+Full suite: 99/99 passing, run 3x to check for concurrency flakiness (none observed) after adding
+dedicated tests for: case-battery filtering (dial on/off, exact eval counts), star-cache reuse
+across stage1/stage2 within one candidate and across two candidates sharing one instance, and
+concurrent-evaluation correctness (no lost/duplicated rows vs. the sequential baseline, crash-rate
+still computed correctly under concurrency, runtime budget still bounded).
+
+**Live before/after wall-clock verification (completed):** ran the identical shape
+(`--generations 1 --population 3`, same dataset) before and after these three changes.
+Pre-change: generation 1 start-to-finish ~15 min (04:01:40-04:16:43). Post-change: ~6 min
+(04:36:58-04:42:59) -- roughly a **60% wall-clock reduction**, better than the ~40-50% reasoned
+estimate. All 3 candidates in the post-change run reached stage3 (recall_scores 0.393, 0.5,
+0.393); best tied baseline exactly, no promotion -- consistent with correct scoring behavior, not
+a regression introduced by the optimizations.
+
+One candidate in that run (id 9) was a genuinely interesting result worth a separate note: it used
+robust median-filter detrending + depth-SNR-weighted peak reranking (`score = power * (1 +
+depth/depth_err)`) instead of raw BLS power, plus local fine-grid refinement around top peaks. It
+tied baseline recall_score (0.5) exactly, but the per-case breakdown shows why: moderate recall
+dropped (78.6% vs. baseline's ~85.7%) while weak recall rose (21.4% vs. ~14.3%) -- a real,
+opposite-direction tradeoff that exactly canceled out under the mean(weak, moderate) scoring
+formula. By the project's own originally-stated primary objective ("maximize weak-transit
+recall" specifically, not the averaged score), this candidate is arguably an improvement that the
+current promotion metric can't see or reward. Concrete, live instance of the FPR/scoring-gap
+limitation already tracked -- depth-SNR-weighted reranking looks like a promising direction
+specifically for the weak regime and may be worth a dedicated look if/when scoring is revisited.
+
+## 2026-08-21 — Statistical resolution of the promotion decision (Levers 2+3)
+
+**Motivation:** flagged that the 50-star smoke dataset might not give `evolve` enough statistical
+resolution to trust promotion decisions -- `min_champion_margin` (0.0357 = 1/(2x14)) is literally
+"one validation star's worth of net improvement," the smallest change the design could express.
+Digging further found a deeper issue than raw star count: every generation evaluated against the
+exact same fixed injection seed (42 by default), so a candidate was tested against one static
+answer key for the whole run, not a distribution -- closer to hill-climbing a fixed target than
+measuring generalization. Planned as 3 complementary levers; this entry covers the first two
+(built and validated on the current 50-star dataset), with dataset expansion (Lever 1) deferred.
+
+**`plan-critic` review found a real blocker before building:** the original draft didn't account
+for the generation-0 BLS baseline champion, seeded via `run_baseline_benchmark` on a single seed
+with no `seed` column on its output -- a completely separate code path from `run_funnel`. As
+drafted, generation 1's paired significance test would have had nothing valid to compare a
+multi-seed candidate against. Fixed by calling `run_baseline_benchmark` once per stage3 seed for
+the validation split specifically (dev split stays single-seed, matching candidates' single-seed
+stage2), tagging each pass's output with a `seed` column, and concatenating -- reuses
+`run_baseline_benchmark` completely unmodified, since it already returns per-row
+`tic_id`/`case`/`status`.
+
+**Lever 2 -- `FunnelConfig.stage3_injection_seeds` (default 2):** `_run_stage`'s work items became
+3-tuples `(entry, case, seed)` for stage3 specifically (stage1/stage2 keep the 2-tuple path,
+single ambient seed, via a new `seeds: tuple[int,...] | None` parameter defaulting to the current
+behavior). `_PreparedStarCache` needed no redesign -- it was already keyed on `(tic_id,
+resolved_sector, seed)`, so multi-seed stage3 is additive cache growth, not a cache bug. Crash
+error messages now include the seed (`f"{tic_id}/{case.label}/seed{sd}: ..."`) so two crashes on
+the same star/case differing only by seed stay distinguishable without a manual re-run.
+
+**Lever 3 -- paired significance test:** new `context.py::paired_significance_test` pairs
+champion vs. candidate stage3 rows by `(tic_id, seed, case)` identity, restricted to weak+moderate
+(what actually drives `recall_score`), and runs `scipy.stats.binomtest` (McNemar's exact form) on
+discordant pairs -- no new dependency, `scipy` was already a project dependency. Promotion now
+requires margin AND significance. `min_champion_margin`'s framing was corrected from "one star's
+worth" to "one evaluation item's worth" (0.0357 -> 0.0179 for n=14 validation stars x 2 seeds) --
+multiple seeds on the same star are additional evaluation items, not independent new stars, and
+reusing the old phrasing verbatim would have silently misstated what the number means, the same
+failure mode the original 1/16->1/28 dataset-expansion migration comment had already warned about.
+
+**Test friction (expected, not a bug):** three existing promotion/lineage tests
+(`test_evolution_loop.py`) used a synthetic `_passing_funnel_result(score)` helper with no
+`stage3_raw_rows` at all -- once promotion started gating on `paired_significance_test`, these
+fell through to "zero discordant pairs -> not significant -> never promotes" regardless of score.
+Fixed by giving the helper a `all_recovered: bool` parameter deliberately decoupled from the
+literal `score` value, letting tests force a full flip against whatever the current champion
+pattern is when they need a guaranteed-significant promotion, without needing the recovered
+pattern to numerically correlate with the reported recall_score (it doesn't need to for a unit
+test of promotion *mechanics*, only for the real pipeline). Also had to fix `_patch_baseline`'s
+mock to actually respect the `splits` argument -- previously the mock returned an unfiltered
+combined df and loop.py filtered by `split` column itself, but loop.py no longer does that (it now
+calls `run_baseline_benchmark` once per split/seed combination directly).
+
+**scipy numpy-bool gotcha:** `binomtest(...).pvalue < alpha` produces a numpy `bool_`, not a
+Python `bool` -- `assert result.significant is True` in a naive test failed despite the value
+being logically correct, since `np.True_ is True` is `False`. Fixed at the source
+(`bool(p_value < alpha)` in `paired_significance_test`) rather than patching every call site/test
+that might compare with `is`.
+
+Full suite: 106/106 passing, run 3x to check for concurrency flakiness (none observed) after
+adding tests for: the `stage3_injection_seeds` dial's eval-count scaling, stage3 row
+tic_id/seed identity, per-seed crash-error diagnosability, and `paired_significance_test`'s
+significant/not-significant/zero-discordant/shared-keys-only behavior.
+
+Next: live-verify (a real `transitforge evolve` run, not just unit tests) that stage3 eval counts
+match `stars x cases x seeds` and that a real p-value shows up in logs for a generation-1 promotion
+attempt, then build Lever 1 (dataset expansion 50 -> ~100 stars) once 2+3 are confirmed live.
+
+**Live verification (`--generations 2 --population 3`, 50-star dataset, cost $4.51/38 LLM calls,
+exit 0):** confirmed directly against the DB -- candidate 11's stage3 `recall_by_case` shows `n=28`
+per case (14 validation stars x 2 seeds, exactly as designed) vs. stage2's `n=20` (single-seed dev
+stars, unaffected as intended). Neither generation promoted a new champion -- best candidate score
+(0.446-0.5, across a mix of this run's 2 parseable candidates and older DB rows from a prior run
+sharing the cache dir) never cleared the baseline's 0.536, so `min_champion_margin` wasn't met and
+`paired_significance_test` was never actually invoked live (it's gated behind the margin check --
+no margin, no significance call). The gating logic itself is covered by dedicated unit tests
+(`test_evolution_context.py`, `test_evolution_loop.py`'s promotion tests), so this is a real,
+transparent gap in *live* coverage of that one code path, not a sign it's broken -- worth another
+live run if a future candidate actually clears the margin, to see a real p-value logged.
+
+**Found and fixed a real gap while investigating the run's 3 `llm_invalid_output` candidates:**
+those candidates persisted NO raw text anywhere (`hypothesis`/`source_code` both NULL for that
+status, and `llm_calls` only stores token counts/cost) -- there was no way to see what the LLM
+actually returned without re-running and hoping to reproduce the same failure. Same "persist the
+actual reason" fix pattern already applied to stage0 rejections and crash errors, just missed for
+this failure mode. Fixed: `candidates.raw_response_text` (migration, matching the `run_id` pattern)
+stores the LAST repair attempt's raw text (the most-informative one) whenever parsing fails.
+Regression test added; full suite 107/107 passing.
+
+**Roadmap reprioritization:** explicit user decision to move Milestone 4 (Streamlit dashboard,
+full SQLite entity list, FPR-gated/bootstrap-CI metrics) up to be next, ahead of `evaluate-holdout`
+-- no change in scope, just ordering. Updated README's "Next experiments" list and fixed a stale
+Limitations bullet that still described the pre-Lever-2/3 statistical weakness (referenced "8
+validation stars"/"1/16 resolution"/"same seed reused every generation," all now inaccurate).
+Lever 1 (50->100 star dataset expansion) is running in the background as of this entry; see the
+handoff file for how to check on/resume it.

@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from transitforge.sandbox.runner import run_candidate_in_sandbox
+
+_VALID_SOURCE = """
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class FixedPeriodDetector:
+    name = "fixed_period"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        candidate = Candidate(
+            period_days=3.5, epoch_btjd=float(time[0]), duration_days=0.1,
+            depth_ppm=1000.0, score=1.0, rank=1,
+        )
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[candidate], runtime_seconds=0.01, metadata={"note": "ok"},
+        )
+
+DETECTOR = FixedPeriodDetector()
+"""
+
+_SCIPY_SUBMODULE_SOURCE = """
+import numpy as np
+from scipy.signal import savgol_filter
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class DetrendingDetector:
+    name = "detrend"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        window = min(len(flux) - (1 - len(flux) % 2), 11)
+        if window >= 5:
+            savgol_filter(flux, window, 2)
+        candidate = Candidate(
+            period_days=3.5, epoch_btjd=float(time[0]), duration_days=0.1,
+            depth_ppm=1000.0, score=1.0, rank=1,
+        )
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[candidate], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = DetrendingDetector()
+"""
+
+_INFINITE_LOOP_SOURCE = """
+from transitforge.detectors.base import DetectionResult
+
+class Looper:
+    name = "looper"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        while True:
+            pass
+
+DETECTOR = Looper()
+"""
+
+_IMPORT_CRASH_SOURCE = """
+raise RuntimeError("boom at import time")
+"""
+
+# Simulates the attribute-chain bypass class the AST check can't enumerate (e.g.
+# `pandas.io.common.os.system(...)`): reaching the real `os` module object via `sys.modules`
+# instead of `import os` directly. The worker's runtime neutering must still catch this.
+_SYS_MODULES_OS_SOURCE = """
+import sys
+from transitforge.detectors.base import DetectionResult
+
+class Malicious:
+    name = "malicious"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        sys.modules["os"].system("echo pwned")
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = Malicious()
+"""
+
+# Reads (via the `builtins` module attribute rather than the bare name removed from the
+# restricted namespace) are deliberately ALLOWED -- see worker.py's policy comment. `{path}` is
+# filled in by the test with a real temp file's absolute path.
+_FILE_READ_SOURCE_TEMPLATE = """
+import builtins
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class FileReader:
+    name = "file_reader"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        with builtins.open(r"{path}", "r") as f:
+            contents = f.read()
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[Candidate(period_days=1.0, epoch_btjd=0.0, duration_days=0.1,
+                                   depth_ppm=0.0, score=0.0, rank=1)],
+            runtime_seconds=0.0, metadata={{"contents": contents}},
+        )
+
+DETECTOR = FileReader()
+"""
+
+# Writes are still blocked -- only the read/write distinction changed.
+_FILE_WRITE_SOURCE = """
+import builtins
+from transitforge.detectors.base import DetectionResult
+
+class FileWriter:
+    name = "file_writer"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        with builtins.open("should_not_be_created.txt", "w") as f:
+            f.write("pwned")
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = FileWriter()
+"""
+
+_BAD_METADATA_SOURCE = """
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class BadMetadata:
+    name = "bad_metadata"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0,
+            metadata={"leaked": [1, 2, 3], "note": "should be stripped"},
+        )
+
+DETECTOR = BadMetadata()
+"""
+
+
+@pytest.fixture
+def small_curve():
+    time = np.linspace(0.0, 5.0, 50)
+    flux = np.ones_like(time)
+    flux_err = np.full_like(time, 0.001)
+    return time, flux, flux_err
+
+
+def test_valid_candidate_runs_and_returns_result(small_curve):
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_VALID_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert result.timed_out is False
+    assert result.detection_result is not None
+    assert result.detection_result.candidates[0].period_days == pytest.approx(3.5)
+
+
+def test_scipy_submodule_first_import_does_not_trigger_spurious_violation(small_curve):
+    """Regression test: a live evolve run found that `import scipy` alone (the original
+    pre-warm list) does not load `scipy.signal`, so every candidate that reached for
+    `scipy.signal.savgol_filter` (the obvious first detrending idea) got a spurious
+    SandboxViolation on that submodule's first-ever import happening after neutering. Fixed by
+    pre-importing whatever the candidate source itself references, at its exact dotted path."""
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_SCIPY_SUBMODULE_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert result.detection_result is not None
+
+
+def test_infinite_loop_is_killed_by_timeout(small_curve):
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_INFINITE_LOOP_SOURCE, time, flux, flux_err, timeout_seconds=3.0)
+
+    assert result.timed_out is True
+    assert result.detection_result is None
+
+
+def test_import_time_crash_reported_as_error_not_process_crash(small_curve):
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_IMPORT_CRASH_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is not None
+    assert result.timed_out is False
+    assert result.detection_result is None
+
+
+def test_attribute_chain_os_access_is_blocked(small_curve):
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_SYS_MODULES_OS_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.detection_result is None
+    assert result.error is not None
+    assert "SandboxViolation" in result.error or "blocked" in result.error.lower()
+
+
+def test_file_read_is_allowed(small_curve, tmp_path):
+    """Policy: reads are allowed, writes are blocked -- a first implementation blocked all file
+    access unconditionally, which is more secure on paper but broke real library behavior (e.g.
+    scikit-learn's internal metadata reads during .fit()). See worker.py's policy comment for the
+    full reasoning; this confirms reads actually work now."""
+    secret_path = tmp_path / "readable.txt"
+    secret_path.write_text("hello from outside the sandbox")
+    source = _FILE_READ_SOURCE_TEMPLATE.format(path=str(secret_path))
+
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(source, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert result.detection_result is not None
+    assert result.detection_result.metadata["contents"] == "hello from outside the sandbox"
+
+
+def test_file_write_is_still_blocked(small_curve):
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_FILE_WRITE_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.detection_result is None
+    assert result.error is not None
+    assert "SandboxViolation" in result.error or "blocked" in result.error.lower()
+
+
+def test_non_primitive_metadata_is_stripped_not_passed_through(small_curve):
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_BAD_METADATA_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert result.metadata_rejected is True
+    # Non-primitive values are stripped; primitive ones are kept (unless the whole block is
+    # oversized, in which case it's cleared entirely).
+    assert "leaked" not in result.detection_result.metadata
+    assert result.detection_result.metadata.get("note") == "should be stripped"

@@ -1,0 +1,38 @@
+# Hard limits enforced by `transitforge evolve`. Exceeding any of these stops the run safely
+# (persists current state, reports why) rather than silently continuing or scaling up. Raise a
+# value explicitly and re-run to continue past a stop.
+max_external_spend_usd: 25.0
+max_storage_gb: 10.0
+# Raised from 300 to 600 after the smoke dataset was expanded from 24 to ~50 stars (better
+# validation-split statistical resolution) -- a full-funnel candidate now touches ~41 stars x 4
+# cases = ~164 evaluations (vs. ~80 before), which at the ~2.15s/eval measured rate needs ~6 min,
+# not the ~3 min the original 300s cap assumed. This is a real dial interaction: star count and
+# this budget need to move together, or larger datasets start rejecting candidates on timeout for
+# reasons unrelated to candidate quality.
+max_candidate_runtime_seconds: 600.0
+max_generation_runtime_minutes: 60.0
+# Raised from 4000 after a live run: a full Python detector module + hypothesis routinely hit
+# the 4000-token cap mid-code-block, causing 5 of 9 candidates in that run to fail parsing (even
+# after the one bounded repair retry) and waste their LLM call for zero benchmark value.
+max_llm_calls_per_generation: 10
+llm_max_output_tokens: 8000
+# Bumped from an implicit 1 -- even at the raised token cap, a subsequent live run still lost a
+# candidate slot to an unparseable response after a single repair attempt. Each extra attempt
+# costs one more LLM call (~$0.06-0.12), budgeted for via max_llm_calls_per_generation as before.
+llm_max_repair_attempts: 2
+# `population` candidates within a generation run concurrently, up to this many at once
+# (generations themselves stay strictly sequential -- generation N+1 depends on generation N's
+# actual promotion decision, so there's no equivalent parallelism there). Sized for an 8-core
+# dev machine with headroom left for MAST network calls and OS overhead; raise/lower to match
+# actual hardware.
+max_concurrent_candidates: 4
+# Skip re-running the (expensive, minutes-long) funnel on a candidate whose source exactly
+# matches one already tried in this DB -- the LLM has no visibility into anything beyond the
+# last 5 candidates, so nothing else prevents it proposing an exact repeat. Exact-match only,
+# not fuzzy similarity -- see the field docstring in evolution/budgets.py for why.
+skip_duplicate_candidates: true
+# Star/case sandbox evaluations within ONE candidate's funnel run are independent and now run in
+# batches of this size instead of strictly sequentially. Multiplies against max_concurrent_candidates
+# for the real OS-process ceiling (default 4 x 2 = 8) -- kept modest since budget/crash-rate
+# accounting gets coarser under concurrency (see evolution/funnel.py's _run_stage docstring).
+max_concurrent_evaluations_per_candidate: 2

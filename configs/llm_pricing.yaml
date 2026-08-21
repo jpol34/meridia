@@ -1,0 +1,14 @@
+# Approximate per-1k-token USD pricing, used only for budget estimation in `transitforge evolve`.
+# These are placeholder figures -- verify against current Anthropic published pricing before
+# relying on them for anything beyond a rough budget guard. Not used for billing; Anthropic's
+# actual invoice is the source of truth for real spend.
+models:
+  claude-sonnet-5:
+    input_usd_per_1k: 0.003
+    output_usd_per_1k: 0.015
+  claude-opus-5:
+    input_usd_per_1k: 0.015
+    output_usd_per_1k: 0.075
+  claude-haiku-4-5-20251001:
+    input_usd_per_1k: 0.0008
+    output_usd_per_1k: 0.004

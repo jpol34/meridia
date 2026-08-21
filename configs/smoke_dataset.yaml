@@ -1,0 +1,224 @@
+name: smoke
+description: >
+  ~100-star curated smoke dataset for development, CI-like smoke testing, and cheap candidate
+  elimination. Static list, not a dynamic MAST query, for full reproducibility. Stars are
+  confirmed TESS-discovered planet hosts (NASA Exoplanet Archive, disc_facility ~ TESS,
+  disc_year <= 2021), chosen because a confirmed discovery implies a usable SPOC light curve
+  exists in an early sector. `sector: null` lets download_light_curve auto-resolve the first
+  available SPOC sector; only Pi Mensae (used in the Milestone 1 demo) has a pinned sector.
+  Expanded from the original 24 (disc_year < 2020) to ~50 (disc_year <= 2020) after Milestone 3's
+  live evolve runs found the 8-validation-star resolution too coarse to distinguish a real
+  candidate improvement from single-star noise -- split assignment is a pure hash of
+  (seed, tic_id), so the original 24 stars keep the exact same dev/validation/holdout split they
+  always had; only the newly added stars get freshly assigned. Expanded again from ~50 to ~100
+  (Lever 1 of the statistical-resolution plan, disc_year <= 2020 -> <= 2021) after Levers 2+3
+  (multi-seed stage3 injection + paired significance testing) were built and live-verified on the
+  50-star dataset first -- same reasoning as before: the existing 50 stars keep their exact split
+  assignment (pure hash of (seed, tic_id)), only the 50 newly added stars get freshly assigned.
+  New stars queried via the NASA Exoplanet Archive TAP sync API (pscomppars table, distinct
+  tic_id/hostname/disc_year where disc_facility like '%TESS%'), deduplicated against the existing
+  50, taking the earliest-discovered (all of disc_year=2020, then disc_year=2021 sorted by
+  hostname) to reach exactly 50 new stars -- same "earlier discovery -> more likely to have a
+  reliable early-sector SPOC light curve" rationale as the original selection.
+
+stars:
+  - tic_id: "261136679"   # HD 39091 / Pi Mensae -- Milestone 1 demo star
+    sector: 1
+  - tic_id: "394137592"   # HD 1397
+    sector: null
+  - tic_id: "266980320"   # HD 219666
+    sector: null
+  - tic_id: "120896927"   # HD 15337
+    sector: null
+  - tic_id: "307210830"   # L 98-59
+    sector: null
+  - tic_id: "259377017"   # TOI-270
+    sector: null
+  - tic_id: "413248763"   # GJ 357
+    sector: null
+  - tic_id: "98796344"    # LTT 1445 A
+    sector: null
+  - tic_id: "181804752"   # LP 791-18
+    sector: null
+  - tic_id: "52368076"    # TOI-125
+    sector: null
+  - tic_id: "55652896"    # TOI-216
+    sector: null
+  - tic_id: "178155732"   # HR 858
+    sector: null
+  - tic_id: "29857954"    # TOI-172
+    sector: null
+  - tic_id: "279741379"   # GJ 143
+    sector: null
+  - tic_id: "25155310"    # WASP-126
+    sector: null
+  - tic_id: "271893367"   # TOI-150
+    sector: null
+  - tic_id: "403224672"   # HD 213885
+    sector: null
+  - tic_id: "425997655"   # HD 23472
+    sector: null
+  - tic_id: "290131778"   # HD 202772 A
+    sector: null
+  - tic_id: "179317684"   # TOI-163
+    sector: null
+  - tic_id: "410214986"   # DS Tuc A
+    sector: null
+  - tic_id: "267263253"   # HD 2685
+    sector: null
+  - tic_id: "441462736"   # HD 221416
+    sector: null
+  - tic_id: "410153553"   # LHS 3844
+    sector: null
+  - tic_id: "441420236"   # AU Mic
+    sector: null
+  - tic_id: "370133522"   # GJ 1252
+    sector: null
+  - tic_id: "452866790"   # GJ 3473
+    sector: null
+  - tic_id: "260647166"   # HD 108236
+    sector: null
+  - tic_id: "269701147"   # HD 191939
+    sector: null
+  - tic_id: "199376584"   # HD 332231
+    sector: null
+  - tic_id: "130181866"   # HD 63433
+    sector: null
+  - tic_id: "22221375"    # HD 86226
+    sector: null
+  - tic_id: "201248411"   # HIP 65 A
+    sector: null
+  - tic_id: "166527623"   # HIP 67522
+    sector: null
+  - tic_id: "234994474"   # L 168-9
+    sector: null
+  - tic_id: "260004324"   # LHS 1815
+    sector: null
+  - tic_id: "70899085"    # LP 714-47
+    sector: null
+  - tic_id: "36724087"    # LTT 3780
+    sector: null
+  - tic_id: "183985250"   # LTT 9779
+    sector: null
+  - tic_id: "54002556"    # NGTS-11
+    sector: null
+  - tic_id: "254113311"   # TOI-1130
+    sector: null
+  - tic_id: "231702397"   # TOI-122
+    sector: null
+  - tic_id: "103633434"   # TOI-1235
+    sector: null
+  - tic_id: "467179528"   # TOI-1266
+    sector: null
+  - tic_id: "89020549"    # TOI-132
+    sector: null
+  - tic_id: "260128333"   # TOI-1338 A
+    sector: null
+  - tic_id: "140691463"   # TOI-157
+    sector: null
+  - tic_id: "183120439"   # TOI-169
+    sector: null
+  - tic_id: "285048486"   # TOI-1728
+    sector: null
+  - tic_id: "172370679"   # TOI-1899
+    sector: null
+  - tic_id: "237913194"    # TIC 237913194
+    sector: null
+  - tic_id: "305048087"    # TOI-237
+    sector: null
+  - tic_id: "94986319"     # TOI-421
+    sector: null
+  - tic_id: "257605131"    # TOI-451
+    sector: null
+  - tic_id: "339672028"    # TOI-481
+    sector: null
+  - tic_id: "200322593"    # TOI-540
+    sector: null
+  - tic_id: "377064495"    # TOI-561
+    sector: null
+  - tic_id: "1003831"      # TOI-564
+    sector: null
+  - tic_id: "280206394"    # TOI-677
+    sector: null
+  - tic_id: "150428135"    # TOI-700
+    sector: null
+  - tic_id: "178819686"    # TOI-763
+    sector: null
+  - tic_id: "306996324"    # TOI-776
+    sector: null
+  - tic_id: "55525572"     # TOI-813
+    sector: null
+  - tic_id: "193641523"    # TOI-824
+    sector: null
+  - tic_id: "460205581"    # TOI-837
+    sector: null
+  - tic_id: "33595516"     # TOI-849
+    sector: null
+  - tic_id: "66561343"     # TOI-892
+    sector: null
+  - tic_id: "261867566"    # TOI-905
+    sector: null
+  - tic_id: "146520535"    # TOI-942
+    sector: null
+  - tic_id: "44792534"     # TOI-954
+    sector: null
+  - tic_id: "404340025"    # WASP-108
+    sector: null
+  - tic_id: "267574918"    # WD 1856+534
+    sector: null
+  - tic_id: "34068865"     # GJ 367
+    sector: null
+  - tic_id: "383390264"    # HD 110082
+    sector: null
+  - tic_id: "73228647"     # HD 110113
+    sector: null
+  - tic_id: "349488688"    # HD 152843
+    sector: null
+  - tic_id: "320004517"    # HD 183579
+    sector: null
+  - tic_id: "264678534"    # HD 207897
+    sector: null
+  - tic_id: "263003176"    # HD 5278
+    sector: null
+  - tic_id: "453211454"    # HD 63935
+    sector: null
+  - tic_id: "237222864"    # HIP 97166
+    sector: null
+  - tic_id: "396562848"    # LHS 1478
+    sector: null
+  - tic_id: "77156829"     # LHS 1678
+    sector: null
+  - tic_id: "172900988"    # TIC 172900988 Aa
+    sector: null
+  - tic_id: "257060897"    # TIC 257060897
+    sector: null
+  - tic_id: "366989877"    # TOI-1054
+    sector: null
+  - tic_id: "299799658"    # TOI-1062
+    sector: null
+  - tic_id: "29960110"     # TOI-1201
+    sector: null
+  - tic_id: "23434737"     # TOI-1203
+    sector: null
+  - tic_id: "287156968"    # TOI-1230
+    sector: null
+  - tic_id: "447061717"    # TOI-1231
+    sector: null
+  - tic_id: "288735205"    # TOI-1259 A
+    sector: null
+  - tic_id: "355867695"    # TOI-1260
+    sector: null
+  - tic_id: "163539739"    # TOI-1278
+    sector: null
+  - tic_id: "219854185"    # TOI-1296
+    sector: null
+  - tic_id: "237104103"    # TOI-1298
+    sector: null
+  - tic_id: "395171208"    # TOI-1333
+    sector: null
+  - tic_id: "375506058"    # TOI-1431
+    sector: null
+  - tic_id: "258514800"    # TOI-1444
+    sector: null
+  - tic_id: "409794137"    # TOI-1478
+    sector: null

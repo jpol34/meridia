@@ -1,0 +1,484 @@
+# TransitForge
+
+TransitForge is an experiment in whether an LLM-driven **generate → evaluate → analyze failures
+→ modify → re-evaluate** loop can discover exoplanet transit-detection pipelines that outperform
+a conventional Box Least Squares (BLS) baseline on **weak** transits in real NASA TESS
+light-curve data, at a fixed false-positive rate.
+
+## Scientific hypothesis
+
+> Can an LLM-driven research loop discover transit-detection pipelines that outperform a
+> conventional BLS baseline on weak signals at the same false-positive rate?
+
+This is a genuine experiment. The benchmark is designed so an AI-generated detector can
+legitimately lose to the baseline — scientific integrity of the comparison matters more than
+making the AI look good. See the original project spec for the full design (staged funnel
+benchmarking, sealed holdout evaluation, budget controls, sandboxed candidate execution, cost
+accounting) — most of that is **not yet built**; see Limitations below.
+
+## Current status: Milestones 1-3
+
+This repository implements the first three milestones: a `transitforge demo` command proving the
+scientific harness works end-to-end on real data (Milestone 1); `transitforge prepare-data` (a
+curated, reproducible ~24-star smoke dataset with deterministic dev/validation/holdout splits by
+TIC ID) and `transitforge benchmark-baseline` (BLS baseline recall-by-difficulty metrics and
+throughput measurement across that dataset) (Milestone 2); and `transitforge evolve` — an
+autonomous LLM research loop that proposes detector variants, executes them in a subprocess
+sandbox, benchmarks them through a staged funnel, and selects each generation's champion
+(Milestone 3). It does **not** yet include the SQLite full entity list, Streamlit dashboard, the
+~200-500 star "default" dataset, Docker-level sandboxing, or FPR-gated/bootstrap-CI metrics —
+those are future milestones (see Limitations below).
+
+What `transitforge demo` does:
+
+1. Downloads and locally caches a real TESS SPOC PDCSAP light curve (default target: TIC
+   261136679, Pi Mensae, Sector 1) via `lightkurve`.
+2. Cleans it: drops NaNs, filters non-zero quality flags, sigma-clips outliers, normalizes to
+   unit median flux.
+3. Injects one synthetic transit via `batman-package`, deterministically, given
+   `(time, flux, InjectionParams)` — no duplicate light curves are persisted, only the injection
+   parameters (batman's transit model has no internal RNG).
+4. Plots before/after injection to `output/demo/before_after_injection.png`.
+5. Runs an `astropy.timeseries.BoxLeastSquares` baseline with an explicit bounded period range
+   (0.5–15 days) and duration grid, to keep the demo fast (~3s wall-clock end to end on this
+   machine, including the network download).
+6. Classifies the top BLS candidate as exact / harmonic / not-recovered against the injected
+   ground truth.
+7. Runs a small injection/recovery benchmark across easy / moderate / weak / no-injection-control
+   cases and prints a recall summary.
+8. Prints wall-clock time, CPU time, and peak memory for the run.
+
+## Architecture
+
+```
+src/transitforge/
+    data/            download.py (lightkurve wrapper + error handling), cache.py (per-file
+                        JSON download cache), dataset_config.py (curated star-list YAML schema),
+                        splits.py (deterministic dev/validation/holdout assignment by TIC ID),
+                        dataset_manifest.py (dataset-level manifest: stars + splits + status),
+                        prepare.py (prepare-data orchestration)
+    preprocessing/    clean.py (NaN/quality/sigma-clip/normalize)
+    injection/        inject.py (deterministic batman-based injection), sampling.py
+                        (geometrically-valid deterministic per-star injection parameters)
+    detectors/        base.py (TransitDetector Protocol, DetectionResult, Candidate)
+                       baseline/bls.py (BLSDetector — the baseline the loop must eventually beat)
+    evaluation/        recovery.py (exact/harmonic/not-recovered classification)
+                        benchmark.py (single-star injection/recovery benchmark loop)
+                        baseline_benchmark.py (multi-star orchestration, recall aggregation,
+                        throughput measurement)
+    llm/              provider.py (LLMProvider Protocol, cost estimation), anthropic_provider.py
+                        (the only implementation), prompts.py (system prompt, context-building,
+                        delimited hypothesis/code extraction)
+    sandbox/          validate.py (Stage 0 AST static check — necessary but not sufficient),
+                        worker.py (subprocess entrypoint — the actual security boundary: runtime
+                        neutering of os/subprocess/socket/shutil/io before candidate execution),
+                        runner.py (spawns the worker subprocess, enforces timeout + memory
+                        watchdog, validates returned metadata)
+    evolution/        store.py (SQLite: candidates/candidate_metrics/llm_calls), budgets.py
+                        (Budgets, BudgetTracker — worst-case preflight cost check), funnel.py
+                        (Stage 0-3 staged benchmarking funnel), context.py (compact LLM context
+                        building), loop.py (the generation loop, champion promotion)
+    utils/            timing.py (Timer / RunStats — wall/CPU/peak-memory)
+    cli/              main.py (typer CLI: `demo`, `prepare-data`, `benchmark-baseline`, `evolve`)
+configs/
+    smoke_dataset.yaml (curated ~24-star smoke dataset), budgets.yaml, funnel.yaml,
+    llm_pricing.yaml (approximate, user-verify pricing for budget estimation)
+```
+
+`TransitDetector` is a `Protocol` (`detect(time, flux, flux_err) -> DetectionResult`) so that
+later milestones' LLM-generated detectors and staged-funnel evaluator can call any conforming
+detector identically to `BLSDetector`, without changing this interface.
+
+The `src/` package layout is used instead of the original spec's flat layout — functionally
+equivalent, safer for packaging.
+
+## Setup
+
+Requires Python 3.12+ (developed and tested on Python 3.13, Windows).
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\pip install -e ".[dev]"
+```
+
+### Windows / `batman-package` note
+
+`batman-package`'s C extension needs `distutils`, which was removed from the Python standard
+library in 3.12+. `setuptools` (a project dependency) provides a compatibility shim that
+transparently restores `import distutils` at interpreter startup, so a normal
+`pip install -e ".[dev]"` is sufficient — no separate compiler setup needed on Windows with a
+recent PyPI wheel of `batman-package`.
+
+## Environment variables
+
+`ANTHROPIC_API_KEY` is required for `transitforge evolve` (Milestone 3) — it makes real, billed
+calls to the Anthropic API. The CLI loads a `.env` file in the repo root at startup (via
+`python-dotenv`) if present, so the simplest setup is a local `.env` with a single line:
+
+```
+ANTHROPIC_API_KEY=sk-ant-...
+```
+
+`.env` is gitignored — never commit it. `demo`, `prepare-data`, and `benchmark-baseline` don't
+need it.
+
+## CLI commands
+
+```powershell
+transitforge demo [--tic-id TEXT] [--sector INT] [--cache-dir PATH] [--output-dir PATH] [--seed INT]
+
+transitforge prepare-data [--dataset-config PATH] [--cache-dir PATH] [--output-manifest PATH]
+    [--seed INT] [--dev-ratio FLOAT] [--validation-ratio FLOAT] [--holdout-ratio FLOAT]
+
+transitforge benchmark-baseline [--dataset-manifest PATH] [--cache-dir PATH] [--output-dir PATH]
+    [--split dev|validation|holdout ...] [--allow-holdout] [--seed INT]
+
+transitforge evolve [--generations INT] [--population INT] [--dataset-manifest PATH]
+    [--cache-dir PATH] [--model TEXT] [--budgets-config PATH] [--funnel-config PATH]
+    [--pricing-config PATH] [--seed INT] [--output-dir PATH]
+```
+
+`benchmark-baseline` refuses to include the `holdout` split unless `--allow-holdout` is passed —
+this is the spec's "prevent leakage in code, not merely by convention" requirement, enforced now
+ahead of the full `evaluate-holdout` command. `evolve` goes further: the holdout split is
+structurally unreachable from its staged funnel — no parameter anywhere in the `evolve` code path
+accepts or can express `SplitName.HOLDOUT`, so there's no flag to guard because there's no way to
+ask for it in the first place.
+
+Command names are flat (`prepare-data`, `benchmark-baseline`, `evolve`), not the spec's
+illustrative nested `benchmark baseline` — Typer collapses a Typer sub-app with exactly one
+registered command the same way it collapses the top-level app when only `demo` existed, which
+would break the spec's literal two-word invocation; the spec explicitly allows syntax to differ
+from its examples.
+
+Future milestones will add `evaluate-holdout`, `dashboard`, and `storage-report`.
+
+## Benchmark methodology
+
+**Milestone 1** (`demo`): a single real TESS light curve (Pi Mensae, Sector 1) has one synthetic
+transit injected at four difficulty levels (Rp/Rs = 0.12 / 0.06 / 0.025, plus a no-injection
+control), and the BLS baseline is run on each — a smoke-test-scale demonstration only.
+
+**Milestone 2** (`prepare-data` + `benchmark-baseline`): a curated, reproducible ~24-star smoke
+dataset (`configs/smoke_dataset.yaml`) is downloaded/cached and split by TIC ID into
+dev/validation/holdout using a deterministic `sha256(seed:tic_id)` hash (independent of dataset
+order/size, so splits stay stable as a larger "default" dataset is added later). Each star gets a
+geometrically-valid, deterministically-sampled synthetic transit (`injection/sampling.py`: period
+bounded well inside the BLS search grid and below the single-sector baseline, impact parameter
+sampled non-grazing, inclination derived from it, duration checked against the BLS duration grid
+with rejection-resampling if out of range) at the same four difficulty levels as `demo`, run
+through the BLS baseline, and aggregated into a recall-by-difficulty-case table plus per-star and
+aggregate throughput (evaluations/hour). Still a smoke-scale benchmark (17 stars in dev+validation
+by default) — the ~200-500 star "default" dataset and full FPR-controlled/bootstrap-CI metrics are
+future milestones.
+
+**Milestone 3** (`evolve`): generation 0's champion is the BLS baseline, benchmarked once via
+`run_baseline_benchmark` so there's a real number to beat. Each generation, the LLM proposes
+`--population` detector variants (one combined hypothesis+code call each, with one bounded repair
+retry on malformed output) given a compact context (current champion's source + recall-by-case,
+its single weakest case, up to 5 recent candidates' outcomes, remaining budget) — never the full
+benchmark CSV or raw light curves. Each candidate runs through a staged funnel sized to the smoke
+dataset: Stage 0 AST static validation → Stage 1 smoke test (3 dev stars, any crash rejects) →
+Stage 2 development benchmark (all 9 dev stars; must reach `dev_promotion_fraction` × the
+champion's dev `recall_score` to advance) → Stage 3 validation benchmark (all 8 validation stars).
+`recall_score = mean(weak_recall, moderate_recall)` — the spec's stated primary objective. A
+generation's best Stage-3 survivor becomes champion only on improvement of at least
+`min_champion_margin` (default 1/16) over the incumbent — not just any positive delta, since 8
+validation stars gives only 1/16 resolution and a fixed injection seed reused every generation
+(see Limitations). Holdout is never touched by any of this. All candidates run out-of-process in
+`sandbox/worker.py` (see Limitations and Sandbox security below), with a per-star timeout
+(`funnel.per_star_timeout_seconds`) and a per-candidate cumulative runtime cap
+(`budgets.max_candidate_runtime_seconds`, enforced as a running total across every star/case a
+candidate touches, not a per-call limit).
+
+### Sandbox security model
+
+Candidate code is untrusted. Two independent layers, not one:
+
+1. **Stage 0 AST static check** (`sandbox/validate.py`) — import allowlist (numpy/scipy/pandas/
+   astropy/sklearn/math/itertools/collections/functools/dataclasses/typing/time/
+   transitforge.detectors.base only) plus rejection of `os`/`sys`/`subprocess`/`socket`/`shutil`/
+   etc. and calls to `open`/`eval`/`exec`/`compile`/`__import__`/dunder-`getattr`. **This alone is
+   not sufficient** — an allowed import can expose `os`/`subprocess` as a plain attribute of its
+   own internals (e.g. reaching the real `os` module via `sys.modules["os"]` or a library's
+   internal attribute chain), which is neither an `Import` node nor a dunder-`getattr` call.
+2. **Runtime neutering inside the worker subprocess** (`sandbox/worker.py`), applied before any
+   candidate code executes: the real `os.system`/`popen`/`remove`/`rename`,
+   `subprocess.Popen`/`run`/`call`/`check_output`, `socket.socket`, and
+   `shutil.rmtree`/`copy*`/`move` are monkeypatched to raise `SandboxViolation`
+   unconditionally — so however candidate code reaches one of those module objects, the function
+   it calls is already disabled. `os.open`/`io.open`/`builtins.open` are **write-blocked, not
+   read-blocked**: opening a file in a write/append/create/truncate mode raises
+   `SandboxViolation`, but a plain read succeeds. This is a deliberate, disclosed relaxation from
+   an earlier fully-blocking version — blocking all file access broke real library-internal
+   behavior (e.g. scikit-learn's `.fit()` reads its own installed package's `entry_points.txt` on
+   every call), and unconditionally blocking reads means *any* library doing similar internal
+   metadata/config/cache access breaks the same way, discovered one live-run failure at a time.
+   See Limitations for the residual risk this accepts.
+
+The worker process also runs with a minimal explicit environment (no inherited
+`ANTHROPIC_API_KEY` or other secrets), a throwaway `cwd`, a hard subprocess timeout, and a
+`psutil` memory watchdog. `DetectionResult.metadata` is validated on the way out (primitives
+only, <2KB) so even a successful read has nowhere high-bandwidth to smuggle data through. See
+Limitations for what's still not covered (network egress, arbitrary file reads, C-level file APIs
+that bypass `io.open` entirely).
+
+## Resource / budget controls
+
+`configs/budgets.yaml`: `max_external_spend_usd` (default 25), `max_storage_gb` (10),
+`max_candidate_runtime_seconds` (300, cumulative per candidate), `max_generation_runtime_minutes`
+(60), `max_llm_calls_per_generation` (10), `llm_max_output_tokens` (8000 — raised from an initial
+4000 after a live run found that too tight for a full hypothesis + detector module, an explicit
+cap on every Anthropic request). `BudgetTracker` checks a **worst-case preflight bound** before every LLM call
+— `already_spent + estimate_cost_usd(model, len(prompt)//4, max_output_tokens)` — not just
+already-accumulated spend, since a single call's true cost isn't known until it completes and
+nothing else bounds response length. Exceeding any budget stops the run safely (finishes
+persisting the current generation's completed work, doesn't start a new LLM call), reports why,
+and requires raising the value in `budgets.yaml` to continue. `configs/llm_pricing.yaml` holds
+approximate per-model pricing for the cost estimate — verify against current published Anthropic
+pricing; it's not used for actual billing.
+
+`max_llm_calls_per_generation` is scoped **per `evolve` invocation**, not per DB file — the
+SQLite store is intentionally shared/persistent across separate invocations that reuse the same
+`--cache-dir` (duplicate-candidate detection and lineage want that continuity), but each
+invocation gets its own `run_id` so its generation-1 call count doesn't inherit an unrelated
+prior invocation's already-spent budget. `max_external_spend_usd`, by contrast, is a genuine
+lifetime-cumulative ceiling across the whole DB file, by design.
+
+### Within-generation concurrency
+
+The `population` candidates in a generation run concurrently (up to `max_concurrent_candidates`,
+default 4), via a `ThreadPoolExecutor` — they're independent of each other within a generation
+(each proposed against the same fixed champion, only compared against siblings after all finish).
+Generations themselves stay strictly sequential — generation N+1's prompt depends on generation
+N's actual promotion decision, so there's no equivalent parallelism there.
+
+This required two real thread-safety fixes, not just wrapping the existing loop in an executor:
+`EvolutionStore` (`evolution/store.py`) is opened with `check_same_thread=False` and WAL mode,
+with every method holding an internal lock for its full read-modify-write, since sqlite3
+connections aren't safe for concurrent use across threads by default. `BudgetTracker`
+(`evolution/budgets.py`) reserves a call's worst-case cost/call-count under a lock the moment
+`check_before_llm_call` passes, released once the real cost is committed via
+`store.insert_llm_call` — without this, several concurrent candidates could all pass the same
+stale "not over budget yet" check before any of their cost was actually recorded, overshooting
+the budget by up to `max_concurrent_candidates` calls' worth instead of one. The release must
+happen *before* the commit, not after — committing first leaves a window where the same call is
+simultaneously reserved and committed, double-counting it and causing spurious rejections for
+other in-flight candidates (caught by a concurrency test that had this order backwards during
+development, not by a live run).
+
+### Duplicate-candidate detection
+
+`summarize_recent_candidates` only shows the LLM the last 5 candidates' outcomes, so nothing
+stops it proposing an exact repeat of something tried many generations earlier. With
+`skip_duplicate_candidates: true` (default, `configs/budgets.yaml`), a candidate whose source
+exactly matches (after whitespace-stripping) an already-tried candidate's is skipped before the
+expensive, minutes-long funnel run — persisted with status `skipped_duplicate` for lineage, but
+never scored. The seen-source set is seeded from the store at the start of a run, so it also
+catches a repeat against an earlier `evolve` run sharing the same DB file, not just candidates
+from the current process. Deliberately exact-match only, not fuzzy/AST similarity — a looser
+threshold needs its own tuning and risks skipping genuinely different candidates that happen to
+look similar, which is worse than occasionally missing a near-duplicate. Set the dial to `false`
+to disable, e.g. when deliberately testing how repetitive the LLM's proposals are.
+
+### Funnel wall-clock reduction
+
+A candidate that reaches stage3 does roughly (3 stage1 + ~20 stage2 dev + ~14 stage3 validation)
+stars × 4 difficulty cases ≈ 150 sandboxed subprocess evaluations, each paying its own Python
+startup + numpy/scipy/astropy/sklearn import cost — the dominant wall-clock cost of `evolve`.
+Three dials cut this without changing `recall_score`'s definition or the promotion logic:
+
+- **`skip_control_before_stage3`** (`configs/funnel.yaml`, default `true`): the no-injection
+  `control` case is diagnostic-only (an FPR signal, never read by `recall_score_from_recall_by_case`)
+  and is skipped at stage1/stage2. `easy` is deliberately kept at every stage even though it's also
+  excluded from `recall_score` — it feeds `evolution/context.py`'s `monotonicity_warning`, which has
+  already caught a real candidate bug, and most candidates never reach stage3, so disabling it early
+  would silently remove that bug-catcher for the majority of every run. Stage3 always runs the full
+  4-case battery.
+- **In-process star-data cache** (`_PreparedStarCache` in `evolution/funnel.py`): `clean_light_curve`
+  and `sample_base_params` are pure functions of `(tic_id, resolved_sector, seed)` with a fixed seed
+  per run, but previously reran from scratch for every star, every candidate, every generation —
+  and stage1's stars are a strict prefix of stage2's, so even one candidate's own run repeated the
+  work. Now cached once per `run_evolution()` call, shared across every candidate/generation in that
+  run. Deliberately in-process-only, not persisted to disk or shared across separate `evolve`
+  invocations (unlike the SQLite store, which intentionally is shared, for dedup/lineage) — and
+  implemented inline in `funnel.py` rather than a separate module, so it keeps calling
+  `download_light_curve`/`clean_light_curve`/`sample_base_params` through the same names the test
+  suite already exercises. Raw FITS downloads were already disk-cached separately
+  (`data/cache.py`'s `CacheManifest`) — this only saves the CPU-bound cleaning/sampling on top of
+  that, so it's the smallest win of the three.
+- **`max_concurrent_evaluations_per_candidate`** (`configs/budgets.yaml`, default `2`): star/case
+  evaluations within one candidate's funnel run are fully independent (own tempdir, own subprocess)
+  and now dispatch in batches of this size via a thread pool instead of strictly one at a time —
+  multiplies against `max_concurrent_candidates` for the real OS-process ceiling (default 4×2=8).
+  Two named, bounded precision costs from batching, not bugs: the runtime-budget check happens
+  *between* batches, so overshoot can reach `(batch_size - 1) × per_star_timeout_seconds` instead of
+  one eval's worth; and stage1's "reject on first crash" fast-path can run up to `batch_size - 1`
+  extra evaluations before a crash is observed. Both bounded by the same small batch size and
+  explicitly accepted, not silent.
+
+### Statistical resolution of the promotion decision
+
+The 50-star smoke dataset (20 dev / 14 validation / 16 holdout) bounds how finely `evolve` can
+resolve "did this candidate actually get better" — `min_champion_margin` is literally the smallest
+net-recall change the current design can express. A deeper issue than raw star count: every
+generation was evaluated against the exact same fixed injection seed, so a candidate was tested
+against one static answer key for a whole run, not a distribution — closer to hill-climbing a
+fixed target than measuring generalization. Two dials address this without changing
+`recall_score`'s definition or what counts as a pass at stage1/stage2 — only how rigorously the
+*stage3 promotion decision* is justified:
+
+- **`stage3_injection_seeds`** (`configs/funnel.yaml`, default `2`): stage3 (the validation pass
+  that drives promotion) evaluates each star/case against this many distinct injection
+  realizations — seeds `[seed, seed+1000, ..., seed+1000*(k-1)]`, derived deterministically from
+  the CLI `--seed`, via `sample_base_params(tic_id, time, seed)` (`injection/sampling.py`), which
+  genuinely varies period/impact-parameter/geometry per seed, not just noise. Stage1/stage2 stay
+  single-seed — full rigor only where the promotion number actually comes from, same reasoning as
+  `skip_control_before_stage3`. Roughly doubles stage3 cost at the default. **Honesty note:** this
+  reduces, but does not eliminate, the fixed-answer-key risk — every generation and candidate in
+  one `evolve` invocation still sees the same fixed (now 2, not 1) injection realizations, not a
+  true distribution.
+- **Paired significance test** (`context.py::paired_significance_test`): a new champion must clear
+  BOTH `min_champion_margin` (recalibrated to `1/(2 × n_validation_stars × stage3_injection_seeds)`
+  — "one evaluation item's worth" of margin, not "one star's worth", now that a star contributes
+  more than one item) AND a paired McNemar's exact test (`scipy.stats.binomtest` on discordant
+  weak/moderate pairs, pairing champion vs. candidate by shared `(tic_id, seed, case)` identity,
+  alpha=0.05). This guards against both a large-looking-but-noisy margin and a
+  significant-but-practically-trivial one. The generation-0 BLS baseline is benchmarked once per
+  stage3 seed (tagged with a `seed` column) specifically so it's paired-compatible with candidates
+  from generation 1 onward, not just from whenever a candidate first gets promoted.
+
+Deferred: expanding the 50-star dataset itself (more independent stars, not just more seeds per
+star) is a natural third lever, planned but not yet built — the two above were validated first on
+the current dataset so a bug in the paired-test machinery wouldn't be tangled up with a
+simultaneously-changed dataset.
+
+## Current results
+
+**Milestone 1** — a single `transitforge demo` run against Pi Mensae Sector 1 (18,264 cadences,
+injected period 3.5 d, Rp/Rs sweep 0.12/0.06/0.025): BLS baseline recovered the injected period
+**exactly** at all three injected difficulty levels, with no spuriously strong candidate on the
+no-injection control. Total wall-clock: ~3.4s (including the real MAST download); CPU: ~2.9s; peak
+memory: ~244MB.
+
+**Milestone 2** — `transitforge prepare-data` against the real 24-star smoke dataset: **24/24
+stars downloaded successfully**, no failures, split 9 dev / 8 validation / 7 holdout.
+`transitforge benchmark-baseline` (dev+validation, 17 stars, 68 injection/recovery evaluations):
+
+| Case | n | Recall (exact+harmonic) | Exact-only |
+|------|---|--------------------------|------------|
+| easy (Rp/Rs=0.12) | 17 | 94.1% | 88.2% |
+| moderate (Rp/Rs=0.06) | 17 | 64.7% | 58.8% |
+| weak (Rp/Rs=0.025) | 17 | 17.6% | 17.6% |
+
+Unlike Milestone 1's single bright, high-cadence star (where even the weak case was trivially
+recovered), this multi-star benchmark shows a genuinely difficulty-dependent recall curve — the
+kind of signal the eventual evolution loop needs a real chance to improve on. Throughput: **~1331
+evaluations/hour end-to-end** (including per-star MAST search + cleaning overhead), **~6383
+evaluations/hour detector-only** (pure BLS compute). Total wall-clock: ~184s; CPU: ~45s; peak
+memory: ~253MB.
+
+**Milestone 3** — `transitforge evolve --generations 3 --population 3` against the real smoke
+dataset, using `claude-sonnet-5`: baseline (generation 0) validation `recall_score` (mean of
+weak+moderate recall over 8 validation stars) = **0.500**. Of 9 candidate slots across 3
+generations: 1 reached full validation (Stage 3), 2 crashed at the Stage 1 smoke test, 1 was
+rejected at Stage 0, and 5 failed to parse (`llm_invalid_output`) — mostly caused by two bugs
+found and fixed *during* this same live run (see below and `RESEARCH_LOG.md`), not by candidate
+quality. The one candidate that reached validation scored 0.4375 (easy 100%, moderate 75%, weak
+12.5%) — below baseline — and was correctly not promoted. **The BLS baseline was never beaten in
+this run.** Cost: **$1.14 total, 18 LLM calls**, well under the $25 budget. Given how many slots
+were lost to the two bugs below rather than genuine algorithmic attempts, this run is honestly an
+underpowered sample (effectively 1 real attempt) — a real read on the core hypothesis needs a
+larger run now that both are fixed, not a re-interpretation of this one.
+
+Two real bugs were caught live and fixed in the same session, both documented in
+`RESEARCH_LOG.md`'s Milestone 3 entry: the sandbox's import allowlist was missing the `time`
+module (rejecting every candidate that measured its own runtime, as the contract requires — fixed
+and the run restarted clean), and `llm_max_output_tokens=4000` was too tight for a full detector
+module + hypothesis (causing an entire generation to fail parsing — raised to 8000 for future
+runs). A third, non-security false positive (`.__class__` access) was also found and fixed.
+
+See `RESEARCH_LOG.md` for the full entries and any anomalies observed.
+
+## Limitations
+
+- No dataset-scale download/caching beyond the ~24-star smoke dataset yet; the ~200-500 star
+  "default" dataset is unpopulated (schema already supports it with zero code changes).
+- Holdout-leakage prevention: `benchmark-baseline` has a CLI-level gate (`--allow-holdout`);
+  `evolve`'s staged funnel goes further and has no code path that can express the holdout split at
+  all. Neither is full code-level enforcement across *every* future command that might read the
+  dataset manifest — a future `evaluate-holdout` command is exactly the place holdout should be
+  reachable, everything else should keep excluding it by construction, not convention.
+- No SQLite full entity list (`evolve`'s DB is deliberately scoped to candidate lineage/metrics/
+  LLM-call cost — dataset/star/injection state stays in the existing JSON manifest+cache), no
+  Streamlit dashboard, no FPR-gated/bootstrap-CI metrics yet.
+- **"Better than BLS" currently means "higher recall on weak+moderate cases within a runtime
+  budget" — not "controls false positives," despite that being half of the project's own stated
+  primary objective.** `recall_score` (the sole promotion metric) is computed only from the
+  injected-transit cases; the no-injection control case's top BLS score is recorded as raw
+  diagnostic data but never compared against a threshold or folded into the score. Concretely,
+  nothing currently stops a candidate from gaming `recall_score` by becoming more "trigger-happy"
+  (reporting a high-confidence candidate on every light curve, signal or not) — that would show
+  up as a pure recall win with zero visible cost under the current metric. Runtime is a hard
+  pass/fail gate (`per_star_timeout_seconds`, `max_candidate_runtime_seconds`), not a graded
+  dimension either — a 2-second and a 590-second candidate score identically as long as both
+  finish. Any "champion beat baseline" result from `evolve` today should be read narrowly as
+  "recovered more weak/moderate transits," not as "is a better detector" — FPR gating (Milestone
+  4) is what would close this gap.
+- Sandbox security is subprocess-based, not container-based (per the spec's explicit Windows
+  fallback allowance). What it does NOT cover: (1) no code-level network-egress blocking — a
+  candidate could still make outbound network calls if it found an allowed-library code path that
+  does so, since only `socket.socket` itself is patched, not every possible network entry point;
+  (2) any C-level file API that bypasses Python's `io.open`/`os.open` entirely (e.g. a compiled
+  extension doing its own low-level `fopen`) would not be caught by the runtime neutering — this
+  is a real residual gap, disclosed rather than silently accepted; (3) the AST static check
+  (Stage 0) is necessary-but-not-sufficient by design — it exists to reject obviously bad code
+  cheaply, not as the actual security boundary (that's the worker's runtime neutering).
+- Champion promotion has real statistical guardrails now (multi-seed stage3 validation + a paired
+  significance test — see "Statistical resolution of the promotion decision" above) but is still
+  not genuine generalization evidence: every candidate in one `evolve` invocation is judged against
+  the same fixed, small set of injection seeds (2 by default), not a true random distribution of
+  scenarios. Treat any "the champion beat baseline" result as a hypothesis a larger/differently-
+  seeded run could still overturn, not a settled finding.
+- Two LLM calls per candidate maximum (one generation call + one bounded repair retry on malformed
+  output); no further retries. A high formatting-failure rate would burn budget on
+  `llm_invalid_output` candidates without ever reaching the funnel.
+- BLS baseline uses one fixed period/duration grid; not yet tuned against a broader benchmark.
+- `download_light_curve` always performs a `lightkurve.search_lightcurve` MAST query even on a
+  cache hit (only the actual file download is cached) — `benchmark-baseline` is therefore not
+  fully network-free even when every star is already cached; a pre-existing M1 behavior, not
+  something M2 changes.
+- `CacheManifestEntry.preprocessing_version` (the per-file download cache) is still never written
+  back after cleaning — a pre-existing M1 gap. `benchmark-baseline`'s own results CSV does record
+  the preprocessing version used, so benchmark output itself is traceable even though the download
+  cache manifest remains a known gap.
+- The synthetic injection geometry (`injection/sampling.py`) assumes a solar-mass/solar-radius
+  star for the Kepler's-third-law `a_rs` derivation, regardless of the target's actual stellar
+  parameters — a simplification acceptable for a smoke-scale benchmark, but a real "near detection
+  threshold" study should eventually use each star's actual mass/radius.
+
+## Next experiments
+
+Reordered 2026-08-21: **Milestone 4 moved up to be next**, ahead of `evaluate-holdout` (explicit
+user decision — no other change in scope or priority reasoning implied).
+
+1. **Milestone 4** — Streamlit dashboard, full SQLite entity list, and FPR-gated/bootstrap-CI
+   metrics, per the spec's own staging. The FPR-gating piece in particular closes a real, currently
+   disclosed gap (see Limitations above): `recall_score` today has no mechanism stopping a
+   candidate from gaming it by becoming more "trigger-happy" on the no-injection control case.
+   This is a substantial multi-part build — start with a fresh plan-mode session and a
+   `/plan-review` pass before implementing, per the project's usual workflow, rather than
+   continuing directly from a long prior session's context.
+2. `evaluate-holdout` — the explicit, user-triggered final comparison (baseline vs. best
+   conventional optimizer vs. autonomous champion) against the sealed holdout split, per the
+   spec's "Final holdout evaluation" section. Not automatic, not part of `evolve`.
+3. The ~200-500 star "default" dataset, once there's a clear reason to scale past the smoke
+   dataset (per the spec's stop/go criteria — not just because more data is available).
+4. A grazing-transit difficulty tier (impact parameter b > 0.8 — V-shaped, short-duration
+   transits that plausibly mimic stellar variability) — a real, currently-untested failure mode
+   directly relevant to the core hypothesis, surfaced by an external review. Needs real rework of
+   `injection/sampling.py`'s validity-check/rejection-sampling logic (currently hard-restricts b
+   to [0, 0.5] to avoid ambiguous/zero-depth geometry), not just widening a bound.
+
+(The multi-seed/larger-validation item that used to be here is done — see "Statistical resolution
+of the promotion decision" above.)

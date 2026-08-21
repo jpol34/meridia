@@ -1,0 +1,498 @@
+from __future__ import annotations
+
+import threading
+from datetime import datetime, timezone
+
+import pytest
+
+from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
+from transitforge.data.splits import SplitName, SplitRatios
+from transitforge.detectors.base import Candidate, DetectionResult
+from transitforge.evolution import funnel as fn_module
+from transitforge.evolution.funnel import FunnelConfig, run_funnel
+from transitforge.evolution.funnel import _PreparedStarCache
+from transitforge.injection.inject import InjectionParams
+from transitforge.preprocessing.clean import CleaningReport
+from transitforge.sandbox.runner import SandboxResult
+
+_VALID_CANDIDATE_SOURCE = """
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class MyDetector:
+    name = "test"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = MyDetector()
+"""
+
+_INVALID_CANDIDATE_SOURCE = "import os\nDETECTOR = None\n"
+
+_FIXED_PERIOD = 3.5
+
+
+def _manifest(dev_ids, validation_ids, holdout_ids=()):
+    entries = []
+    for tic in dev_ids:
+        entries.append(DatasetStarEntry(tic_id=tic, sector=1, resolved_sector=1, split=SplitName.DEV, status="ok"))
+    for tic in validation_ids:
+        entries.append(
+            DatasetStarEntry(tic_id=tic, sector=1, resolved_sector=1, split=SplitName.VALIDATION, status="ok")
+        )
+    for tic in holdout_ids:
+        entries.append(
+            DatasetStarEntry(tic_id=tic, sector=1, resolved_sector=1, split=SplitName.HOLDOUT, status="ok")
+        )
+    return DatasetManifest(
+        dataset_name="test",
+        config_path="configs/test.yaml",
+        seed=1,
+        split_ratios=SplitRatios(),
+        created_at=datetime.now(timezone.utc),
+        entries=entries,
+    )
+
+
+def _patch_data_layer(monkeypatch, make_synthetic_light_curve, call_log=None):
+    def fake_download(tic_id, cache_dir, sector=None):
+        if call_log is not None:
+            call_log.append(tic_id)
+        return tic_id, None
+
+    def fake_clean(lc_tic_id, sigma=5.0):
+        time, flux, flux_err = make_synthetic_light_curve(offset_days=0.0, noise_seed=hash(lc_tic_id) % 1000)
+        return time, flux, flux_err, CleaningReport(
+            version="1.0.0", n_points_in=len(time), n_points_out=len(time),
+            n_nan_removed=0, n_sigma_clipped=0, normalization="median",
+        )
+
+    def fake_sample_base_params(tic_id, time, seed):
+        return InjectionParams(
+            period_days=_FIXED_PERIOD, rp_rs=0.1, t0_btjd=float(time[0]) + 0.5,
+            inclination_deg=89.0, a_rs=10.0, seed=seed,
+        )
+
+    monkeypatch.setattr(fn_module, "download_light_curve", fake_download)
+    monkeypatch.setattr(fn_module, "clean_light_curve", fake_clean)
+    monkeypatch.setattr(fn_module, "sample_base_params", fake_sample_base_params)
+
+
+def _fake_sandbox_always_correct(source, time, flux, flux_err, timeout_seconds):
+    candidate = Candidate(period_days=_FIXED_PERIOD, epoch_btjd=0.0, duration_days=0.1, depth_ppm=100.0, score=1.0, rank=1)
+    result = DetectionResult(detector_name="fake", detector_version="0.1", candidates=[candidate], runtime_seconds=0.0, metadata={})
+    return SandboxResult(result, None, False, False, 0.01)
+
+
+def _fake_sandbox_always_wrong(source, time, flux, flux_err, timeout_seconds):
+    candidate = Candidate(period_days=_FIXED_PERIOD * 7, epoch_btjd=0.0, duration_days=0.1, depth_ppm=100.0, score=1.0, rank=1)
+    result = DetectionResult(detector_name="fake", detector_version="0.1", candidates=[candidate], runtime_seconds=0.0, metadata={})
+    return SandboxResult(result, None, False, False, 0.01)
+
+
+def _fake_sandbox_crash(source, time, flux, flux_err, timeout_seconds):
+    return SandboxResult(None, "boom", False, False, 0.01)
+
+
+def test_stage0_rejects_invalid_static_source():
+    result = run_funnel(_INVALID_CANDIDATE_SOURCE, _manifest(["d1"], ["v1"]), ".", 1, FunnelConfig(), 300.0, None)
+    assert result.stage_reached == "stage0"
+    assert result.passed is False
+    assert result.static_violations
+
+
+def test_stage1_crash_rejects_candidate(monkeypatch, make_synthetic_light_curve):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_crash)
+
+    manifest = _manifest(["d1", "d2", "d3", "d4"], ["v1", "v2"])
+    result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0, None)
+
+    assert result.stage_reached == "stage1"
+    assert result.passed is False
+
+
+def _make_indexed_crash_sandbox(crash_indices: set):
+    """A fake run_candidate_in_sandbox that crashes on exactly len(crash_indices) calls out of
+    however many happen within a stage, and succeeds otherwise. Since _run_stage now dispatches a
+    stage's star/case evaluations concurrently (see max_concurrent_evaluations_per_candidate),
+    which specific call lands on which counter value is no longer deterministic -- but stage
+    boundaries stay strictly sequential (one stage's _run_stage call fully completes before the
+    next starts), so the *total* crash count within a given stage's index range is still exactly
+    what the caller asked for. Tests here only assert on aggregate crash count/ratio outcomes, not
+    on which specific star/case crashed, so index-set membership remains a valid way to control
+    "how many crash in this stage" -- it just requires the counter itself to be thread-safe, which
+    it wasn't before concurrency made that a real race."""
+    counter = {"i": 0}
+    lock = threading.Lock()
+
+    def _fake(source, time, flux, flux_err, timeout_seconds):
+        with lock:
+            i = counter["i"]
+            counter["i"] += 1
+        if i in crash_indices:
+            return SandboxResult(None, "boom", False, False, 0.01)
+        candidate = Candidate(period_days=_FIXED_PERIOD, epoch_btjd=0.0, duration_days=0.1, depth_ppm=100.0, score=1.0, rank=1)
+        result = DetectionResult(detector_name="fake", detector_version="0.1", candidates=[candidate], runtime_seconds=0.0, metadata={})
+        return SandboxResult(result, None, False, False, 0.01)
+
+    return _fake
+
+
+def test_stage2_tolerates_crash_rate_below_max_crash_fraction(monkeypatch, make_synthetic_light_curve):
+    """Regression test for the crash-tolerance fix: a single star/case crash out of 12 stage2
+    evaluations (well under the default 0.5 max_crash_fraction) should NOT reject the whole
+    candidate -- unlike stage1, which has zero tolerance."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    # With skip_control_before_stage3 (default True), stage1/stage2 run 3 cases (easy/moderate/
+    # weak), single-seed: index 0-2 = stage1 (1 dev star x 3 cases, must be crash-free); index 4 =
+    # one stage2 crash out of 9 (indices 3-11, 3 dev stars x 3 cases). Stage3 (indices 12+, 2
+    # validation stars x 4 cases x default stage3_injection_seeds=2 = 16 evals) is crash-free.
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _make_indexed_crash_sandbox({4}))
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=1), 300.0, champion_recall_score=None
+    )
+
+    assert result.stage_reached == "stage3"
+    assert result.passed is True
+
+
+def test_stage2_rejects_when_crash_rate_exceeds_max_crash_fraction(monkeypatch, make_synthetic_light_curve):
+    """7 of 9 stage2 evaluations crashing (rate ~0.78, with skip_control_before_stage3's reduced
+    3-case battery) exceeds the default 0.5 max_crash_fraction -- the candidate should still be
+    rejected as too unstable, not scored on the 2 evaluations that happened to succeed."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _make_indexed_crash_sandbox({4, 5, 6, 7, 8, 9, 10}))
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=1), 300.0, champion_recall_score=None
+    )
+
+    assert result.stage_reached == "stage2"
+    assert result.passed is False
+    assert "crash rate" in result.error
+
+
+def test_max_crash_fraction_is_a_tunable_dial(monkeypatch, make_synthetic_light_curve):
+    """The same 7/9 (~0.78) crash rate that gets rejected at the default 0.5 threshold should
+    be tolerated when max_crash_fraction is raised past it -- confirms this is a real config
+    dial, not just a hardcoded policy with a config-shaped wrapper."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _make_indexed_crash_sandbox({4, 5, 6, 7, 8, 9, 10}))
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
+        FunnelConfig(stage1_n_dev_stars=1, max_crash_fraction=0.9), 300.0, champion_recall_score=None,
+    )
+
+    assert result.stage_reached == "stage3"
+    assert result.passed is True
+
+
+def _counting_sandbox_always_correct():
+    count = {"n": 0}
+
+    def _fake(source, time, flux, flux_err, timeout_seconds):
+        count["n"] += 1
+        return _fake_sandbox_always_correct(source, time, flux, flux_err, timeout_seconds)
+
+    return _fake, count
+
+
+def test_skip_control_before_stage3_reduces_eval_count_but_keeps_easy(monkeypatch, make_synthetic_light_curve):
+    """With the default dial on: stage1 (2 stars) + stage2 (3 dev stars) each run only 3 cases
+    (easy/moderate/weak, dropping control), single-seed; stage3 (2 validation stars) always runs
+    the full 4-case battery, x default stage3_injection_seeds=2 -- total evals =
+    2*3 + 3*3 + 2*4*2 = 31, not the pre-change 2*4 + 3*4 + 2*4 = 28 (single-seed stage3). 'easy'
+    (which feeds monotonicity_warning) must still show up in stage2's recall_by_case."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    fake, count = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0, champion_recall_score=0.5)
+
+    assert count["n"] == 31
+    stage2_cases = {row["case"] for row in result.recall_by_case["stage2"]}
+    assert "easy" in stage2_cases
+
+
+def test_skip_control_before_stage3_dial_off_preserves_full_battery(monkeypatch, make_synthetic_light_curve):
+    """skip_control_before_stage3=False should run the full 4-case battery at every stage
+    (2*4 + 3*4 + 2*4*2 = 36 evals, with default stage3_injection_seeds=2 doubling stage3) --
+    confirms this is a real, reversible dial independent of the seed-count dial."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    fake, count = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
+        FunnelConfig(stage1_n_dev_stars=2, skip_control_before_stage3=False), 300.0, champion_recall_score=0.5,
+    )
+
+    assert count["n"] == 36
+
+
+def test_stage2_promotion_passes_above_threshold(monkeypatch, make_synthetic_light_curve):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0, champion_recall_score=0.5)
+
+    assert result.stage_reached == "stage3"
+    assert result.passed is True
+    assert result.recall_score == pytest.approx(1.0)
+
+
+def test_stage2_promotion_rejects_below_threshold(monkeypatch, make_synthetic_light_curve):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_wrong)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0, champion_recall_score=0.5)
+
+    assert result.stage_reached == "stage2"
+    assert result.passed is False
+    assert result.recall_score == pytest.approx(0.0)
+
+
+def test_candidate_runtime_budget_exceeded_stops_advancing(monkeypatch, make_synthetic_light_curve):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+
+    def slow_sandbox(source, time, flux, flux_err, timeout_seconds):
+        candidate = Candidate(period_days=_FIXED_PERIOD, epoch_btjd=0.0, duration_days=0.1, depth_ppm=100.0, score=1.0, rank=1)
+        result = DetectionResult(detector_name="fake", detector_version="0.1", candidates=[candidate], runtime_seconds=0.0, metadata={})
+        return SandboxResult(result, None, False, False, elapsed_seconds=1000.0)
+
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", slow_sandbox)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), max_candidate_runtime_seconds=10.0, champion_recall_score=None)
+
+    assert result.runtime_exceeded is True
+    assert result.passed is False
+
+
+def test_holdout_split_never_touched(monkeypatch, make_synthetic_light_curve):
+    call_log = []
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve, call_log=call_log)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"], holdout_ids=["h1", "h2"])
+    result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0, champion_recall_score=None)
+
+    assert "h1" not in call_log
+    assert "h2" not in call_log
+    assert result.stage_reached == "stage3"
+    assert result.passed is True
+
+
+def _patch_data_layer_with_prep_counter(monkeypatch, make_synthetic_light_curve):
+    """Like _patch_data_layer, but counts clean_light_curve calls per tic_id so cache-hit
+    reduction can be asserted directly."""
+    prep_calls: dict[str, int] = {}
+
+    def fake_download(tic_id, cache_dir, sector=None):
+        return tic_id, None
+
+    def fake_clean(lc_tic_id, sigma=5.0):
+        prep_calls[lc_tic_id] = prep_calls.get(lc_tic_id, 0) + 1
+        time, flux, flux_err = make_synthetic_light_curve(offset_days=0.0, noise_seed=hash(lc_tic_id) % 1000)
+        return time, flux, flux_err, CleaningReport(
+            version="1.0.0", n_points_in=len(time), n_points_out=len(time),
+            n_nan_removed=0, n_sigma_clipped=0, normalization="median",
+        )
+
+    def fake_sample_base_params(tic_id, time, seed):
+        return InjectionParams(
+            period_days=_FIXED_PERIOD, rp_rs=0.1, t0_btjd=float(time[0]) + 0.5,
+            inclination_deg=89.0, a_rs=10.0, seed=seed,
+        )
+
+    monkeypatch.setattr(fn_module, "download_light_curve", fake_download)
+    monkeypatch.setattr(fn_module, "clean_light_curve", fake_clean)
+    monkeypatch.setattr(fn_module, "sample_base_params", fake_sample_base_params)
+    return prep_calls
+
+
+def test_star_cache_reused_across_stage1_and_stage2_within_one_candidate(monkeypatch, make_synthetic_light_curve):
+    """Stage1's stars are a strict prefix of stage2's dev-star list -- without caching, those
+    overlapping stars get cleaned twice within a single candidate's own funnel run. Confirm each
+    star is only prepared once even though it's touched by both stages."""
+    prep_calls = _patch_data_layer_with_prep_counter(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0, champion_recall_score=0.5)
+
+    # d1 and d2 are in both stage1 (first 2 dev stars) and stage2 (all 3 dev stars) -- each
+    # should only be prepared once, not twice. v1/v2 are prepared once per stage3 seed (default
+    # stage3_injection_seeds=2), since the cache key includes seed.
+    assert prep_calls == {"d1": 1, "d2": 1, "d3": 1, "v1": 2, "v2": 2}
+
+
+def test_star_cache_reused_across_two_candidates_sharing_one_instance(monkeypatch, make_synthetic_light_curve):
+    """A shared star_cache passed to two separate run_funnel calls (simulating two candidates in
+    the same generation touching the same stars) should only prepare each star once total, not
+    once per candidate."""
+    prep_calls = _patch_data_layer_with_prep_counter(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    shared_cache = _PreparedStarCache()
+
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0,
+        champion_recall_score=0.5, star_cache=shared_cache,
+    )
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0,
+        champion_recall_score=0.5, star_cache=shared_cache,
+    )
+
+    # v1/v2 prepared once per stage3 seed (2, default) on the first run_funnel call; the second
+    # call's identical seed list hits the shared cache entirely, adding nothing.
+    assert prep_calls == {"d1": 1, "d2": 1, "d3": 1, "v1": 2, "v2": 2}
+
+
+def test_concurrent_evaluations_produce_no_lost_or_duplicated_rows(monkeypatch, make_synthetic_light_curve):
+    """With max_concurrent_evaluations > 1, star/case evals within a stage dispatch in batches via
+    a thread pool instead of one at a time. Confirm the total row count and per-case counts end up
+    identical to the fully-sequential (max_concurrent_evaluations=1) result -- concurrency must not
+    lose or duplicate any evaluation."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2", "d3", "d4", "d5"], ["v1", "v2", "v3"])
+
+    sequential = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0,
+        champion_recall_score=0.5, max_concurrent_evaluations=1,
+    )
+    concurrent = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0,
+        champion_recall_score=0.5, max_concurrent_evaluations=4,
+    )
+
+    assert concurrent.stage_reached == sequential.stage_reached == "stage3"
+    assert concurrent.passed is True
+    for stage in ("stage2", "stage3"):
+        seq_cases = sorted(row["case"] for row in sequential.recall_by_case[stage])
+        conc_cases = sorted(row["case"] for row in concurrent.recall_by_case[stage])
+        assert conc_cases == seq_cases
+
+
+def test_concurrent_evaluations_crash_rate_still_computed_correctly(monkeypatch, make_synthetic_light_curve):
+    """The same 7/9 (~0.78) crash-rate-exceeds-threshold scenario as
+    test_stage2_rejects_when_crash_rate_exceeds_max_crash_fraction, but dispatched concurrently --
+    the crash count/ratio must come out identical regardless of batching, since stage boundaries
+    stay sequential and the fake's counter is now thread-safe."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _make_indexed_crash_sandbox({4, 5, 6, 7, 8, 9, 10}))
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=1), 300.0,
+        champion_recall_score=None, max_concurrent_evaluations=3,
+    )
+
+    assert result.stage_reached == "stage2"
+    assert result.passed is False
+    assert "crash rate" in result.error
+
+
+def test_concurrent_evaluations_runtime_budget_still_bounded(monkeypatch, make_synthetic_light_curve):
+    """Runtime-budget overshoot under concurrency is bounded by (batch_size - 1) evals' worth of
+    elapsed time, not unbounded -- with a slow-but-finite per-eval cost and a tight budget, the
+    candidate must still stop with runtime_exceeded, not run to completion."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+
+    def slow_sandbox(source, time, flux, flux_err, timeout_seconds):
+        candidate = Candidate(period_days=_FIXED_PERIOD, epoch_btjd=0.0, duration_days=0.1, depth_ppm=100.0, score=1.0, rank=1)
+        result = DetectionResult(detector_name="fake", detector_version="0.1", candidates=[candidate], runtime_seconds=0.0, metadata={})
+        return SandboxResult(result, None, False, False, elapsed_seconds=50.0)
+
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", slow_sandbox)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), max_candidate_runtime_seconds=120.0,
+        champion_recall_score=None, max_concurrent_evaluations=3,
+    )
+
+    assert result.runtime_exceeded is True
+    assert result.passed is False
+
+
+def test_stage3_injection_seeds_dial_controls_eval_count(monkeypatch, make_synthetic_light_curve):
+    """stage3_injection_seeds is a real, tunable dial -- 1 vs 3 seeds should scale stage3's eval
+    count linearly (2 validation stars x 4 cases x seeds), with stage1/stage2 unaffected."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    fake, count = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
+        FunnelConfig(stage1_n_dev_stars=2, stage3_injection_seeds=1), 300.0, champion_recall_score=0.5,
+    )
+    assert count["n"] == 6 + 9 + 8  # stage1 + stage2 + stage3(1 seed)
+
+    fake3, count3 = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake3)
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
+        FunnelConfig(stage1_n_dev_stars=2, stage3_injection_seeds=3), 300.0, champion_recall_score=0.5,
+    )
+    assert count3["n"] == 6 + 9 + 24  # stage1 + stage2 + stage3(3 seeds)
+
+
+def test_stage3_rows_carry_tic_id_and_seed_identity(monkeypatch, make_synthetic_light_curve):
+    """Stage3 rows (and stage3_raw_rows) must carry tic_id/seed per row so
+    context.py::paired_significance_test can pair candidate results against the champion's by
+    (tic_id, seed, case) identity."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
+        FunnelConfig(stage1_n_dev_stars=2, stage3_injection_seeds=2), 300.0, champion_recall_score=0.5,
+    )
+
+    assert result.stage3_raw_rows is not None
+    seen_keys = {(row["tic_id"], row["seed"]) for row in result.stage3_raw_rows}
+    assert seen_keys == {("v1", 1), ("v1", 1001), ("v2", 1), ("v2", 1001)}
+
+
+def test_stage3_crash_error_is_seed_diagnosable(monkeypatch, make_synthetic_light_curve):
+    """A crash on one (star, case, seed) item's error text must include the seed, so two crashes
+    on the same star/case differing only by seed stay distinguishable without a manual re-run."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_crash)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
+        FunnelConfig(stage1_n_dev_stars=1, max_crash_fraction=0.0), 300.0, champion_recall_score=None,
+    )
+
+    assert result.stage_reached == "stage1"
+    assert "seed" in result.error
+
+
+def test_run_funnel_signature_has_no_holdout_parameter():
+    import inspect
+
+    params = inspect.signature(run_funnel).parameters
+    assert not any("holdout" in name.lower() for name in params)
