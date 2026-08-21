@@ -723,3 +723,42 @@ Limitations bullet that still described the pre-Lever-2/3 statistical weakness (
 validation stars"/"1/16 resolution"/"same seed reused every generation," all now inaccurate).
 Lever 1 (50->100 star dataset expansion) is running in the background as of this entry; see the
 handoff file for how to check on/resume it.
+
+## 2026-08-21 — Lever 1 completed: 50 -> 100 star smoke dataset expansion
+
+**Scope:** finish the third lever from the statistical-resolution plan above -- expand the smoke
+dataset from 50 to 100 stars so `evolve`'s validation-split resolution actually improves, not just
+its multi-seed/paired-test machinery.
+
+**Dataset selection:** 50 new TIC IDs queried live from the NASA Exoplanet Archive TAP API
+(`disc_facility like '%TESS%'`), deduplicated against the existing 50, earliest-discovered-first
+(all of `disc_year=2020` then `disc_year=2021` sorted by hostname). `configs/smoke_dataset.yaml`
+expanded and committed in a prior session; this entry covers finishing the run and downstream
+recalibration, which was explicitly paused mid-download and resumed here (see handoff file, now
+superseded by this entry).
+
+**`prepare-data` resumed and completed clean:** 100/100 stars OK, 0 failed (incremental/idempotent
+as expected -- only the 50 new stars actually needed downloading, the original 50 were already
+disk-cached). New split: 42 dev / 27 validation / 31 holdout (was 20/14/16).
+
+**Split-stability verified directly, not just trusted:** diffed the new manifest against a
+pre-expansion backup of the old one -- all 50 original TIC IDs present with byte-identical `split`
+values in both. Confirms the design invariant (`data/splits.py`'s split assignment is a pure hash
+of `(seed, tic_id)`, so appending new stars can't reshuffle existing ones) actually held in
+practice, not just in theory.
+
+**`min_champion_margin` recalibrated again:** `1 / (2 x n_validation_stars x stage3_injection_seeds)`
+= `1 / (2 x 27 x 2)` = **0.00926** (was 0.0179 for n=14). The plan's rough pre-run estimate (~0.0089,
+assuming a 0.5/0.25/0.25 split on 100 stars) was close but not used directly -- recalculated from
+the real post-download validation count instead, per the same "don't trust the estimate" caution
+used for Levers 2+3.
+
+Full suite: 107/107 passing, run 3x (no flakiness) -- expected no impact since funnel/loop tests use
+a synthetic manifest, not the real dataset, and none was observed.
+
+**Deferred (not done in this entry):** a live `evolve` run on the new 100-star dataset for a real
+before/after comparison against the 50-star baseline result above -- optional per the original
+plan's Verification step 3, not required to consider Lever 1 itself done. README's "Statistical
+resolution" section and Limitations bullet updated to the new star counts/margin; the
+"multi-seed/larger-validation" deferred item removed from "Next experiments" now that all three
+levers are complete.
