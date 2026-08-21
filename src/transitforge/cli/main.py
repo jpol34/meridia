@@ -334,6 +334,23 @@ def evolve(
     typer.echo(f"Wrote summary: {summary_path}")
 
 
+@app.command(name="dashboard")
+def dashboard(
+    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"),
+) -> None:
+    """Launch the Streamlit evolution dashboard. Requires the `dashboard` extra
+    (`pip install -e ".[dashboard]"`). Convenience wrapper -- `streamlit run
+    src/transitforge/dashboard/app.py` works identically without this command."""
+    import os
+    import subprocess
+    import sys
+
+    app_path = Path(__file__).resolve().parent.parent / "dashboard" / "app.py"
+    env = os.environ.copy()
+    env["TRANSITFORGE_CACHE_DIR"] = str(cache_dir)
+    subprocess.run([sys.executable, "-m", "streamlit", "run", str(app_path)], env=env, check=False)
+
+
 def _plot_before_after(time, flux_before, flux_after, path: Path) -> None:
     fig, axes = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
     axes[0].plot(time, flux_before, ".", markersize=1, color="tab:blue")

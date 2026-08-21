@@ -120,6 +120,20 @@ def paired_significance_test(
     return SignificanceResult(significant=bool(p_value < alpha), p_value=p_value, n_discordant=n_discordant)
 
 
+def false_positive_rate(stage3_raw_rows: list[dict]) -> float | None:
+    """Fraction of stage3 control-case rows (no injected transit, true_period_days=None) where
+    the detector nonetheless reported a spurious top candidate (top_score is not None) -- a
+    direct measure of the "trigger-happy" gaming risk flagged in README's Limitations section
+    (recall_score alone can't distinguish a genuinely better detector from one that just fires
+    more often). None if no control rows are present (e.g. a candidate rejected before stage3
+    has no stage3_raw_rows at all). Display-only in Milestone 4 -- does NOT gate promotion."""
+    control_rows = [row for row in stage3_raw_rows if row.get("case") == "control"]
+    if not control_rows:
+        return None
+    n_false_positive = sum(1 for row in control_rows if row.get("top_score") is not None)
+    return n_false_positive / len(control_rows)
+
+
 def summarize_recent_candidates(store: EvolutionStore, n: int = 5) -> str:
     recent = store.get_recent_candidates(n)
     if not recent:

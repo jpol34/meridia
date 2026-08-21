@@ -1,6 +1,6 @@
 # Staged benchmarking funnel sizes and promotion thresholds for `transitforge evolve`, tuned to
-# the ~50-star smoke dataset (20 dev / 14 validation / 16 holdout stars; expanded from the
-# original 24-star set -- 9/8/7 -- for better validation-split statistical resolution).
+# the 100-star smoke dataset (42 dev / 27 validation / 31 holdout stars; expanded from the
+# original ~50-star set -- 20/14/16 -- for better validation-split statistical resolution).
 #
 # All of these are judgment-call dials, not derived from calibration data on this dataset --
 # tune them as evidence accumulates about what actually separates a real candidate from noise or
@@ -8,13 +8,12 @@
 stage1_n_dev_stars: 3
 dev_promotion_fraction: 0.5
 # = 1 / (2 * n_validation_stars * stage3_injection_seeds) = "at least one evaluation item's
-# worth of net improvement across the two averaged cases" -- NOT "one star's worth" (the old
-# framing, before stage3_injection_seeds existed): multiple seeds on the same star are additional
-# evaluation items, not independent new stars, so reusing the old phrasing verbatim would silently
-# misstate what this number means. Recalculated for n=14 validation stars x 2 seeds (was 0.0357 =
-# 1/28 for n=14 stars x 1 seed); leaving the old value unchanged after adding multi-seed stage3
-# would have silently made promotion twice as strict as intended, not just more resolved.
-min_champion_margin: 0.0179
+# worth of net improvement across the two averaged cases" -- NOT "one star's worth": multiple
+# seeds on the same star are additional evaluation items, not independent new stars. Recalculated
+# for n=27 validation stars x 2 seeds after the 100-star dataset expansion (was 0.0179 = 1/56 for
+# n=14 stars x 2 seeds); leaving the old value unchanged would have silently made promotion more
+# than 1.9x stricter than intended relative to the new validation-split size.
+min_champion_margin: 0.00926
 per_star_timeout_seconds: 20.0
 # Stage 1 (smoke test) always has zero crash tolerance regardless of this value -- its purpose
 # is specifically to reject catastrophically bad detectors cheaply. Stage 2/3 tolerate individual

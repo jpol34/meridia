@@ -723,3 +723,98 @@ Limitations bullet that still described the pre-Lever-2/3 statistical weakness (
 validation stars"/"1/16 resolution"/"same seed reused every generation," all now inaccurate).
 Lever 1 (50->100 star dataset expansion) is running in the background as of this entry; see the
 handoff file for how to check on/resume it.
+
+## 2026-08-21 — Lever 1 completed: 50 -> 100 star smoke dataset expansion
+
+**Scope:** finish the third lever from the statistical-resolution plan above -- expand the smoke
+dataset from 50 to 100 stars so `evolve`'s validation-split resolution actually improves, not just
+its multi-seed/paired-test machinery.
+
+**Dataset selection:** 50 new TIC IDs queried live from the NASA Exoplanet Archive TAP API
+(`disc_facility like '%TESS%'`), deduplicated against the existing 50, earliest-discovered-first
+(all of `disc_year=2020` then `disc_year=2021` sorted by hostname). `configs/smoke_dataset.yaml`
+expanded and committed in a prior session; this entry covers finishing the run and downstream
+recalibration, which was explicitly paused mid-download and resumed here (see handoff file, now
+superseded by this entry).
+
+**`prepare-data` resumed and completed clean:** 100/100 stars OK, 0 failed (incremental/idempotent
+as expected -- only the 50 new stars actually needed downloading, the original 50 were already
+disk-cached). New split: 42 dev / 27 validation / 31 holdout (was 20/14/16).
+
+**Split-stability verified directly, not just trusted:** diffed the new manifest against a
+pre-expansion backup of the old one -- all 50 original TIC IDs present with byte-identical `split`
+values in both. Confirms the design invariant (`data/splits.py`'s split assignment is a pure hash
+of `(seed, tic_id)`, so appending new stars can't reshuffle existing ones) actually held in
+practice, not just in theory.
+
+**`min_champion_margin` recalibrated again:** `1 / (2 x n_validation_stars x stage3_injection_seeds)`
+= `1 / (2 x 27 x 2)` = **0.00926** (was 0.0179 for n=14). The plan's rough pre-run estimate (~0.0089,
+assuming a 0.5/0.25/0.25 split on 100 stars) was close but not used directly -- recalculated from
+the real post-download validation count instead, per the same "don't trust the estimate" caution
+used for Levers 2+3.
+
+Full suite: 107/107 passing, run 3x (no flakiness) -- expected no impact since funnel/loop tests use
+a synthetic manifest, not the real dataset, and none was observed.
+
+**Deferred (not done in this entry):** a live `evolve` run on the new 100-star dataset for a real
+before/after comparison against the 50-star baseline result above -- optional per the original
+plan's Verification step 3, not required to consider Lever 1 itself done. README's "Statistical
+resolution" section and Limitations bullet updated to the new star counts/margin; the
+"multi-seed/larger-validation" deferred item removed from "Next experiments" now that all three
+levers are complete.
+
+## Open concern: novelty-pressure on the LLM is weak (flagged during Milestone 4 work, not fixed)
+
+**Context:** while building Milestone 4's dashboard, a live verification run's flow prompted a
+direct question -- given the project's whole premise is discovering genuinely novel detection
+algorithms, how strong is the actual mechanism pushing the LLM away from repeating itself? User's
+assessment on review: the current mechanism is "incredibly anemic... kind of a joke considering
+what this project is actually trying to do." Logging the concrete state so a future session can
+act on it without re-deriving.
+
+**What exists today (two real but weak levers):**
+1. **Exact-duplicate tracking** (`budgets.skip_duplicate_candidates`, `loop.py::_hash_source`):
+   sha256 of stripped source, checked against every candidate ever written to this DB file
+   (`store.get_all_source_code()`). A repeat is persisted as `status='skipped_duplicate'` with its
+   hypothesis/source intact -- real, structured, queryable tracking, not just a log line.
+2. **Prompt-level novelty instruction** (`llm/prompts.py::build_generation_prompt`, lines 90-107):
+   every generation prompt includes `summarize_recent_candidates(store, 5)` (last 5 candidates'
+   hypothesis + status, including `skipped_duplicate` ones) under the instruction *"avoid
+   repeating failed ones without a new hypothesis for why they'd work now."* Separately, every
+   `explore_every`-th generation (default 3) forces `explore=True`, swapping in *"propose a
+   MATERIALLY DIFFERENT detection strategy... not a small parameter tweak"* instead of the default
+   incremental-refinement framing.
+
+**Concretely why this is weak:**
+- **Exact-hash dedup only.** A trivial rewrite (renamed variable, reordered lines, same
+  algorithm, cosmetically different formatting) sails through completely undetected -- there is no
+  fuzzy/AST-level/semantic similarity check anywhere in the pipeline. Given an LLM's tendency to
+  produce near-identical restatements of the same idea, this is very likely the dominant form of
+  repetition in practice, and it is currently invisible to both the dedup system and the dashboard.
+- **5-candidate window is short and non-adaptive.** A duplicate (or near-duplicate) of something
+  proposed 6+ candidates ago falls out of `summarize_recent_candidates`'s context entirely and can
+  be silently re-proposed with no signal it was already tried.
+- **No closed feedback loop.** Duplicate/near-duplicate rate is not tracked as a signal that
+  changes anything -- there's no mechanism like "N duplicates in a row -> force explore mode next
+  generation" or "surface a running tally of distinct hypothesis clusters tried so far." The
+  current design is static per-prompt text, not an adaptive pressure that responds to observed
+  repetition.
+- **`explore_every` is time-based, not repetition-triggered.** It fires on a fixed cadence
+  regardless of whether the last several generations were actually diverse or all minor variations
+  of the same idea -- it can't respond to an actual novelty drought, only a scheduled one.
+
+**Candidate directions for a future pass (not scoped/decided, just captured for review):**
+- A cheap first step: surface duplicate-rate (and, if added, near-duplicate-rate) as an explicit
+  dashboard metric (Milestone 4's `generations`/`candidates` tables already make this a trivial
+  query) -- visibility alone would let a human judge whether this is actually a problem in
+  practice before investing in a fix.
+- A fuzzy-similarity check beyond exact hash (e.g. AST-normalized diffing, or embedding-based
+  hypothesis-text similarity) to catch near-duplicates, not just byte-identical ones.
+- Explicitly tracking and surfacing a running list of "hypothesis clusters already tried" (not
+  just the last 5 candidates) in the prompt, so novelty pressure has the whole run's history to
+  reason against, not a 5-item sliding window.
+- An adaptive escalation: e.g. widen the "recent candidates" window or force `explore=True` after
+  K consecutive duplicates/near-duplicates, rather than only on a fixed generation cadence.
+
+This is explicitly a separate research question from Milestone 4 (dashboard visualization) and
+was NOT implemented as part of this work -- captured here per user request so it isn't lost.

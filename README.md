@@ -319,7 +319,7 @@ Three dials cut this without changing `recall_score`'s definition or the promoti
 
 ### Statistical resolution of the promotion decision
 
-The 50-star smoke dataset (20 dev / 14 validation / 16 holdout) bounds how finely `evolve` can
+The 100-star smoke dataset (42 dev / 27 validation / 31 holdout) bounds how finely `evolve` can
 resolve "did this candidate actually get better" — `min_champion_margin` is literally the smallest
 net-recall change the current design can express. A deeper issue than raw star count: every
 generation was evaluated against the exact same fixed injection seed, so a candidate was tested
@@ -348,10 +348,14 @@ fixed target than measuring generalization. Two dials address this without chang
   stage3 seed (tagged with a `seed` column) specifically so it's paired-compatible with candidates
   from generation 1 onward, not just from whenever a candidate first gets promoted.
 
-Deferred: expanding the 50-star dataset itself (more independent stars, not just more seeds per
-star) is a natural third lever, planned but not yet built — the two above were validated first on
-the current dataset so a bug in the paired-test machinery wouldn't be tangled up with a
-simultaneously-changed dataset.
+**Dataset expansion** (the third lever, done): the smoke dataset grew from 50 to 100 stars (50 new
+TIC IDs queried live from the NASA Exoplanet Archive TAP API, deduplicated against the existing 50,
+earliest-discovered-first), taking the validation split from 14 to 27 stars — done last, after the
+two levers above were validated on the original dataset, so a bug in the paired-test machinery
+wouldn't be tangled up with a simultaneously-changed dataset. Split assignment is a pure hash of
+`(seed, tic_id)`, so the original 50 stars kept their exact prior dev/validation/holdout split;
+only the 50 new stars were freshly assigned. `min_champion_margin` was recalculated to `0.00926`
+(`1 / (2 × 27 × 2)`) to match the new validation-split size.
 
 ## Current results
 
@@ -402,7 +406,7 @@ See `RESEARCH_LOG.md` for the full entries and any anomalies observed.
 
 ## Limitations
 
-- No dataset-scale download/caching beyond the ~24-star smoke dataset yet; the ~200-500 star
+- No dataset-scale download/caching beyond the 100-star smoke dataset yet; the ~200-500 star
   "default" dataset is unpopulated (schema already supports it with zero code changes).
 - Holdout-leakage prevention: `benchmark-baseline` has a CLI-level gate (`--allow-holdout`);
   `evolve`'s staged funnel goes further and has no code path that can express the holdout split at
@@ -479,6 +483,12 @@ user decision — no other change in scope or priority reasoning implied).
    directly relevant to the core hypothesis, surfaced by an external review. Needs real rework of
    `injection/sampling.py`'s validity-check/rejection-sampling logic (currently hard-restricts b
    to [0, 0.5] to avoid ambiguous/zero-depth geometry), not just widening a bound.
+5. **Strengthen novelty-pressure on the LLM's proposals** — flagged during Milestone 4 work as a
+   real weakness: duplicate detection today is exact-hash only (a trivial rewrite of the same idea
+   goes completely undetected), the "recently tried" context the LLM sees is a 5-candidate sliding
+   window, and there's no adaptive feedback loop (e.g. forcing explore-mode after repeated
+   near-duplicates) — see RESEARCH_LOG.md's "Open concern: novelty-pressure on the LLM is weak"
+   entry for the full assessment and candidate directions. Not scoped or started.
 
 (The multi-seed/larger-validation item that used to be here is done — see "Statistical resolution
 of the promotion decision" above.)

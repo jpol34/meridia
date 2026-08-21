@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import pytest
+
+from transitforge.dashboard import queries
+from transitforge.evolution.store import EvolutionStore
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    path = tmp_path / "evolve.db"
+    store = EvolutionStore(path)
+    store.init_schema()
+
+    store.insert_run("run1", "2026-01-01T00:00:00", 2, 2, "claude-sonnet-5", "smoke", 42)
+
+    # Generation 0: baseline champion, with raw rows for CI/FPR computation.
+    baseline_rows = [
+        {"tic_id": f"v{i}", "seed": 1, "case": "weak", "true_period_days": 3.0, "status": "not_recovered", "top_score": None}
+        for i in range(4)
+    ] + [
+        {"tic_id": f"v{i}", "seed": 1, "case": "control", "true_period_days": None, "top_score": 1.0 if i < 2 else None}
+        for i in range(4)
+    ]
+    store.insert_generation("run1", 0, None, 0.0, 0.5, False, 0, baseline_rows)
+
+    # Candidate 1: promoted champion of generation 1, with a better score and better FPR.
+    candidate_id = store.insert_candidate(1, None, "try a different window", "print('hi')", "stage3")
+    store.insert_metrics(
+        candidate_id, "stage2", {"case": "weak"}, 0.6, 12.0, 9,
+    )
+    control_rows = [{"tic_id": "v0", "seed": 1, "case": "control", "top_score": None}]
+    store.insert_metrics(
+        candidate_id, "stage3", {"case": "weak"}, 0.75, 8.0, 8, control_rows=control_rows,
+    )
+    store.insert_llm_call(candidate_id, 1, "claude-sonnet-5", 1000, 2000, 0.12, "run1")
+
+    gen1_rows = [
+        {"tic_id": f"v{i}", "seed": 1, "case": "weak", "true_period_days": 3.0, "status": "exact", "top_score": 5.0}
+        for i in range(4)
+    ] + [
+        {"tic_id": f"v{i}", "seed": 1, "case": "control", "true_period_days": None, "top_score": None}
+        for i in range(4)
+    ]
+    store.insert_generation("run1", 1, candidate_id, 0.75, 0.0, True, 1, gen1_rows)
+    store.insert_promotion_attempt("run1", 1, candidate_id, None, 0.75, 0.0, 0.75, 0.0179, True, True, 0.01, 8, True)
+
+    # Candidate 2: a second candidate that was rejected, child of candidate 1.
+    rejected_id = store.insert_candidate(2, candidate_id, "another idea", "print('bye')", "rejected_at_stage2")
+    store.insert_metrics(rejected_id, "stage2", {"case": "weak"}, 0.3, 5.0, 9, error="too slow")
+
+    store.finish_run("run1", "2026-01-01T01:00:00", 1, 0.12, 1, "generations_exhausted", 0.75)
+    store.close()
+    return path
+
+
+def test_load_run_summary(db_path):
+    summary = queries.load_run_summary(db_path)
+    assert summary["run_id"] == "run1"
+    assert summary["total_cost_usd"] == pytest.approx(0.12)
+    assert summary["stop_reason"] == "generations_exhausted"
+
+
+def test_load_run_summary_none_when_no_runs(tmp_path):
+    empty_db = tmp_path / "empty.db"
+    store = EvolutionStore(empty_db)
+    store.init_schema()
+    store.close()
+    assert queries.load_run_summary(empty_db) is None
+
+
+def test_load_generation_history_forward_fills_champion_raw_rows_and_computes_ci(db_path):
+    df = queries.load_generation_history(db_path)
+    assert list(df["generation"]) == [0, 1]
+
+    gen0 = df[df["generation"] == 0].iloc[0]
+    assert gen0["champion_fpr"] == pytest.approx(0.5)
+    assert bool(gen0["promoted"]) is False
+    # Baseline champion_candidate_id is None -- fully determined recall (all not_recovered) -> CI collapses to a point.
+    assert gen0["ci_lower"] == pytest.approx(0.0)
+    assert gen0["ci_upper"] == pytest.approx(0.0)
+
+    gen1 = df[df["generation"] == 1].iloc[0]
+    assert bool(gen1["promoted"]) is True
+    assert gen1["champion_fpr"] == pytest.approx(0.0)
+    assert gen1["ci_lower"] == pytest.approx(1.0)
+    assert gen1["ci_upper"] == pytest.approx(1.0)
+
+
+def test_load_candidates_includes_latest_stage_and_runtime(db_path):
+    df = queries.load_candidates(db_path)
+    assert len(df) == 2
+    row = df[df["id"] == 1].iloc[0]
+    assert row["last_stage"] == "stage3"
+    assert row["last_recall_score"] == pytest.approx(0.75)
+    assert row["total_runtime_seconds"] == pytest.approx(20.0)  # 12.0 (stage2) + 8.0 (stage3)
+
+
+def test_load_candidate_detail_includes_fpr_from_control_rows(db_path):
+    detail = queries.load_candidate_detail(db_path, 1)
+    assert detail["hypothesis"] == "try a different window"
+    assert detail["status"] == "stage3"
+    assert detail["total_cost_usd"] == pytest.approx(0.12)
+    stage3_metric = next(m for m in detail["metrics"] if m["stage"] == "stage3")
+    assert stage3_metric["fpr"] == pytest.approx(0.0)  # the one control row has top_score=None
+
+
+def test_load_candidate_detail_none_for_unknown_id(db_path):
+    assert queries.load_candidate_detail(db_path, 999) is None
+
+
+def test_load_lineage_edges_carries_parent_relationship(db_path):
+    df = queries.load_lineage_edges(db_path)
+    assert len(df) == 2
+    child = df[df["id"] == 2].iloc[0]
+    assert child["parent_id"] == 1
+    assert child["status"] == "rejected_at_stage2"
+
+
+def test_load_promotion_attempts(db_path):
+    df = queries.load_promotion_attempts(db_path)
+    assert len(df) == 1
+    assert bool(df.iloc[0]["promoted"]) is True
+    assert bool(df.iloc[0]["significant"]) is True
+
+
+def test_load_overview_metrics_computes_relative_improvement_and_fpr_comparison(db_path, tmp_path):
+    metrics = queries.load_overview_metrics(db_path, tmp_path)
+    assert metrics["baseline_score"] == pytest.approx(0.0)
+    assert metrics["champion_score"] == pytest.approx(0.75)
+    assert metrics["baseline_fpr"] == pytest.approx(0.5)
+    assert metrics["champion_fpr"] == pytest.approx(0.0)
+    assert metrics["experiment_count"] == 2
+    assert metrics["cumulative_llm_spend_usd"] == pytest.approx(0.12)
+    assert metrics["cumulative_detector_runtime_seconds"] == pytest.approx(25.0)  # 20.0 + 5.0

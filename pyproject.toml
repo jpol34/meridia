@@ -24,6 +24,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+dashboard = ["streamlit>=1.38", "altair>=5"]
 
 [project.scripts]
 transitforge = "transitforge.cli.main:app"
