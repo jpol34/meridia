@@ -762,3 +762,59 @@ plan's Verification step 3, not required to consider Lever 1 itself done. README
 resolution" section and Limitations bullet updated to the new star counts/margin; the
 "multi-seed/larger-validation" deferred item removed from "Next experiments" now that all three
 levers are complete.
+
+## Open concern: novelty-pressure on the LLM is weak (flagged during Milestone 4 work, not fixed)
+
+**Context:** while building Milestone 4's dashboard, a live verification run's flow prompted a
+direct question -- given the project's whole premise is discovering genuinely novel detection
+algorithms, how strong is the actual mechanism pushing the LLM away from repeating itself? User's
+assessment on review: the current mechanism is "incredibly anemic... kind of a joke considering
+what this project is actually trying to do." Logging the concrete state so a future session can
+act on it without re-deriving.
+
+**What exists today (two real but weak levers):**
+1. **Exact-duplicate tracking** (`budgets.skip_duplicate_candidates`, `loop.py::_hash_source`):
+   sha256 of stripped source, checked against every candidate ever written to this DB file
+   (`store.get_all_source_code()`). A repeat is persisted as `status='skipped_duplicate'` with its
+   hypothesis/source intact -- real, structured, queryable tracking, not just a log line.
+2. **Prompt-level novelty instruction** (`llm/prompts.py::build_generation_prompt`, lines 90-107):
+   every generation prompt includes `summarize_recent_candidates(store, 5)` (last 5 candidates'
+   hypothesis + status, including `skipped_duplicate` ones) under the instruction *"avoid
+   repeating failed ones without a new hypothesis for why they'd work now."* Separately, every
+   `explore_every`-th generation (default 3) forces `explore=True`, swapping in *"propose a
+   MATERIALLY DIFFERENT detection strategy... not a small parameter tweak"* instead of the default
+   incremental-refinement framing.
+
+**Concretely why this is weak:**
+- **Exact-hash dedup only.** A trivial rewrite (renamed variable, reordered lines, same
+  algorithm, cosmetically different formatting) sails through completely undetected -- there is no
+  fuzzy/AST-level/semantic similarity check anywhere in the pipeline. Given an LLM's tendency to
+  produce near-identical restatements of the same idea, this is very likely the dominant form of
+  repetition in practice, and it is currently invisible to both the dedup system and the dashboard.
+- **5-candidate window is short and non-adaptive.** A duplicate (or near-duplicate) of something
+  proposed 6+ candidates ago falls out of `summarize_recent_candidates`'s context entirely and can
+  be silently re-proposed with no signal it was already tried.
+- **No closed feedback loop.** Duplicate/near-duplicate rate is not tracked as a signal that
+  changes anything -- there's no mechanism like "N duplicates in a row -> force explore mode next
+  generation" or "surface a running tally of distinct hypothesis clusters tried so far." The
+  current design is static per-prompt text, not an adaptive pressure that responds to observed
+  repetition.
+- **`explore_every` is time-based, not repetition-triggered.** It fires on a fixed cadence
+  regardless of whether the last several generations were actually diverse or all minor variations
+  of the same idea -- it can't respond to an actual novelty drought, only a scheduled one.
+
+**Candidate directions for a future pass (not scoped/decided, just captured for review):**
+- A cheap first step: surface duplicate-rate (and, if added, near-duplicate-rate) as an explicit
+  dashboard metric (Milestone 4's `generations`/`candidates` tables already make this a trivial
+  query) -- visibility alone would let a human judge whether this is actually a problem in
+  practice before investing in a fix.
+- A fuzzy-similarity check beyond exact hash (e.g. AST-normalized diffing, or embedding-based
+  hypothesis-text similarity) to catch near-duplicates, not just byte-identical ones.
+- Explicitly tracking and surfacing a running list of "hypothesis clusters already tried" (not
+  just the last 5 candidates) in the prompt, so novelty pressure has the whole run's history to
+  reason against, not a 5-item sliding window.
+- An adaptive escalation: e.g. widen the "recent candidates" window or force `explore=True` after
+  K consecutive duplicates/near-duplicates, rather than only on a fixed generation cadence.
+
+This is explicitly a separate research question from Milestone 4 (dashboard visualization) and
+was NOT implemented as part of this work -- captured here per user request so it isn't lost.

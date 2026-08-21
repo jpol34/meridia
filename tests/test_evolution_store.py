@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 
 import pytest
@@ -90,3 +91,80 @@ def test_concurrent_writes_from_multiple_threads_are_not_lost(store):
     recent = store.get_recent_candidates(n_threads)
     assert len(recent) == n_threads
     assert all(r["last_stage"] == "stage2" for r in recent)
+
+
+def test_insert_metrics_control_rows_round_trip(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    control_rows = [{"tic_id": "v0", "seed": 1, "case": "control", "top_score": None}]
+    store.insert_metrics(candidate_id, "stage3", {"case": "weak"}, 0.5, 8.0, 8, control_rows=control_rows)
+
+    row = store._conn.execute("SELECT control_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    assert json.loads(row["control_rows"]) == control_rows
+
+
+def test_insert_metrics_control_rows_defaults_to_null(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_metrics(candidate_id, "stage2", {"case": "weak"}, 0.4, 12.0, 9)
+
+    row = store._conn.execute("SELECT control_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    assert row["control_rows"] is None
+
+
+def test_insert_and_finish_run_round_trip(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
+    row = store._conn.execute("SELECT * FROM runs WHERE run_id = ?", ("run1",)).fetchone()
+    assert row["generations_requested"] == 3
+    assert row["population"] == 3
+    assert row["model"] == "claude-sonnet-5"
+    assert row["dataset_name"] == "smoke"
+    assert row["seed"] == 42
+    assert row["finished_at"] is None
+
+    store.finish_run("run1", "2026-01-01T01:00:00", 3, 4.51, 38, "generations_exhausted", 0.55)
+    row = store._conn.execute("SELECT * FROM runs WHERE run_id = ?", ("run1",)).fetchone()
+    assert row["finished_at"] == "2026-01-01T01:00:00"
+    assert row["generations_run"] == 3
+    assert row["total_cost_usd"] == pytest.approx(4.51)
+    assert row["total_llm_calls"] == 38
+    assert row["stop_reason"] == "generations_exhausted"
+    assert row["final_champion_recall_score"] == pytest.approx(0.55)
+
+
+def test_insert_generation_round_trip_with_and_without_raw_rows(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 2, 3, "claude-sonnet-5", "smoke", 42)
+    store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, [{"tic_id": "v0"}])
+    store.insert_generation("run1", 1, 7, 0.5, 0.1, False, 3, None)  # no promotion -> no raw rows
+
+    rows = store._conn.execute(
+        "SELECT generation, champion_fpr, promoted, champion_raw_rows FROM generations WHERE run_id = ? ORDER BY generation",
+        ("run1",),
+    ).fetchall()
+    assert rows[0]["generation"] == 0
+    assert rows[0]["champion_fpr"] == pytest.approx(0.1)
+    assert rows[0]["promoted"] == 0
+    assert json.loads(rows[0]["champion_raw_rows"]) == [{"tic_id": "v0"}]
+    assert rows[1]["champion_raw_rows"] is None
+
+
+def test_insert_promotion_attempt_round_trip_including_near_miss(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 2, 3, "claude-sonnet-5", "smoke", 42)
+    # near-miss: margin not even met
+    store.insert_promotion_attempt("run1", 1, 5, None, 0.45, 0.5, -0.05, 0.0179, False, None, None, None, False)
+    # margin met but not significant
+    store.insert_promotion_attempt("run1", 2, 8, None, 0.55, 0.5, 0.05, 0.0179, True, False, 0.4, 2, False)
+    # promoted
+    store.insert_promotion_attempt("run1", 3, 12, 8, 0.6, 0.5, 0.1, 0.0179, True, True, 0.01, 10, True)
+
+    rows = store._conn.execute(
+        "SELECT generation, margin_met, significant, promoted FROM promotion_attempts WHERE run_id = ? ORDER BY generation",
+        ("run1",),
+    ).fetchall()
+    assert rows[0]["margin_met"] == 0
+    assert rows[0]["significant"] is None
+    assert rows[0]["promoted"] == 0
+    assert rows[1]["margin_met"] == 1
+    assert rows[1]["significant"] == 0
+    assert rows[1]["promoted"] == 0
+    assert rows[2]["margin_met"] == 1
+    assert rows[2]["significant"] == 1
+    assert rows[2]["promoted"] == 1

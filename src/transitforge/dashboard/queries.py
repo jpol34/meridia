@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pandas as pd
+
+from transitforge.evolution.context import false_positive_rate
+from transitforge.evolution.statistics import bootstrap_recall_ci
+
+# All queries in this module are READ-ONLY against a separate connection from EvolutionStore's
+# write connection (see EvolutionStore's docstring) -- opened `mode=ro` so this module can never
+# accidentally write, and so it never contends for EvolutionStore's internal write lock. WAL mode
+# (already enabled by EvolutionStore) makes this safe for concurrent reads while `evolve` is
+# actively writing, when running natively on the same host (confirmed via Phase 3a's spike --
+# this does NOT hold across a Docker Desktop bind-mount boundary; see data_sources.py).
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def load_run_summary(db_path: Path) -> dict | None:
+    """The most recent `evolve` invocation's run-level record. Supersedes evolve_summary.json
+    (which is still written by cli/main.py for non-dashboard consumers, but is now redundant here
+    since Phase 1's `runs` table carries the same information and is queryable across every past
+    invocation, not just the last one)."""
+    conn = _connect(db_path)
+    try:
+        row = conn.execute("SELECT * FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def _forward_fill_champion_raw_rows(rows: list[sqlite3.Row]) -> list[dict | None]:
+    """champion_raw_rows is only written (Phase 1) when the champion actually changes
+    (promoted=True) or at generation 0 -- forward-fill from the most recent non-null row for the
+    same champion_candidate_id so every generation has its effective champion's raw rows
+    available for FPR/CI computation, without storing a duplicate blob on every row."""
+    result = []
+    last_by_champion: dict[object, list[dict]] = {}
+    for row in rows:
+        champ_id = row["champion_candidate_id"]
+        if row["champion_raw_rows"] is not None:
+            parsed = json.loads(row["champion_raw_rows"])
+            last_by_champion[champ_id] = parsed
+            result.append(parsed)
+        else:
+            result.append(last_by_champion.get(champ_id))
+    return result
+
+
+def load_generation_history(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
+    """One row per generation (across the most recent run by default), with champion_fpr and a
+    bootstrap CI for champion_recall_score computed from the forward-filled raw rows. Columns:
+    run_id, generation, champion_candidate_id, champion_recall_score, champion_fpr, promoted,
+    candidates_tried, ci_lower, ci_upper."""
+    conn = _connect(db_path)
+    try:
+        if run_id is None:
+            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id = run_id_row["run_id"] if run_id_row else None
+        if run_id is None:
+            return pd.DataFrame(
+                columns=[
+                    "run_id", "generation", "champion_candidate_id", "champion_recall_score",
+                    "champion_fpr", "promoted", "candidates_tried", "ci_lower", "ci_upper",
+                ]
+            )
+        rows = conn.execute(
+            "SELECT * FROM generations WHERE run_id = ? ORDER BY generation", (run_id,)
+        ).fetchall()
+    finally:
+        conn.close()
+
+    raw_rows_per_gen = _forward_fill_champion_raw_rows(rows)
+    records = []
+    for row, raw_rows in zip(rows, raw_rows_per_gen):
+        # n_resamples=500 (not the default 2000) -- this runs on every dashboard page load/poll
+        # tick, once per generation; 2000 resamples on a ~200-row DataFrame measured ~9s/generation
+        # (18s for 2 generations), too slow for an interactively-refreshing page. 500 is still a
+        # reasonable percentile-CI sample size and cuts this to ~2s/generation.
+        ci = bootstrap_recall_ci(raw_rows, n_resamples=500) if raw_rows else None
+        records.append(
+            {
+                "run_id": row["run_id"],
+                "generation": row["generation"],
+                "champion_candidate_id": row["champion_candidate_id"],
+                "champion_recall_score": row["champion_recall_score"],
+                "champion_fpr": row["champion_fpr"],
+                "promoted": bool(row["promoted"]),
+                "candidates_tried": row["candidates_tried"],
+                "ci_lower": ci[0] if ci else None,
+                "ci_upper": ci[1] if ci else None,
+            }
+        )
+    return pd.DataFrame(records)
+
+
+def load_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
+    """One row per candidate with its latest stage/score and duplicate flag, restricted to a
+    single run's generation range when `run_id` is given (candidates don't carry a run_id column
+    directly -- see below -- so this joins through `generations.candidates_tried`'s generation
+    range... in practice callers pass no run_id and get every candidate in the DB, which is fine
+    for a single-run dashboard session)."""
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT c.id, c.generation, c.parent_id, c.hypothesis, c.status, c.created_at, "
+            "  (SELECT m.stage FROM candidate_metrics m WHERE m.candidate_id = c.id "
+            "   ORDER BY m.id DESC LIMIT 1) AS last_stage, "
+            "  (SELECT m.recall_score FROM candidate_metrics m WHERE m.candidate_id = c.id "
+            "   ORDER BY m.id DESC LIMIT 1) AS last_recall_score, "
+            "  (SELECT SUM(m.runtime_seconds) FROM candidate_metrics m WHERE m.candidate_id = c.id) "
+            "   AS total_runtime_seconds "
+            "FROM candidates c ORDER BY c.id"
+        ).fetchall()
+        return pd.DataFrame([dict(r) for r in rows])
+    finally:
+        conn.close()
+
+
+def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
+    """hypothesis, source, every stage's metrics (including FPR derived from control_rows), and
+    this candidate's LLM call cost/tokens -- everything the Candidate detail page needs.
+
+    Known limitation, not introduced here: `llm_calls.candidate_id` is only ever populated as
+    `None` by `loop.py::_evaluate_one_candidate` (the LLM call happens before the candidate row
+    is even created, during generation/repair attempts) -- so `llm_calls`/`total_cost_usd` here
+    will always read as empty/zero per candidate. Per-generation cost (Cost Efficiency page) is
+    unaffected since it aggregates by `generation`, not `candidate_id`. Attributing repair-retry
+    cost back to the specific candidate it produced would need a schema change in loop.py, not a
+    query-layer fix -- out of scope for this dashboard pass."""
+    conn = _connect(db_path)
+    try:
+        candidate = conn.execute("SELECT * FROM candidates WHERE id = ?", (candidate_id,)).fetchone()
+        if candidate is None:
+            return None
+        metric_rows = conn.execute(
+            "SELECT * FROM candidate_metrics WHERE candidate_id = ? ORDER BY id", (candidate_id,)
+        ).fetchall()
+        llm_rows = conn.execute(
+            "SELECT model, input_tokens, output_tokens, estimated_cost_usd, created_at "
+            "FROM llm_calls WHERE candidate_id = ? ORDER BY id",
+            (candidate_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    metrics = []
+    for m in metric_rows:
+        control_rows = json.loads(m["control_rows"]) if m["control_rows"] else None
+        metrics.append(
+            {
+                "stage": m["stage"],
+                "recall_by_case": json.loads(m["recall_by_case"]) if m["recall_by_case"] else None,
+                "recall_score": m["recall_score"],
+                "runtime_seconds": m["runtime_seconds"],
+                "n_evaluations": m["n_evaluations"],
+                "error": m["error"],
+                "fpr": false_positive_rate(control_rows) if control_rows else None,
+            }
+        )
+
+    return {
+        "id": candidate["id"],
+        "generation": candidate["generation"],
+        "parent_id": candidate["parent_id"],
+        "hypothesis": candidate["hypothesis"],
+        "source_code": candidate["source_code"],
+        "status": candidate["status"],
+        "raw_response_text": candidate["raw_response_text"],
+        "metrics": metrics,
+        "llm_calls": [dict(r) for r in llm_rows],
+        "total_cost_usd": sum(r["estimated_cost_usd"] for r in llm_rows),
+    }
+
+
+def load_lineage_edges(db_path: Path) -> pd.DataFrame:
+    """candidate_id/parent_id/generation/status for every candidate -- the raw material for a
+    lineage tree (Graphviz). parent_id is `champion_candidate_id` at proposal time (see
+    loop.py::insert_candidate calls), not necessarily the candidate that directly authored this
+    one's code, but the champion it was proposed against -- the intended "ancestry of champion
+    algorithms" reading per the spec."""
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute("SELECT id, parent_id, generation, status FROM candidates ORDER BY id").fetchall()
+        return pd.DataFrame([dict(r) for r in rows])
+    finally:
+        conn.close()
+
+
+def load_promotion_attempts(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
+    conn = _connect(db_path)
+    try:
+        if run_id is None:
+            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id = run_id_row["run_id"] if run_id_row else None
+        if run_id is None:
+            return pd.DataFrame()
+        rows = conn.execute(
+            "SELECT * FROM promotion_attempts WHERE run_id = ? ORDER BY generation", (run_id,)
+        ).fetchall()
+        return pd.DataFrame([dict(r) for r in rows])
+    finally:
+        conn.close()
+
+
+_CASE_RP_RS = {"easy": 0.12, "moderate": 0.06, "weak": 0.025}
+
+
+def load_champion_recall_by_case(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
+    """Per-generation champion's recall_by_case (stage3, falling back to stage2 for candidates
+    that never reached stage3), joined against the known rp_rs depth for each difficulty case --
+    the "Performance by difficulty" view's data source. Columns: generation, case, n, recall,
+    rp_rs."""
+    conn = _connect(db_path)
+    try:
+        if run_id is None:
+            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id = run_id_row["run_id"] if run_id_row else None
+        if run_id is None:
+            return pd.DataFrame(columns=["generation", "case", "n", "recall", "rp_rs"])
+        gen_rows = conn.execute(
+            "SELECT generation, champion_candidate_id FROM generations WHERE run_id = ? ORDER BY generation",
+            (run_id,),
+        ).fetchall()
+        records = []
+        for gen_row in gen_rows:
+            champ_id = gen_row["champion_candidate_id"]
+            if champ_id is None:
+                continue
+            metric_row = conn.execute(
+                "SELECT recall_by_case FROM candidate_metrics WHERE candidate_id = ? AND stage = 'stage3'", (champ_id,)
+            ).fetchone() or conn.execute(
+                "SELECT recall_by_case FROM candidate_metrics WHERE candidate_id = ? AND stage = 'stage2'", (champ_id,)
+            ).fetchone()
+            if metric_row is None or metric_row["recall_by_case"] is None:
+                continue
+            for case_row in json.loads(metric_row["recall_by_case"]):
+                if case_row["case"] not in _CASE_RP_RS:
+                    continue
+                records.append(
+                    {
+                        "generation": gen_row["generation"],
+                        "case": case_row["case"],
+                        "n": case_row["n"],
+                        "recall": case_row["recall"],
+                        "rp_rs": _CASE_RP_RS[case_row["case"]],
+                    }
+                )
+        return pd.DataFrame(records)
+    finally:
+        conn.close()
+
+
+def load_cost_efficiency(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
+    """Generation history with cumulative evaluations/runtime/spend added -- the "Cost
+    efficiency" view's data source (improvement vs. evaluations / compute / spend)."""
+    gen_history = load_generation_history(db_path, run_id)
+    if gen_history.empty:
+        return gen_history
+
+    conn = _connect(db_path)
+    try:
+        run_id = gen_history.iloc[0]["run_id"]
+        runtime_by_gen = dict(
+            conn.execute(
+                "SELECT c.generation, COALESCE(SUM(m.runtime_seconds), 0.0) AS total "
+                "FROM candidates c LEFT JOIN candidate_metrics m ON m.candidate_id = c.id "
+                "GROUP BY c.generation"
+            ).fetchall()
+        )
+        cost_by_gen = dict(
+            conn.execute(
+                "SELECT generation, COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls "
+                "WHERE run_id = ? GROUP BY generation",
+                (run_id,),
+            ).fetchall()
+        )
+    finally:
+        conn.close()
+
+    gen_history = gen_history.copy()
+    gen_history["gen_runtime_seconds"] = gen_history["generation"].map(runtime_by_gen).fillna(0.0)
+    gen_history["gen_cost_usd"] = gen_history["generation"].map(cost_by_gen).fillna(0.0)
+    gen_history["cumulative_evaluations"] = gen_history["candidates_tried"].cumsum()
+    gen_history["cumulative_runtime_seconds"] = gen_history["gen_runtime_seconds"].cumsum()
+    gen_history["cumulative_cost_usd"] = gen_history["gen_cost_usd"].cumsum()
+    return gen_history
+
+
+def _cache_dir_size_bytes(cache_dir: Path) -> int:
+    if not Path(cache_dir).exists():
+        return 0
+    return sum(f.stat().st_size for f in Path(cache_dir).rglob("*") if f.is_file())
+
+
+def load_overview_metrics(db_path: Path, cache_dir: Path) -> dict:
+    """Everything the Overview page's metric tiles need: baseline vs. current champion score/FPR,
+    relative improvement, experiment counts, cumulative spend/runtime, storage footprint."""
+    gen_history = load_generation_history(db_path)
+    candidates = load_candidates(db_path)
+    run_summary = load_run_summary(db_path)
+
+    if gen_history.empty:
+        baseline_row = None
+        champion_row = None
+    else:
+        baseline_row = gen_history.iloc[0]
+        promoted = gen_history[gen_history["promoted"]]
+        champion_row = promoted.iloc[-1] if not promoted.empty else baseline_row
+
+    baseline_score = float(baseline_row["champion_recall_score"]) if baseline_row is not None else None
+    champion_score = float(champion_row["champion_recall_score"]) if champion_row is not None else None
+    relative_improvement = (
+        (champion_score - baseline_score) / baseline_score
+        if baseline_score not in (None, 0) and champion_score is not None
+        else None
+    )
+
+    total_runtime_seconds = (
+        float(candidates["total_runtime_seconds"].fillna(0.0).sum()) if not candidates.empty else 0.0
+    )
+
+    return {
+        "baseline_score": baseline_score,
+        "champion_score": champion_score,
+        "champion_ci": (champion_row["ci_lower"], champion_row["ci_upper"]) if champion_row is not None else None,
+        "relative_improvement": relative_improvement,
+        "baseline_fpr": float(baseline_row["champion_fpr"]) if baseline_row is not None and baseline_row["champion_fpr"] is not None else None,
+        "champion_fpr": float(champion_row["champion_fpr"]) if champion_row is not None and champion_row["champion_fpr"] is not None else None,
+        "experiment_count": int(len(candidates)),
+        "cumulative_llm_spend_usd": float(run_summary["total_cost_usd"]) if run_summary and run_summary["total_cost_usd"] is not None else 0.0,
+        "cumulative_detector_runtime_seconds": total_runtime_seconds,
+        "storage_footprint_bytes": _cache_dir_size_bytes(cache_dir),
+        "run_summary": run_summary,
+    }

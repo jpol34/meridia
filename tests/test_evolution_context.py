@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from transitforge.evolution.context import (
+    false_positive_rate,
     format_recall_delta,
     monotonicity_warning,
     paired_significance_test,
@@ -139,3 +140,28 @@ def _approx(value: float) -> float:
     import pytest
 
     return pytest.approx(value, abs=1e-6)
+
+
+def test_false_positive_rate_none_when_no_control_rows():
+    rows = [{"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0, "top_score": 5.0}]
+    assert false_positive_rate(rows) is None
+
+
+def test_false_positive_rate_computed_over_control_rows_only():
+    rows = [
+        {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
+        {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": 3.2},
+        {"tic_id": "v2", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
+        {"tic_id": "v3", "seed": 1, "case": "control", "true_period_days": None, "top_score": 1.1},
+        # non-control rows must not affect the rate even if they'd count as "false positives" too
+        {"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0, "top_score": 5.0},
+    ]
+    assert false_positive_rate(rows) == _approx(0.5)
+
+
+def test_false_positive_rate_zero_when_no_spurious_detections():
+    rows = [
+        {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
+        {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
+    ]
+    assert false_positive_rate(rows) == _approx(0.0)

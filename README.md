@@ -483,6 +483,12 @@ user decision — no other change in scope or priority reasoning implied).
    directly relevant to the core hypothesis, surfaced by an external review. Needs real rework of
    `injection/sampling.py`'s validity-check/rejection-sampling logic (currently hard-restricts b
    to [0, 0.5] to avoid ambiguous/zero-depth geometry), not just widening a bound.
+5. **Strengthen novelty-pressure on the LLM's proposals** — flagged during Milestone 4 work as a
+   real weakness: duplicate detection today is exact-hash only (a trivial rewrite of the same idea
+   goes completely undetected), the "recently tried" context the LLM sees is a 5-candidate sliding
+   window, and there's no adaptive feedback loop (e.g. forcing explore-mode after repeated
+   near-duplicates) — see RESEARCH_LOG.md's "Open concern: novelty-pressure on the LLM is weak"
+   entry for the full assessment and candidate directions. Not scoped or started.
 
 (The multi-seed/larger-validation item that used to be here is done — see "Statistical resolution
 of the promotion decision" above.)

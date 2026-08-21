@@ -496,3 +496,25 @@ def test_run_funnel_signature_has_no_holdout_parameter():
 
     params = inspect.signature(run_funnel).parameters
     assert not any("holdout" in name.lower() for name in params)
+
+
+def test_stage_runtimes_are_per_stage_not_cumulative(monkeypatch, make_synthetic_light_curve):
+    """Each stage's persisted runtime must be that stage's own elapsed time, not a running total
+    across stages -- stage3's runtime must not include stage1+stage2 time."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
+        FunnelConfig(stage1_n_dev_stars=2, stage3_injection_seeds=2), 300.0, champion_recall_score=0.5,
+    )
+
+    assert result.stage_reached == "stage3"
+    assert set(result.stage_runtimes) == {"stage1", "stage2", "stage3"}
+    # stage1: 2 stars x 3 cases (control skipped pre-stage3) x 0.01s = 0.06s
+    assert result.stage_runtimes["stage1"] == pytest.approx(0.06)
+    # stage2: 3 stars x 3 cases x 0.01s = 0.09s
+    assert result.stage_runtimes["stage2"] == pytest.approx(0.09)
+    # stage3: 2 stars x 4 cases x 2 seeds x 0.01s = 0.16s -- NOT stage1+stage2+stage3 summed
+    assert result.stage_runtimes["stage3"] == pytest.approx(0.16)

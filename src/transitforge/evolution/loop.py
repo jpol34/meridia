@@ -6,6 +6,7 @@ import time as time_module
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -18,6 +19,7 @@ from transitforge.evaluation.baseline_benchmark import recall_by_case, run_basel
 from transitforge.evolution.budgets import Budgets, BudgetTracker
 from transitforge.evolution.context import (
     build_champion_summary,
+    false_positive_rate,
     format_recall_delta,
     monotonicity_warning,
     paired_significance_test,
@@ -194,19 +196,42 @@ def _evaluate_one_candidate(
 
     for stage_name, records in funnel_result.recall_by_case.items():
         stage_score = recall_score_from_recall_by_case(pd.DataFrame(records)) if records else None
+        # FPR needs the raw (pre-aggregation) control-case rows -- `records` here is the
+        # aggregated recall_by_case output, which excludes control rows entirely. Only stage3
+        # actually runs the control case (see funnel.py's skip_control_before_stage3).
+        control_rows = None
+        if stage_name == "stage3" and funnel_result.stage3_raw_rows:
+            control_rows = [row for row in funnel_result.stage3_raw_rows if row.get("case") == "control"] or None
         store.insert_metrics(
             candidate_id,
             stage_name,
             records,
             stage_score,
-            0.0,
+            funnel_result.stage_runtimes.get(stage_name, 0.0),
             len(records),
             funnel_result.error if stage_name == funnel_result.stage_reached else None,
+            control_rows=control_rows,
         )
     if funnel_result.stage_reached not in funnel_result.recall_by_case:
         # A stage 0 rejection (no records at all), or a later stage crashing/timing out AFTER an
         # earlier stage already succeeded, would otherwise leave no queryable trace of *why*.
-        store.insert_metrics(candidate_id, funnel_result.stage_reached, None, None, 0.0, 0, funnel_result.error)
+        # A stage3 crash/timeout can still carry real (partial) stage3_raw_rows -- e.g. a
+        # crash-tolerant rejection after some evaluations already ran -- so control_rows must be
+        # populated here too, not just on the "stage completed normally" path above, or FPR data
+        # would be silently missing for every stage3-rejected candidate.
+        control_rows = None
+        if funnel_result.stage_reached == "stage3" and funnel_result.stage3_raw_rows:
+            control_rows = [row for row in funnel_result.stage3_raw_rows if row.get("case") == "control"] or None
+        store.insert_metrics(
+            candidate_id,
+            funnel_result.stage_reached,
+            None,
+            None,
+            funnel_result.stage_runtimes.get(funnel_result.stage_reached, 0.0),
+            0,
+            funnel_result.error,
+            control_rows=control_rows,
+        )
 
     final_status = funnel_result.stage_reached if funnel_result.passed else f"rejected_at_{funnel_result.stage_reached}"
     store.update_candidate_status(candidate_id, final_status)
@@ -284,6 +309,9 @@ def run_evolution(
     # incorrectly inherit an earlier invocation's already-spent generation-1 call count. See
     # EvolutionStore.total_llm_calls_this_generation.
     run_id = uuid.uuid4().hex
+    store.insert_run(
+        run_id, datetime.now().isoformat(), generations, population, llm_provider.model, manifest.dataset_name, seed
+    )
     tracker = BudgetTracker(budgets, store, pricing, run_id)
     # Seeded from the store, not just this process's memory, so an exact-duplicate proposal is
     # caught even against candidates persisted by an earlier `evolve` run sharing this DB file.
@@ -325,6 +353,9 @@ def run_evolution(
     champion_candidate_id: int | None = None
 
     history = [GenerationRecord(0, None, champion_score, False, 0)]
+    store.insert_generation(
+        run_id, 0, None, champion_score, false_positive_rate(champion_val_rows), False, 0, champion_val_rows
+    )
     stop_reason: str | None = None
 
     for gen in range(1, generations + 1):
@@ -367,7 +398,9 @@ def run_evolution(
                     gen_best_stage3_raw_rows = r.stage3_raw_rows
 
         promoted = False
-        if gen_best_score is not None and (gen_best_score - champion_score) >= funnel_config.min_champion_margin:
+        margin_required = funnel_config.min_champion_margin
+        champion_score_before = champion_score
+        if gen_best_score is not None and (gen_best_score - champion_score) >= margin_required:
             sig = paired_significance_test(champion_val_rows, gen_best_stage3_raw_rows or [])
             if sig.significant:
                 champion_score = gen_best_score
@@ -383,8 +416,24 @@ def run_evolution(
                     f"  margin met (+{gen_best_score - champion_score:.4f}) but not statistically "
                     f"significant (p={sig.p_value:.3f}, n_discordant={sig.n_discordant}) -- not promoting"
                 )
+            store.insert_promotion_attempt(
+                run_id, gen, gen_best_candidate_id, champion_candidate_id, gen_best_score, champion_score_before,
+                gen_best_score - champion_score_before, margin_required, True, sig.significant, sig.p_value,
+                sig.n_discordant, promoted,
+            )
+        elif gen_best_score is not None:
+            # Margin itself wasn't met -- record this too, so "near-miss" data is genuinely
+            # complete rather than only covering significance-test near-misses.
+            store.insert_promotion_attempt(
+                run_id, gen, gen_best_candidate_id, champion_candidate_id, gen_best_score, champion_score_before,
+                gen_best_score - champion_score_before, margin_required, False, None, None, None, False,
+            )
 
         history.append(GenerationRecord(gen, champion_candidate_id, champion_score, promoted, candidates_tried))
+        store.insert_generation(
+            run_id, gen, champion_candidate_id, champion_score, false_positive_rate(champion_val_rows),
+            promoted, candidates_tried, champion_val_rows if promoted else None,
+        )
 
         elapsed_minutes = (time_module.perf_counter() - gen_start) / 60.0
         gen_violation = tracker.check_after_generation(elapsed_minutes)
@@ -395,11 +444,17 @@ def run_evolution(
             _log(f"Stopping: {stop_reason}")
             break
 
+    total_cost_usd = store.total_cost_usd()
+    total_llm_calls = store.total_llm_calls()
+    store.finish_run(
+        run_id, datetime.now().isoformat(), len(history) - 1, total_cost_usd, total_llm_calls, stop_reason, champion_score
+    )
+
     return EvolutionSummary(
         generations_run=len(history) - 1,
         champion_history=history,
-        total_cost_usd=store.total_cost_usd(),
-        total_llm_calls=store.total_llm_calls(),
+        total_cost_usd=total_cost_usd,
+        total_llm_calls=total_llm_calls,
         stop_reason=stop_reason,
         final_champion_source=champion_source,
         final_champion_recall_score=champion_score,

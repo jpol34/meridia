@@ -260,6 +260,48 @@ def test_later_stage_crash_reason_is_persisted_even_when_earlier_stage_succeeded
     assert "SandboxViolation" in stages["stage3"]
 
 
+def test_control_rows_persisted_even_when_stage3_crashes(monkeypatch, store):
+    """Regression test: a stage3 crash/timeout can still carry real (partial) stage3_raw_rows --
+    e.g. a crash-tolerant rejection after some evaluations already ran. control_rows must be
+    persisted from THIS path too, not just the "stage completed normally" path, or FPR data would
+    be silently missing for every stage3-rejected candidate (this is exactly what a live
+    verification run surfaced: both candidates were rejected_at_stage3 and control_rows came back
+    NULL before this fix)."""
+    _patch_baseline(monkeypatch)
+    partial_failure = CandidateFunnelResult(
+        stage_reached="stage3",
+        passed=False,
+        recall_by_case={"stage2": [{"case": "weak", "n": 3, "recall": 0.5, "exact_recall": 0.5}]},
+        recall_score=0.5,
+        error="crash rate 5/10 exceeded max_crash_fraction",
+        runtime_exceeded=False,
+        static_violations=[],
+        stage3_raw_rows=[
+            {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": 3.2},
+            {"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0, "status": "not_recovered", "top_score": None},
+        ],
+    )
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: partial_failure)
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+    )
+
+    row = store._conn.execute(
+        "SELECT control_rows FROM candidate_metrics WHERE stage = 'stage3' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert row["control_rows"] is not None
+    import json
+
+    control_rows = json.loads(row["control_rows"])
+    assert len(control_rows) == 1
+    assert control_rows[0]["top_score"] == pytest.approx(3.2)
+
+
 def test_llm_max_repair_attempts_is_a_tunable_dial(monkeypatch, store):
     """A live run found a single hardcoded repair retry still left some candidates unparseable.
     `llm_max_repair_attempts` (configs/budgets.yaml) now controls how many extra attempts are
@@ -475,3 +517,63 @@ def test_lineage_parent_id_recorded(monkeypatch, store):
     assert gen1_champion_id is not None
     assert gen2_champion_id is not None
     assert gen2_champion_id != gen1_champion_id
+
+
+def test_run_generation_and_promotion_records_persisted_on_promotion(monkeypatch, store):
+    """Milestone 4 data-layer test: a run that includes at least one promotion must leave a
+    queryable `runs` row, a `generations` row per generation (including generation 0, the
+    baseline), and a `promotion_attempts` row for every generation where a candidate actually
+    passed -- previously all of this only existed in-memory (EvolutionSummary) or in
+    evolve_summary.json, lost once the process exited."""
+    _patch_baseline(monkeypatch)
+    call_specs = iter([(0.5, True), (0.99, False)])
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(*next(call_specs)))
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    funnel_config = FunnelConfig(min_champion_margin=0.0625)
+
+    summary = run_evolution(
+        generations=2, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=provider, store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+
+    run_row = store._conn.execute("SELECT * FROM runs").fetchone()
+    assert run_row is not None
+    assert run_row["generations_requested"] == 2
+    assert run_row["population"] == 1
+    assert run_row["model"] == "fake-model"
+    assert run_row["dataset_name"] == "test"
+    assert run_row["finished_at"] is not None
+    assert run_row["total_llm_calls"] == 2
+    assert run_row["final_champion_recall_score"] == pytest.approx(summary.final_champion_recall_score)
+
+    gen_rows = store._conn.execute("SELECT generation, promoted FROM generations ORDER BY generation").fetchall()
+    assert [r["generation"] for r in gen_rows] == [0, 1, 2]
+    assert gen_rows[0]["promoted"] == 0  # baseline
+
+    attempt_rows = store._conn.execute("SELECT generation FROM promotion_attempts ORDER BY generation").fetchall()
+    assert [r["generation"] for r in attempt_rows] == [1, 2]  # both generations had a passing candidate
+
+
+def test_promotion_attempt_records_margin_not_met_as_near_miss(monkeypatch, store):
+    """A candidate that clears stage3 but never even meets `min_champion_margin` must still get a
+    promotion_attempts row (margin_met=False, significant=NULL since the significance test was
+    never run) -- otherwise this class of near-miss is invisible to the dashboard."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.001))
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    funnel_config = FunnelConfig(min_champion_margin=0.5)  # effectively unreachable margin
+
+    run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=provider, store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+
+    row = store._conn.execute("SELECT margin_met, significant, promoted FROM promotion_attempts").fetchone()
+    assert row is not None
+    assert row["margin_met"] == 0
+    assert row["significant"] is None
+    assert row["promoted"] == 0

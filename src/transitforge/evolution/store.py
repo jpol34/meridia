@@ -42,6 +42,64 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     run_id TEXT,
     FOREIGN KEY (candidate_id) REFERENCES candidates (id)
 );
+
+-- Dashboard entities (Milestone 4). One row per `evolve` invocation -- previously only captured
+-- in output/evolve/evolve_summary.json, which is overwritten by the next invocation and unjoinable
+-- against candidates/llm_calls.
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    generations_requested INTEGER,
+    population INTEGER,
+    model TEXT,
+    dataset_name TEXT,
+    seed INTEGER,
+    generations_run INTEGER,
+    total_cost_usd REAL,
+    total_llm_calls INTEGER,
+    stop_reason TEXT,
+    final_champion_recall_score REAL
+);
+
+-- Persists GenerationRecord (previously only in-memory in loop.py's EvolutionSummary, lost on
+-- process exit). champion_raw_rows is only populated when the champion actually changes
+-- (promoted=True) or at generation 0 -- NOT on every row -- to avoid rewriting an unchanged
+-- ~200-row JSON blob every generation; readers forward-fill from the most recent non-null row for
+-- the same champion_candidate_id.
+CREATE TABLE IF NOT EXISTS generations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    champion_candidate_id INTEGER,
+    champion_recall_score REAL,
+    champion_fpr REAL,
+    promoted INTEGER NOT NULL,
+    candidates_tried INTEGER NOT NULL,
+    champion_raw_rows TEXT,
+    created_at TEXT NOT NULL
+);
+
+-- Persists context.py::paired_significance_test results for every promotion attempt, including
+-- near-misses (margin met but not significant, or margin not even met) -- previously only a log
+-- line in loop.py, unrecoverable after the fact.
+CREATE TABLE IF NOT EXISTS promotion_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    candidate_id INTEGER,
+    champion_candidate_id_before INTEGER,
+    candidate_score REAL,
+    champion_score_before REAL,
+    margin REAL,
+    margin_required REAL,
+    margin_met INTEGER NOT NULL,
+    significant INTEGER,
+    p_value REAL,
+    n_discordant INTEGER,
+    promoted INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
@@ -61,13 +119,20 @@ _MIGRATIONS = [
     # the actual reason, not just the fact of failure" fix already applied to stage0 rejections and
     # crash errors.
     "ALTER TABLE candidates ADD COLUMN raw_response_text TEXT",
+    # FPR (false_positive_rate, context.py) needs the raw stage3 control-case rows, but
+    # candidate_metrics.recall_by_case explicitly excludes control rows (it's the aggregated,
+    # promotion-relevant recall only) -- so FPR is not recoverable from what's already stored.
+    "ALTER TABLE candidate_metrics ADD COLUMN control_rows TEXT",
 ]
 
 
 class EvolutionStore:
-    """Thin sqlite3 wrapper for candidate lineage, per-stage metrics, and LLM call cost/token
-    accounting. Deliberately scoped to just these three tables -- dataset/star/injection state
-    already lives in the existing JSON dataset manifest + cache.
+    """Thin sqlite3 wrapper for candidate lineage, per-stage metrics, LLM call cost/token
+    accounting, and (Milestone 4) run/generation/promotion-attempt records for dashboard
+    consumption. Deliberately does NOT include dataset/star/injection state -- that stays in the
+    existing JSON dataset manifest + cache. Read queries shaped for dashboard rendering (joins,
+    DataFrames) belong in `dashboard/queries.py`'s own read-only connection, not here -- this
+    class's own read methods serve the evolution loop itself (prompt-building, budget checks).
 
     Thread-safe: `evolve` runs `population` candidates concurrently within a generation (see
     evolution/loop.py), and sqlite3 connections are not safe for concurrent use across threads by
@@ -129,12 +194,14 @@ class EvolutionStore:
         runtime_seconds: float,
         n_evaluations: int,
         error: str | None = None,
+        control_rows: list[dict] | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO candidate_metrics "
-                "(candidate_id, stage, recall_by_case, recall_score, runtime_seconds, n_evaluations, error, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(candidate_id, stage, recall_by_case, recall_score, runtime_seconds, n_evaluations, error, created_at, "
+                " control_rows) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     candidate_id,
                     stage,
@@ -144,6 +211,7 @@ class EvolutionStore:
                     n_evaluations,
                     error,
                     datetime.now().isoformat(),
+                    json.dumps(control_rows) if control_rows is not None else None,
                 ),
             )
             self._conn.commit()
@@ -172,6 +240,115 @@ class EvolutionStore:
                     estimated_cost_usd,
                     datetime.now().isoformat(),
                     run_id,
+                ),
+            )
+            self._conn.commit()
+
+    def insert_run(
+        self,
+        run_id: str,
+        started_at: str,
+        generations_requested: int,
+        population: int,
+        model: str,
+        dataset_name: str,
+        seed: int,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO runs "
+                "(run_id, started_at, generations_requested, population, model, dataset_name, seed) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (run_id, started_at, generations_requested, population, model, dataset_name, seed),
+            )
+            self._conn.commit()
+
+    def finish_run(
+        self,
+        run_id: str,
+        finished_at: str,
+        generations_run: int,
+        total_cost_usd: float,
+        total_llm_calls: int,
+        stop_reason: str,
+        final_champion_recall_score: float | None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE runs SET finished_at = ?, generations_run = ?, total_cost_usd = ?, total_llm_calls = ?, "
+                "stop_reason = ?, final_champion_recall_score = ? WHERE run_id = ?",
+                (finished_at, generations_run, total_cost_usd, total_llm_calls, stop_reason, final_champion_recall_score, run_id),
+            )
+            self._conn.commit()
+
+    def insert_generation(
+        self,
+        run_id: str,
+        generation: int,
+        champion_candidate_id: int | None,
+        champion_recall_score: float | None,
+        champion_fpr: float | None,
+        promoted: bool,
+        candidates_tried: int,
+        champion_raw_rows: list[dict] | None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO generations "
+                "(run_id, generation, champion_candidate_id, champion_recall_score, champion_fpr, promoted, "
+                " candidates_tried, champion_raw_rows, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    generation,
+                    champion_candidate_id,
+                    champion_recall_score,
+                    champion_fpr,
+                    int(promoted),
+                    candidates_tried,
+                    json.dumps(champion_raw_rows) if champion_raw_rows is not None else None,
+                    datetime.now().isoformat(),
+                ),
+            )
+            self._conn.commit()
+
+    def insert_promotion_attempt(
+        self,
+        run_id: str,
+        generation: int,
+        candidate_id: int | None,
+        champion_candidate_id_before: int | None,
+        candidate_score: float | None,
+        champion_score_before: float | None,
+        margin: float | None,
+        margin_required: float | None,
+        margin_met: bool,
+        significant: bool | None,
+        p_value: float | None,
+        n_discordant: int | None,
+        promoted: bool,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO promotion_attempts "
+                "(run_id, generation, candidate_id, champion_candidate_id_before, candidate_score, champion_score_before, "
+                " margin, margin_required, margin_met, significant, p_value, n_discordant, promoted, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    generation,
+                    candidate_id,
+                    champion_candidate_id_before,
+                    candidate_score,
+                    champion_score_before,
+                    margin,
+                    margin_required,
+                    int(margin_met),
+                    None if significant is None else int(significant),
+                    p_value,
+                    n_discordant,
+                    int(promoted),
+                    datetime.now().isoformat(),
                 ),
             )
             self._conn.commit()

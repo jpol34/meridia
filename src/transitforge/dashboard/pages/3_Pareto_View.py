@@ -1,0 +1,35 @@
+from __future__ import annotations
+
+import streamlit as st
+
+from transitforge.dashboard import queries
+from transitforge.dashboard.charts import pareto_chart
+from transitforge.dashboard.data_sources import resolve_db_path
+from transitforge.dashboard.theme import configure_page
+
+configure_page("Pareto View")
+st.title("Pareto View")
+st.caption("Detection performance (recall_score) vs. total runtime/compute, per candidate.")
+
+db_path = resolve_db_path()
+if not db_path.exists():
+    st.warning("No evolve.db found.")
+    st.stop()
+
+
+@st.cache_data(ttl=5)
+def _load(db_path_str: str):
+    return queries.load_candidates(db_path_str)
+
+
+candidates = _load(str(db_path))
+if candidates.empty or candidates["last_recall_score"].isna().all():
+    st.info("No scored candidates yet.")
+    st.stop()
+
+st.altair_chart(pareto_chart(candidates), use_container_width=True)
+st.dataframe(
+    candidates[["id", "generation", "status", "last_stage", "last_recall_score", "total_runtime_seconds"]],
+    use_container_width=True,
+    hide_index=True,
+)

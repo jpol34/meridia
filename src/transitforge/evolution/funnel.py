@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pandas as pd
@@ -112,6 +112,10 @@ class CandidateFunnelResult:
     # against the champion's on identical (tic_id, seed, case) items. None unless stage3 actually
     # ran (even if it then rejected -- a crash-tolerant reject still has real rows to compare).
     stage3_raw_rows: list[dict] | None = None
+    # Per-stage elapsed seconds (keys: "stage1"/"stage2"/"stage3"), each the `added` value from
+    # that stage's own `_run_stage` call -- NOT cumulative across stages. Only keys for stages
+    # that actually ran are present.
+    stage_runtimes: dict[str, float] = field(default_factory=dict)
 
 
 def recall_score_from_recall_by_case(recall_df: pd.DataFrame) -> float:
@@ -324,6 +328,7 @@ def run_funnel(
         star_cache = _PreparedStarCache()
 
     cumulative_seconds = 0.0
+    stage_runtimes: dict[str, float] = {}
 
     pre_stage3_cases = (
         tuple(c for c in DEFAULT_CASES if c.rp_rs is not None) if funnel_config.skip_control_before_stage3 else DEFAULT_CASES
@@ -338,20 +343,26 @@ def run_funnel(
         star_cache, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
     )
     cumulative_seconds += added
+    stage_runtimes["stage1"] = added
     if exceeded:
-        return CandidateFunnelResult("stage1", False, {}, None, "candidate runtime budget exceeded", True, [])
+        return CandidateFunnelResult("stage1", False, {}, None, "candidate runtime budget exceeded", True, [], stage_runtimes=stage_runtimes)
     if crashed:
-        return CandidateFunnelResult("stage1", False, {}, None, f"crashed on stage1 smoke test: {crash_error}", False, [])
+        return CandidateFunnelResult(
+            "stage1", False, {}, None, f"crashed on stage1 smoke test: {crash_error}", False, [], stage_runtimes=stage_runtimes
+        )
 
     stage2_rows, added, crashed, exceeded, crash_error = _run_stage(
         candidate_source, dev_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
         star_cache, crash_tolerant=True, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
     )
     cumulative_seconds += added
+    stage_runtimes["stage2"] = added
     if exceeded:
-        return CandidateFunnelResult("stage2", False, {}, None, "candidate runtime budget exceeded", True, [])
+        return CandidateFunnelResult("stage2", False, {}, None, "candidate runtime budget exceeded", True, [], stage_runtimes=stage_runtimes)
     if crashed:
-        return CandidateFunnelResult("stage2", False, {}, None, f"crashed on stage2 development benchmark: {crash_error}", False, [])
+        return CandidateFunnelResult(
+            "stage2", False, {}, None, f"crashed on stage2 development benchmark: {crash_error}", False, [], stage_runtimes=stage_runtimes
+        )
 
     stage2_recall_df = recall_by_case(pd.DataFrame(stage2_rows))
     stage2_score = recall_score_from_recall_by_case(stage2_recall_df)
@@ -359,7 +370,7 @@ def run_funnel(
 
     threshold = funnel_config.dev_promotion_fraction * champion_recall_score if champion_recall_score else 0.0
     if stage2_score < threshold:
-        return CandidateFunnelResult("stage2", False, stage_metrics, stage2_score, None, False, [])
+        return CandidateFunnelResult("stage2", False, stage_metrics, stage2_score, None, False, [], stage_runtimes=stage_runtimes)
 
     validation_stars = manifest.stars_in_split(SplitName.VALIDATION)
     stage3_rows, added, crashed, exceeded, crash_error = _run_stage(
@@ -367,18 +378,22 @@ def run_funnel(
         star_cache, crash_tolerant=True, max_concurrent_evaluations=max_concurrent_evaluations, seeds=stage3_seeds,
     )
     cumulative_seconds += added
+    stage_runtimes["stage3"] = added
     if exceeded:
         return CandidateFunnelResult(
-            "stage3", False, stage_metrics, stage2_score, "candidate runtime budget exceeded", True, [], stage3_rows
+            "stage3", False, stage_metrics, stage2_score, "candidate runtime budget exceeded", True, [], stage3_rows,
+            stage_runtimes=stage_runtimes,
         )
     if crashed:
         return CandidateFunnelResult(
             "stage3", False, stage_metrics, stage2_score, f"crashed on stage3 validation benchmark: {crash_error}", False, [],
-            stage3_rows,
+            stage3_rows, stage_runtimes=stage_runtimes,
         )
 
     stage3_recall_df = recall_by_case(pd.DataFrame(stage3_rows))
     stage3_score = recall_score_from_recall_by_case(stage3_recall_df)
     stage_metrics["stage3"] = stage3_recall_df.to_dict(orient="records")
 
-    return CandidateFunnelResult("stage3", True, stage_metrics, stage3_score, None, False, [], stage3_rows)
+    return CandidateFunnelResult(
+        "stage3", True, stage_metrics, stage3_score, None, False, [], stage3_rows, stage_runtimes=stage_runtimes
+    )
