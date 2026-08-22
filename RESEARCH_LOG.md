@@ -997,3 +997,48 @@ timeboxed ~2 days; passes = pipeline validated, fails = indicts the reference, n
 then a 6-10 generation pilot (~$5-10) with preregistered success criteria; Phase 6 — raise
 `max_external_spend_usd` to 100, main run, then the one-shot holdout endpoint per
 docs/ENDPOINT.md.
+
+## 2026-08-22 — Phase 5a: TLS-like positive control — directional pass
+
+**What was built.** `detectors/reference/tls_like.py` (`TLSLikeDetector`): astropy BLS scan
+(same grid as the baseline) proposes top-5 peaks (near-duplicate/low-order-alias suppression),
+each peak gets a fine local period refinement plus a smoothed-trapezoid fit
+(`scipy.least_squares`; free t0/duration/depth/ingress; smoothstep ingress stands in for limb
+darkening). ~0.7 s/star on a 19k-cadence sector, well inside the 20 s target. Scored under the
+EXACT stage3 protocol candidates get, via new `transitforge benchmark-reference` (reuses the
+extracted `stage3_rows_for_trusted_detector` + `ensure_baseline_rows`; rows cached in a new
+`reference_cache` table — deliberately not `baseline_cache`, which replay renders as "the BLS
+baseline"). Inserted into the archive as `status='reference'`: displayed, never sampled, never
+in a prompt; the archive dedup path now ignores reference entries in BOTH directions (a
+candidate evolving the reference's exact signature still forms its own active cluster).
+
+**v0.1 tied BLS exactly** — F(0.1) = 0.199 both, weak recall 0/0, moderate 0.398/0.398.
+Diagnosis: a thresholding failure, not ranking. Both period-recover ~27/108 weak items, but the
+top weak scores (77-86) sat just under tau=90.7, which was set by a heavy control tail (up to
+~434) — trapezoid fits latching onto a single strong variability event, mostly on the
+unscrambled realization-0 control curves.
+
+**v0.2 fix (the TLS-spirited part):** the detection statistic became the max-event-excluded
+delta-chi2 — per-orbit-event contributions computed on unbinned points, the single strongest
+event's contribution dropped, and >=2 contributing events required. A genuine N-event transit
+keeps (N-1)/N of its evidence; a one-event artifact keeps none.
+
+**v0.2 result (validation split, q=0.1, 27 stars, DIAGNOSTIC not a result):**
+F_TLS = 0.255 vs F_BLS = 0.199; dF = +0.056, paired star bootstrap 95% CI [-0.060, +0.144],
+p = 0.71. Mechanism confirmed: tau 90.7 -> 56.9, weak above-tau 0 -> 2, moderate 43 -> 53.
+
+**Verdict: directional pass.** The pipeline measurably prefers the physically better detector,
+and the improvement came from a mechanistically understood change — which is what the control
+was for. The CI does not exclude zero at n=27 stars; no significance is claimed (that standard
+belongs to the holdout endpoint only). Per the preregistered interpretation rule, a stronger
+claim was never available from this control anyway.
+
+**Bookkeeping.** The BLS baseline was recomputed cold under the post-Phase-2 funnel hash (old
+cache row predates `stage3_injection_seeds: 4`) and is now cached for the pilot: baseline
+F(0.10) = 0.199 on the current protocol — this SUPERSEDES the 0.13 figure quoted for the pilot
+success criterion, which came from the legacy-replay scoring. Pilot criterion is therefore
+">=1 archive member with F(0.1) > 0.199". v0.1's reference rows/entry were deleted and replaced
+by v0.2's (reference cache key now includes detector version). Spend so far: $5.91 of the $25
+cap — $19.09 headroom for the ~$5-10 pilot.
+
+**Next:** merge Phase 5 (PR), then the pilot: `evolve --generations 8 --population 4`.

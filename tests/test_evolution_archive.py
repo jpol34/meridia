@@ -165,6 +165,91 @@ def test_reference_entries_are_never_sampled(archive_env):
     assert archive.best().candidate_id != cid
 
 
+def test_candidate_with_reference_signature_forms_own_cluster(archive_env):
+    """A candidate that evolves the reference's exact behavior must NOT be swallowed as a
+    "member" of the unsampleable reference cluster -- that would silently discard the best
+    possible outcome of the search."""
+    store, archive, _ = archive_env
+    ref_id = _insert_candidate(store, "tls" * 20)
+    archive.insert(ref_id, archive.score(_rows(set(range(8)))), "tls" * 20, "TLS-like", 1, "run-1",
+                   status="reference")
+
+    cand_id = _insert_candidate(store, "evolved" * 10)
+    outcome = archive.insert(cand_id, archive.score(_rows(set(range(8)))), "evolved" * 10, "h", 2, "run-1")
+    assert outcome == "new_cluster"
+    assert cand_id in {e.candidate_id for e in archive.sampleable()}
+
+
+def test_reference_with_existing_active_signature_still_inserted(archive_env):
+    """The reference sits outside clustering in the other direction too: sharing an active
+    cluster's signature must not merge it away (it has to stay visible on the dashboard) --
+    and it must stay unsampleable."""
+    store, archive, _ = archive_env
+    cand_id = _insert_candidate(store, "active" * 10)
+    archive.insert(cand_id, archive.score(_rows({0, 1})), "active" * 10, "h", 1, "run-1")
+
+    n_before = len(archive.entries)
+    ref_id = _insert_candidate(store, "tls" * 30)
+    outcome = archive.insert(ref_id, archive.score(_rows({0, 1})), "tls" * 30, "TLS-like", 1, "run-1",
+                             status="reference")
+    assert outcome == "new_cluster"
+    assert len(archive.entries) == n_before + 1
+    assert ref_id not in {e.candidate_id for e in archive.sampleable()}
+
+
+class _FakeReferenceDetector:
+    name = "fake_reference"
+    version = "0.0.0"
+
+    def detect(self, time, flux, flux_err=None):  # pragma: no cover -- never called (patched)
+        raise AssertionError("test patches the benchmark layer; detect must not run")
+
+
+def test_run_reference_benchmark_inserts_quarantined_reference(tmp_path, monkeypatch):
+    from transitforge.evolution.loop import run_reference_benchmark
+
+    _patch_baseline(monkeypatch)
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+
+    def _run():
+        return run_reference_benchmark(
+            _FakeReferenceDetector(), "REFSOURCE" * 5, "fake reference control",
+            store, _manifest(), Path("."), 1, FunnelConfig(), SelectionConfig(),
+        )
+
+    report = _run()
+    assert report.already_present is False
+    assert report.archive_outcome == "new_cluster"
+    assert report.fitness_reference is not None and report.fitness_baseline is not None
+
+    scope_rows = store._conn.execute("SELECT status FROM archive").fetchall()
+    assert sum(1 for r in scope_rows if r["status"] == "reference") == 1
+
+    # Idempotent: identical source on a re-run inserts nothing new.
+    n_candidates = store._conn.execute("SELECT COUNT(*) AS n FROM candidates").fetchone()["n"]
+    report2 = _run()
+    assert report2.already_present is True and report2.archive_outcome is None
+    assert store._conn.execute("SELECT COUNT(*) AS n FROM candidates").fetchone()["n"] == n_candidates
+    assert sum(
+        1 for r in store._conn.execute("SELECT status FROM archive").fetchall() if r["status"] == "reference"
+    ) == 1
+
+    # Rows cached in reference_cache, NOT baseline_cache -- replay reads baseline_cache rows as
+    # "the BLS baseline" and must never see the reference there.
+    assert store._conn.execute("SELECT COUNT(*) AS n FROM reference_cache").fetchone()["n"] == 1
+    for row_set in store.get_baseline_row_sets():
+        assert "fake_reference" not in row_set["cache_key"]
+
+    # Quarantine holds when the archive is reloaded (the pilot's resume path).
+    scope = store._conn.execute("SELECT scope_key FROM archive LIMIT 1").fetchone()["scope_key"]
+    universe = item_universe_from_rows([_rows(set())])
+    reloaded = Archive(store, scope, universe, SelectionConfig(), run_seed=1)
+    assert any(e.status == "reference" for e in reloaded.entries)
+    assert all(e.status != "reference" for e in reloaded.sampleable())
+    store.close()
+
+
 class _ScriptedLLMProvider:
     """Returns a fixed sequence of distinct valid responses -- the replay stand-in. Thread-safe
     but intended for max_concurrent_candidates=1, where call order is deterministic."""

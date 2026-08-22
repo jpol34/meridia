@@ -352,6 +352,75 @@ def evolve(
     typer.echo(f"Wrote summary: {summary_path}")
 
 
+@app.command(name="benchmark-reference")
+def benchmark_reference(
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/transitforge/datasets/smoke.json"), help="Manifest produced by prepare-data"
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"), "--funnel-config", help="Staged funnel config YAML"
+    ),
+    selection_config_path: Path = typer.Option(
+        Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
+    ),
+    seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
+) -> None:
+    """Benchmark the hand-written TLS-like reference detector under the exact stage3 protocol
+    the BLS baseline gets and insert it into the behavioral archive as a quarantined
+    positive-control entry (status='reference': displayed on the dashboard, never sampled as a
+    parent, never shown to the LLM -- see docs/ENDPOINT.md). No LLM calls; runs the detector
+    in-process over the validation split, which can take a few hours cold."""
+    import inspect
+
+    from transitforge.detectors.reference import tls_like
+    from transitforge.evolution.loop import run_reference_benchmark
+
+    funnel_config = load_funnel_config(funnel_config_path)
+    selection_config = (
+        load_selection_config(selection_config_path) if selection_config_path.exists() else SelectionConfig()
+    )
+    manifest = DatasetManifest.load(dataset_manifest)
+    store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
+    store.init_schema()
+
+    report = run_reference_benchmark(
+        tls_like.TLSLikeDetector(),
+        inspect.getsource(tls_like),
+        "Hand-written TLS-like reference control: BLS-seeded period search + smoothed-trapezoid "
+        "refit of the top peaks, scored by delta-chi2 vs a flat model.",
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        selection_config,
+        log=lambda msg: typer.echo(msg),
+    )
+    store.close()
+
+    if report.already_present:
+        typer.echo("Reference entry with identical source already in the archive -- nothing inserted.")
+    else:
+        typer.echo(f"Archive insertion outcome: {report.archive_outcome}")
+
+    f_ref = f"{report.fitness_reference:.3f}" if report.fitness_reference is not None else "n/a"
+    f_bls = f"{report.fitness_baseline:.3f}" if report.fitness_baseline is not None else "n/a"
+    typer.echo(f"\nF(q={report.q}) -- {report.detector_name}: {f_ref} | BLS baseline: {f_bls}")
+    if report.bootstrap is not None:
+        b = report.bootstrap
+        typer.echo(
+            f"Paired star bootstrap dF (reference - baseline): {b.delta_observed:+.3f} "
+            f"[{b.ci_lower:+.3f}, {b.ci_upper:+.3f}] 95% CI, p={b.p_value:.4f}, "
+            f"n_stars={b.n_stars}, B={b.n_resamples}"
+        )
+    typer.echo(
+        "\nInterpretation (docs/ENDPOINT.md, diagnostic on the VALIDATION split, not a result): "
+        "reference beating baseline validates the measurement pipeline; reference losing indicts "
+        "the hand-rolled reference, not the metric."
+    )
+
+
 @app.command(name="replay")
 def replay(
     cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"),
