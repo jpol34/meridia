@@ -972,3 +972,93 @@ class EvolutionStore:
             "dev_score": last_dev_score,
             "val_raw_rows": last_raw_rows,
         }
+
+    def get_run_config(self, run_id: str) -> tuple[int, str] | None:
+        """(population, model) as recorded for `run_id` at `insert_run` time -- used by
+        `run_evolution`'s resume path to reject a `--resume` invocation whose `population`/
+        `model` don't match the original run (silently proceeding would shift archive-sampling
+        and per-generation LLM-call semantics mid-run while this row keeps reporting the
+        ORIGINAL config, since resume never re-calls `insert_run`). Returns `None` if `run_id`
+        doesn't exist."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT population, model FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return (row["population"], row["model"]) if row else None
+
+    def get_last_completed_generation(
+        self, manifest_hash: str, seed: int, funnel_config_hash: str
+    ) -> tuple[str, int] | None:
+        """Resume target lookup: the most-recently-started UNFINISHED run (`finished_at IS NULL`)
+        whose (manifest_hash, seed, funnel_config_hash) identity matches exactly -- same scoping
+        as `get_resumable_champion`. Only an unfinished run is a valid resume target: a run that
+        already reached `finish_run` must not silently get extra generations bolted onto it.
+        Returns `None` if no unfinished run exists in scope (covers both "no runs at all" and
+        "runs exist but all finished normally") -- distinct from "found run_id, 0 completed
+        generations" (returns (`run_id`, 0) for that case, since `generations` only ever gains a
+        row once a whole generation completes -- see `run_evolution`'s resume branch)."""
+        with self._lock:
+            run_row = self._conn.execute(
+                "SELECT run_id FROM runs "
+                "WHERE manifest_hash = ? AND seed = ? AND funnel_config_hash = ? "
+                "AND finished_at IS NULL "
+                "ORDER BY started_at DESC LIMIT 1",
+                (manifest_hash, seed, funnel_config_hash),
+            ).fetchone()
+            if run_row is None:
+                return None
+            run_id = run_row["run_id"]
+
+            gen_row = self._conn.execute(
+                "SELECT COALESCE(MAX(generation), 0) AS last_gen FROM generations WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            return run_id, int(gen_row["last_gen"])
+
+    def get_champion_state_as_of(self, run_id: str, generation: int) -> dict | None:
+        """Reconstruct champion state from ONE `run_id`'s `generations` rows with
+        `generation <= ?`, forward-filling sparse champion_raw_rows/champion_dev_score like
+        `get_resumable_champion` does. Deliberately scoped to a single `run_id` rather than reused
+        from `get_resumable_champion` -- that method's cross-run_id walk could pick a DIFFERENT
+        run's later champion than the one actually being resumed.
+
+        Returns `None` if the run never promoted a candidate at or before `generation` (still
+        running on the BLS baseline)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT champion_candidate_id, champion_recall_score, champion_dev_score, "
+                "       champion_raw_rows "
+                "FROM generations WHERE run_id = ? AND generation <= ? ORDER BY id ASC",
+                (run_id, generation),
+            ).fetchall()
+        if not rows:
+            return None
+
+        last_candidate_id = None
+        last_score = None
+        last_dev_score = None
+        last_raw_rows = None
+        for row in rows:
+            if row["champion_candidate_id"] is not None:
+                last_candidate_id = row["champion_candidate_id"]
+                last_score = row["champion_recall_score"]
+            if row["champion_raw_rows"] is not None:
+                last_raw_rows = json.loads(row["champion_raw_rows"])
+            if row["champion_dev_score"] is not None:
+                last_dev_score = row["champion_dev_score"]
+
+        if last_candidate_id is None:
+            return None  # champion was always just the baseline through `generation`
+
+        with self._lock:
+            source_row = self._conn.execute(
+                "SELECT source_code FROM candidates WHERE id = ?", (last_candidate_id,)
+            ).fetchone()
+
+        return {
+            "candidate_id": last_candidate_id,
+            "source_code": source_row["source_code"] if source_row else None,
+            "recall_score": last_score,
+            "dev_score": last_dev_score,
+            "val_raw_rows": last_raw_rows,
+        }

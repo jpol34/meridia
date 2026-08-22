@@ -20,7 +20,7 @@ class LLMProvider(Protocol):
 
     model: str
 
-    def generate(self, system: str, prompt: str) -> LLMResponse: ...
+    def generate(self, system: str, messages: list[dict[str, str]]) -> LLMResponse: ...
 
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int, pricing: dict) -> float:

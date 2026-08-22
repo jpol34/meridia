@@ -1042,3 +1042,36 @@ by v0.2's (reference cache key now includes detector version). Spend so far: $5.
 cap — $19.09 headroom for the ~$5-10 pilot.
 
 **Next:** merge Phase 5 (PR), then the pilot: `evolve --generations 8 --population 4`.
+
+## 2026-08-22 — LLM prompt caching + multi-turn repair retries, and resumable `evolve` runs
+
+**Why.** The pilot `evolve` run crashed mid-generation-3 on an uncaught `anthropic.APIConnectionError`
+(fixed separately by bumping `AnthropicProvider.max_retries` 2->6). Two gaps surfaced while
+investigating that crash: `SYSTEM_PROMPT` (~865 tokens) was resent byte-identical on every LLM
+call with no Anthropic prompt caching, and a repair retry resent the whole original prompt as a
+fresh single-turn message instead of continuing the conversation; and a crashed run had no way to
+resume, always restarting from generation 0 even though earlier generations were safely committed.
+
+**What changed.** `AnthropicProvider.generate()` now sends `system` as a cacheable content block
+(`cache_control: {"type": "ephemeral"}`) and takes a `messages` list instead of a bare prompt
+string; `_evaluate_one_candidate`'s repair loop in `loop.py` now extends the same conversation
+(original prompt, the model's own malformed reply, a short reformat instruction) across repair
+attempts instead of rebuilding a whole new prompt each time, so caching pays off increasingly over
+a multi-attempt exchange. `run_evolution` gained a `resume: bool` parameter: `--resume` looks up
+the most recent UNFINISHED prior run in scope (`runs.finished_at IS NULL`) via
+`EvolutionStore.get_last_completed_generation`, reuses that run's `run_id` and continues its
+generation counter (rather than restarting at 0 under a fresh `run_id`), and reconstructs champion
+state scoped to that one `run_id` (`get_champion_state_as_of`) rather than the pre-existing
+cross-run_id `get_resumable_champion` walk. A run-scoped advisory lock file
+(`<cache_dir>/run_<run_id>.lock`) prevents two invocations from racing the same `run_id`.
+
+**Follow-up not done here (explicitly deferred):** compare a live multi-generation `evolve` run's
+`llm_calls.estimated_cost_usd` totals against a pre-change run of similar size, as a real-world
+sanity check that caching is actually reducing input-token cost. The cost *estimate* itself won't
+drop (`response.usage.input_tokens` is unaware of cache discounts, so cost accounting stays
+slightly conservative on purpose -- see the plan), but wall-clock/first-token latency should
+visibly improve on cache-hit calls. Also worth noting: `load_run_summary`/`load_generation_history`'s
+zero-arg default still picks the globally most-recent run by `started_at DESC` (unscoped by
+manifest/seed/funnel hash), and resume doesn't update `started_at` -- an unrelated `evolve` run
+started between a crash and a `--resume` would still shadow the resumed run in the dashboard's
+default view. Pre-existing limitation, not introduced or fixed by this change.

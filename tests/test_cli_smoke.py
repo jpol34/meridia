@@ -24,3 +24,10 @@ def test_evolve_help():
     assert result.exit_code == 0
     assert "generations" in result.output
     assert "population" in result.output
+    assert "--resume" in result.output
+
+
+def test_cli_resume_and_fresh_start_are_mutually_exclusive():
+    result = runner.invoke(app, ["evolve", "--resume", "--fresh-start"])
+    assert result.exit_code != 0
+    assert "mutually exclusive" in result.output
