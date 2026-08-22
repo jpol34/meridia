@@ -82,6 +82,10 @@ with tab_diff:
             st.code("\n".join(diff) or "(no textual difference)", language="diff")
 
 with tab_metrics:
+    st.caption(
+        "FPR is relative to this stage's own weakest genuine detection score -- \"n/a\" means no "
+        "injected case was ever recovered at this stage, not that data is missing."
+    )
     for m in detail["metrics"]:
         st.markdown(f"**{m['stage']}** — recall_score={m['recall_score']:.3f}" if m["recall_score"] is not None else f"**{m['stage']}**")
         cols = st.columns(4)

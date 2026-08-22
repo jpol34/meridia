@@ -123,6 +123,20 @@ _MIGRATIONS = [
     # candidate_metrics.recall_by_case explicitly excludes control rows (it's the aggregated,
     # promotion-relevant recall only) -- so FPR is not recoverable from what's already stored.
     "ALTER TABLE candidate_metrics ADD COLUMN control_rows TEXT",
+    # `candidates` had no run_id at all -- with more than one `evolve` run ever recorded against
+    # the same DB file, dashboard queries that read every row in this table (e.g. `load_candidates`,
+    # the Overview page's "experiments run" tile) silently mixed candidates from unrelated runs
+    # together. Discovered live: a second run against an existing evolve.db showed the FIRST run's
+    # candidate count/leftover metrics instead of the current run's.
+    "ALTER TABLE candidates ADD COLUMN run_id TEXT",
+    # Superseded control_rows: false_positive_rate (context.py) was rewritten to compare a control
+    # row's top_score against this SAME candidate's own recovery floor (the lowest top_score among
+    # its genuinely-recovered injected rows) instead of a raw existence check -- the old
+    # control-only-filtered column no longer has enough information (needs injected rows too).
+    # control_rows is left in place unused rather than dropped -- no live DB needs it preserved,
+    # but SQLite's DROP COLUMN support is version-gated and not worth the risk for a column simply
+    # going quiet.
+    "ALTER TABLE candidate_metrics ADD COLUMN stage3_raw_rows TEXT",
 ]
 
 
@@ -170,12 +184,13 @@ class EvolutionStore:
         source_code: str | None,
         status: str,
         raw_response_text: str | None = None,
+        run_id: str | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO candidates (generation, parent_id, hypothesis, source_code, status, created_at, raw_response_text) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (generation, parent_id, hypothesis, source_code, status, datetime.now().isoformat(), raw_response_text),
+                "INSERT INTO candidates (generation, parent_id, hypothesis, source_code, status, created_at, raw_response_text, run_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (generation, parent_id, hypothesis, source_code, status, datetime.now().isoformat(), raw_response_text, run_id),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -194,13 +209,13 @@ class EvolutionStore:
         runtime_seconds: float,
         n_evaluations: int,
         error: str | None = None,
-        control_rows: list[dict] | None = None,
+        stage3_raw_rows: list[dict] | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO candidate_metrics "
                 "(candidate_id, stage, recall_by_case, recall_score, runtime_seconds, n_evaluations, error, created_at, "
-                " control_rows) "
+                " stage3_raw_rows) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     candidate_id,
@@ -211,7 +226,7 @@ class EvolutionStore:
                     n_evaluations,
                     error,
                     datetime.now().isoformat(),
-                    json.dumps(control_rows) if control_rows is not None else None,
+                    json.dumps(stage3_raw_rows) if stage3_raw_rows is not None else None,
                 ),
             )
             self._conn.commit()

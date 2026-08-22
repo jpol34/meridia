@@ -165,7 +165,8 @@ def _evaluate_one_candidate(
         # Persist the LAST attempt's raw text (not the first) -- it's the most-repaired version
         # and the most informative one to look at when diagnosing a systemic prompt/format issue.
         candidate_id = store.insert_candidate(
-            gen, champion_candidate_id, None, None, "llm_invalid_output", raw_response_text=last_response_text
+            gen, champion_candidate_id, None, None, "llm_invalid_output",
+            raw_response_text=last_response_text, run_id=run_id,
         )
         log(
             f"  candidate {candidate_id}: llm_invalid_output "
@@ -182,12 +183,12 @@ def _evaluate_one_candidate(
             seen_source_hashes.add(source_hash)
         if is_duplicate:
             candidate_id = store.insert_candidate(
-                gen, champion_candidate_id, hypothesis, source_code, "skipped_duplicate"
+                gen, champion_candidate_id, hypothesis, source_code, "skipped_duplicate", run_id=run_id
             )
             log(f"  candidate {candidate_id}: skipped_duplicate (matches an already-tried candidate's source)")
             return _CandidateEvalResult(candidate_id, False, None, source_code, None, None, None, None)
 
-    candidate_id = store.insert_candidate(gen, champion_candidate_id, hypothesis, source_code, "pending")
+    candidate_id = store.insert_candidate(gen, champion_candidate_id, hypothesis, source_code, "pending", run_id=run_id)
 
     funnel_result = run_funnel(
         source_code, manifest, cache_dir, seed, funnel_config, budgets.max_candidate_runtime_seconds, champion_dev_score,
@@ -196,12 +197,9 @@ def _evaluate_one_candidate(
 
     for stage_name, records in funnel_result.recall_by_case.items():
         stage_score = recall_score_from_recall_by_case(pd.DataFrame(records)) if records else None
-        # FPR needs the raw (pre-aggregation) control-case rows -- `records` here is the
-        # aggregated recall_by_case output, which excludes control rows entirely. Only stage3
-        # actually runs the control case (see funnel.py's skip_control_before_stage3).
-        control_rows = None
-        if stage_name == "stage3" and funnel_result.stage3_raw_rows:
-            control_rows = [row for row in funnel_result.stage3_raw_rows if row.get("case") == "control"] or None
+        # FPR needs the raw (pre-aggregation) multi-case rows -- `records` here is the aggregated
+        # recall_by_case output, which excludes control rows entirely. Only stage3 actually runs
+        # the control case (see funnel.py's skip_control_before_stage3).
         store.insert_metrics(
             candidate_id,
             stage_name,
@@ -210,18 +208,15 @@ def _evaluate_one_candidate(
             funnel_result.stage_runtimes.get(stage_name, 0.0),
             len(records),
             funnel_result.error if stage_name == funnel_result.stage_reached else None,
-            control_rows=control_rows,
+            stage3_raw_rows=funnel_result.stage3_raw_rows if stage_name == "stage3" else None,
         )
     if funnel_result.stage_reached not in funnel_result.recall_by_case:
         # A stage 0 rejection (no records at all), or a later stage crashing/timing out AFTER an
         # earlier stage already succeeded, would otherwise leave no queryable trace of *why*.
         # A stage3 crash/timeout can still carry real (partial) stage3_raw_rows -- e.g. a
-        # crash-tolerant rejection after some evaluations already ran -- so control_rows must be
+        # crash-tolerant rejection after some evaluations already ran -- so stage3_raw_rows must be
         # populated here too, not just on the "stage completed normally" path above, or FPR data
         # would be silently missing for every stage3-rejected candidate.
-        control_rows = None
-        if funnel_result.stage_reached == "stage3" and funnel_result.stage3_raw_rows:
-            control_rows = [row for row in funnel_result.stage3_raw_rows if row.get("case") == "control"] or None
         store.insert_metrics(
             candidate_id,
             funnel_result.stage_reached,
@@ -230,7 +225,7 @@ def _evaluate_one_candidate(
             funnel_result.stage_runtimes.get(funnel_result.stage_reached, 0.0),
             0,
             funnel_result.error,
-            control_rows=control_rows,
+            stage3_raw_rows=funnel_result.stage3_raw_rows if funnel_result.stage_reached == "stage3" else None,
         )
 
     final_status = funnel_result.stage_reached if funnel_result.passed else f"rejected_at_{funnel_result.stage_reached}"

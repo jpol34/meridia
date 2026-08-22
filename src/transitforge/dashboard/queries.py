@@ -101,14 +101,30 @@ def load_generation_history(db_path: Path, run_id: str | None = None) -> pd.Data
     return pd.DataFrame(records)
 
 
+_CANDIDATES_COLUMNS = [
+    "id", "generation", "parent_id", "hypothesis", "status", "created_at",
+    "last_stage", "last_recall_score", "total_runtime_seconds",
+]
+
+
 def load_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
     """One row per candidate with its latest stage/score and duplicate flag, restricted to a
-    single run's generation range when `run_id` is given (candidates don't carry a run_id column
-    directly -- see below -- so this joins through `generations.candidates_tried`'s generation
-    range... in practice callers pass no run_id and get every candidate in the DB, which is fine
-    for a single-run dashboard session)."""
+    single run (defaults to the most recent run in `runs`, same convention as
+    `load_generation_history`/`load_promotion_attempts`). Candidates predating the `run_id`
+    column (NULL) are excluded from every run's view rather than leaking into all of them.
+
+    Always returns the full `_CANDIDATES_COLUMNS` set, even when zero rows match -- a bare
+    `pd.DataFrame([])` for an empty result drops every column, which crashed
+    `7_Light_Curve_Inspector.py`'s `candidates_df["last_stage"]` lookup the moment a real run's
+    generation-0 baseline was still in progress and had proposed zero candidates yet (found via
+    live use, not a unit test -- the existing dashboard tests always had >=1 candidate)."""
     conn = _connect(db_path)
     try:
+        if run_id is None:
+            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id = run_id_row["run_id"] if run_id_row else None
+        if run_id is None:
+            return pd.DataFrame(columns=_CANDIDATES_COLUMNS)
         rows = conn.execute(
             "SELECT c.id, c.generation, c.parent_id, c.hypothesis, c.status, c.created_at, "
             "  (SELECT m.stage FROM candidate_metrics m WHERE m.candidate_id = c.id "
@@ -117,15 +133,18 @@ def load_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
             "   ORDER BY m.id DESC LIMIT 1) AS last_recall_score, "
             "  (SELECT SUM(m.runtime_seconds) FROM candidate_metrics m WHERE m.candidate_id = c.id) "
             "   AS total_runtime_seconds "
-            "FROM candidates c ORDER BY c.id"
+            "FROM candidates c WHERE c.run_id = ? ORDER BY c.id",
+            (run_id,),
         ).fetchall()
+        if not rows:
+            return pd.DataFrame(columns=_CANDIDATES_COLUMNS)
         return pd.DataFrame([dict(r) for r in rows])
     finally:
         conn.close()
 
 
 def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
-    """hypothesis, source, every stage's metrics (including FPR derived from control_rows), and
+    """hypothesis, source, every stage's metrics (including FPR derived from stage3_raw_rows), and
     this candidate's LLM call cost/tokens -- everything the Candidate detail page needs.
 
     Known limitation, not introduced here: `llm_calls.candidate_id` is only ever populated as
@@ -153,7 +172,7 @@ def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
 
     metrics = []
     for m in metric_rows:
-        control_rows = json.loads(m["control_rows"]) if m["control_rows"] else None
+        stage3_raw_rows = json.loads(m["stage3_raw_rows"]) if m["stage3_raw_rows"] else None
         metrics.append(
             {
                 "stage": m["stage"],
@@ -162,7 +181,7 @@ def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
                 "runtime_seconds": m["runtime_seconds"],
                 "n_evaluations": m["n_evaluations"],
                 "error": m["error"],
-                "fpr": false_positive_rate(control_rows) if control_rows else None,
+                "fpr": false_positive_rate(stage3_raw_rows) if stage3_raw_rows else None,
             }
         )
 
@@ -180,18 +199,35 @@ def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
     }
 
 
-def load_lineage_edges(db_path: Path) -> pd.DataFrame:
-    """candidate_id/parent_id/generation/status for every candidate -- the raw material for a
-    lineage tree (Graphviz). parent_id is `champion_candidate_id` at proposal time (see
-    loop.py::insert_candidate calls), not necessarily the candidate that directly authored this
-    one's code, but the champion it was proposed against -- the intended "ancestry of champion
-    algorithms" reading per the spec."""
+def load_lineage_edges(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
+    """candidate_id/parent_id/generation/status for every candidate in one run (defaults to the
+    most recent run) -- the raw material for a lineage tree (Graphviz). parent_id is
+    `champion_candidate_id` at proposal time (see loop.py::insert_candidate calls), not
+    necessarily the candidate that directly authored this one's code, but the champion it was
+    proposed against -- the intended "ancestry of champion algorithms" reading per the spec."""
     conn = _connect(db_path)
     try:
-        rows = conn.execute("SELECT id, parent_id, generation, status FROM candidates ORDER BY id").fetchall()
+        if run_id is None:
+            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id = run_id_row["run_id"] if run_id_row else None
+        if run_id is None:
+            return pd.DataFrame(columns=["id", "parent_id", "generation", "status"])
+        rows = conn.execute(
+            "SELECT id, parent_id, generation, status FROM candidates WHERE run_id = ? ORDER BY id",
+            (run_id,),
+        ).fetchall()
+        if not rows:
+            return pd.DataFrame(columns=["id", "parent_id", "generation", "status"])
         return pd.DataFrame([dict(r) for r in rows])
     finally:
         conn.close()
+
+
+_PROMOTION_ATTEMPTS_COLUMNS = [
+    "id", "run_id", "generation", "candidate_id", "champion_candidate_id_before",
+    "candidate_score", "champion_score_before", "margin", "margin_required", "margin_met",
+    "significant", "p_value", "n_discordant", "promoted", "created_at",
+]
 
 
 def load_promotion_attempts(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
@@ -201,10 +237,12 @@ def load_promotion_attempts(db_path: Path, run_id: str | None = None) -> pd.Data
             run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
             run_id = run_id_row["run_id"] if run_id_row else None
         if run_id is None:
-            return pd.DataFrame()
+            return pd.DataFrame(columns=_PROMOTION_ATTEMPTS_COLUMNS)
         rows = conn.execute(
             "SELECT * FROM promotion_attempts WHERE run_id = ? ORDER BY generation", (run_id,)
         ).fetchall()
+        if not rows:
+            return pd.DataFrame(columns=_PROMOTION_ATTEMPTS_COLUMNS)
         return pd.DataFrame([dict(r) for r in rows])
     finally:
         conn.close()

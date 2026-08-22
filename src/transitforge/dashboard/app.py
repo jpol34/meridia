@@ -50,6 +50,10 @@ row1[1].metric(
 )
 row1[2].metric("Baseline FPR", format_pct(metrics["baseline_fpr"]))
 row1[3].metric("Champion FPR", format_pct(metrics["champion_fpr"]))
+st.caption(
+    "FPR is relative to each candidate's own weakest genuine detection score, not a raw "
+    "existence check -- \"n/a\" means it never recovered an injected case, not that data is missing."
+)
 
 row2 = st.columns(4)
 row2[0].metric("Experiments run", metrics["experiment_count"])

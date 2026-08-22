@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from transitforge.evolution.context import (
     false_positive_rate,
     format_recall_delta,
@@ -143,25 +145,43 @@ def _approx(value: float) -> float:
 
 
 def test_false_positive_rate_none_when_no_control_rows():
-    rows = [{"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0, "top_score": 5.0}]
+    rows = [{"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0,
+             "status": "exact", "top_score": 5.0}]
     assert false_positive_rate(rows) is None
 
 
-def test_false_positive_rate_computed_over_control_rows_only():
+def test_false_positive_rate_none_when_no_injected_case_ever_recovered():
     rows = [
+        {"tic_id": "w0", "seed": 1, "case": "weak", "true_period_days": 3.0,
+         "status": "not_recovered", "top_score": 1.0},
         {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
         {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": 3.2},
-        {"tic_id": "v2", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
-        {"tic_id": "v3", "seed": 1, "case": "control", "true_period_days": None, "top_score": 1.1},
-        # non-control rows must not affect the rate even if they'd count as "false positives" too
-        {"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0, "top_score": 5.0},
     ]
-    assert false_positive_rate(rows) == _approx(0.5)
+    assert false_positive_rate(rows) is None
 
 
-def test_false_positive_rate_zero_when_no_spurious_detections():
+def test_false_positive_rate_relative_to_own_recovery_floor():
+    # floor = min(2.0, 4.0) = 2.0 among genuinely recovered injected rows.
+    # control top_scores: None (excluded), 1.5 (<floor), 2.0 (==floor, counted), 5.0 (>floor, counted)
+    # -> 2 of 4 control rows >= floor -> 0.5
     rows = [
+        {"tic_id": "w0", "seed": 1, "case": "weak", "true_period_days": 3.0,
+         "status": "exact", "top_score": 2.0},
+        {"tic_id": "m0", "seed": 1, "case": "moderate", "true_period_days": 5.0,
+         "status": "harmonic", "top_score": 4.0},
+        {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
+        {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": 1.5},
+        {"tic_id": "v2", "seed": 1, "case": "control", "true_period_days": None, "top_score": 2.0},
+        {"tic_id": "v3", "seed": 1, "case": "control", "true_period_days": None, "top_score": 5.0},
+    ]
+    assert false_positive_rate(rows) == pytest.approx(0.5)
+
+
+def test_false_positive_rate_zero_when_no_control_reaches_floor():
+    rows = [
+        {"tic_id": "w0", "seed": 1, "case": "weak", "true_period_days": 3.0,
+         "status": "exact", "top_score": 2.0},
         {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
         {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
     ]
-    assert false_positive_rate(rows) == _approx(0.0)
+    assert false_positive_rate(rows) == pytest.approx(0.0)

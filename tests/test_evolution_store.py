@@ -93,21 +93,21 @@ def test_concurrent_writes_from_multiple_threads_are_not_lost(store):
     assert all(r["last_stage"] == "stage2" for r in recent)
 
 
-def test_insert_metrics_control_rows_round_trip(store):
+def test_insert_metrics_stage3_raw_rows_round_trip(store):
     candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
-    control_rows = [{"tic_id": "v0", "seed": 1, "case": "control", "top_score": None}]
-    store.insert_metrics(candidate_id, "stage3", {"case": "weak"}, 0.5, 8.0, 8, control_rows=control_rows)
+    stage3_raw_rows = [{"tic_id": "v0", "seed": 1, "case": "control", "top_score": None}]
+    store.insert_metrics(candidate_id, "stage3", {"case": "weak"}, 0.5, 8.0, 8, stage3_raw_rows=stage3_raw_rows)
 
-    row = store._conn.execute("SELECT control_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
-    assert json.loads(row["control_rows"]) == control_rows
+    row = store._conn.execute("SELECT stage3_raw_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    assert json.loads(row["stage3_raw_rows"]) == stage3_raw_rows
 
 
-def test_insert_metrics_control_rows_defaults_to_null(store):
+def test_insert_metrics_stage3_raw_rows_defaults_to_null(store):
     candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
     store.insert_metrics(candidate_id, "stage2", {"case": "weak"}, 0.4, 12.0, 9)
 
-    row = store._conn.execute("SELECT control_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
-    assert row["control_rows"] is None
+    row = store._conn.execute("SELECT stage3_raw_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    assert row["stage3_raw_rows"] is None
 
 
 def test_insert_and_finish_run_round_trip(store):

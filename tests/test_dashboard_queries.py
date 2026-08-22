@@ -25,13 +25,17 @@ def db_path(tmp_path):
     store.insert_generation("run1", 0, None, 0.0, 0.5, False, 0, baseline_rows)
 
     # Candidate 1: promoted champion of generation 1, with a better score and better FPR.
-    candidate_id = store.insert_candidate(1, None, "try a different window", "print('hi')", "stage3")
+    candidate_id = store.insert_candidate(1, None, "try a different window", "print('hi')", "stage3", run_id="run1")
     store.insert_metrics(
         candidate_id, "stage2", {"case": "weak"}, 0.6, 12.0, 9,
     )
-    control_rows = [{"tic_id": "v0", "seed": 1, "case": "control", "top_score": None}]
+    stage3_raw_rows = [
+        {"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0, "status": "exact", "top_score": 5.0},
+        {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
+        {"tic_id": "v2", "seed": 1, "case": "control", "true_period_days": None, "top_score": 6.0},
+    ]
     store.insert_metrics(
-        candidate_id, "stage3", {"case": "weak"}, 0.75, 8.0, 8, control_rows=control_rows,
+        candidate_id, "stage3", {"case": "weak"}, 0.75, 8.0, 8, stage3_raw_rows=stage3_raw_rows,
     )
     store.insert_llm_call(candidate_id, 1, "claude-sonnet-5", 1000, 2000, 0.12, "run1")
 
@@ -46,7 +50,7 @@ def db_path(tmp_path):
     store.insert_promotion_attempt("run1", 1, candidate_id, None, 0.75, 0.0, 0.75, 0.0179, True, True, 0.01, 8, True)
 
     # Candidate 2: a second candidate that was rejected, child of candidate 1.
-    rejected_id = store.insert_candidate(2, candidate_id, "another idea", "print('bye')", "rejected_at_stage2")
+    rejected_id = store.insert_candidate(2, candidate_id, "another idea", "print('bye')", "rejected_at_stage2", run_id="run1")
     store.insert_metrics(rejected_id, "stage2", {"case": "weak"}, 0.3, 5.0, 9, error="too slow")
 
     store.finish_run("run1", "2026-01-01T01:00:00", 1, 0.12, 1, "generations_exhausted", 0.75)
@@ -96,13 +100,15 @@ def test_load_candidates_includes_latest_stage_and_runtime(db_path):
     assert row["total_runtime_seconds"] == pytest.approx(20.0)  # 12.0 (stage2) + 8.0 (stage3)
 
 
-def test_load_candidate_detail_includes_fpr_from_control_rows(db_path):
+def test_load_candidate_detail_includes_fpr_from_stage3_raw_rows(db_path):
     detail = queries.load_candidate_detail(db_path, 1)
     assert detail["hypothesis"] == "try a different window"
     assert detail["status"] == "stage3"
     assert detail["total_cost_usd"] == pytest.approx(0.12)
     stage3_metric = next(m for m in detail["metrics"] if m["stage"] == "stage3")
-    assert stage3_metric["fpr"] == pytest.approx(0.0)  # the one control row has top_score=None
+    # floor = 5.0 (the one recovered weak row); control rows: None (excluded), 6.0 (>=5.0, counted)
+    # -> 1 of 2 -> 0.5
+    assert stage3_metric["fpr"] == pytest.approx(0.5)
 
 
 def test_load_candidate_detail_none_for_unknown_id(db_path):
@@ -122,6 +128,75 @@ def test_load_promotion_attempts(db_path):
     assert len(df) == 1
     assert bool(df.iloc[0]["promoted"]) is True
     assert bool(df.iloc[0]["significant"]) is True
+
+
+def test_load_candidates_scoped_to_latest_run_not_mixed_with_earlier_runs(db_path):
+    store = EvolutionStore(db_path)
+    store.insert_run("run2", "2026-01-02T00:00:00", 1, 1, "claude-sonnet-5", "smoke", 43)
+    store.insert_candidate(0, None, "run2 hypothesis", "print('run2')", "pending", run_id="run2")
+    store.close()
+
+    latest = queries.load_candidates(db_path)
+    assert len(latest) == 1
+    assert latest.iloc[0]["hypothesis"] == "run2 hypothesis"
+
+    run1_only = queries.load_candidates(db_path, run_id="run1")
+    assert len(run1_only) == 2
+
+
+def test_load_lineage_edges_scoped_to_latest_run_not_mixed_with_earlier_runs(db_path):
+    store = EvolutionStore(db_path)
+    store.insert_run("run2", "2026-01-02T00:00:00", 1, 1, "claude-sonnet-5", "smoke", 43)
+    store.insert_candidate(0, None, "run2 hypothesis", "print('run2')", "pending", run_id="run2")
+    store.close()
+
+    latest = queries.load_lineage_edges(db_path)
+    assert len(latest) == 1
+
+    run1_only = queries.load_lineage_edges(db_path, run_id="run1")
+    assert len(run1_only) == 2
+
+
+def test_load_candidates_empty_run_keeps_expected_columns(tmp_path):
+    empty_db = tmp_path / "empty_run.db"
+    store = EvolutionStore(empty_db)
+    store.init_schema()
+    store.insert_run("run2", "2026-01-02T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
+    store.close()
+
+    df = queries.load_candidates(empty_db)
+    assert list(df.columns) == [
+        "id", "generation", "parent_id", "hypothesis", "status", "created_at",
+        "last_stage", "last_recall_score", "total_runtime_seconds",
+    ]
+    assert df.empty
+    # The bug this guards against: filtering an empty DataFrame missing this column crashes
+    # with a KeyError, exactly what 7_Light_Curve_Inspector.py does at page-load time.
+    assert df[df["last_stage"].notna()].empty
+
+
+def test_load_lineage_edges_empty_run_keeps_expected_columns(tmp_path):
+    empty_db = tmp_path / "empty_run.db"
+    store = EvolutionStore(empty_db)
+    store.init_schema()
+    store.insert_run("run2", "2026-01-02T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
+    store.close()
+
+    df = queries.load_lineage_edges(empty_db)
+    assert list(df.columns) == ["id", "parent_id", "generation", "status"]
+    assert df.empty
+
+
+def test_load_promotion_attempts_empty_run_keeps_expected_columns(tmp_path):
+    empty_db = tmp_path / "empty_run.db"
+    store = EvolutionStore(empty_db)
+    store.init_schema()
+    store.insert_run("run2", "2026-01-02T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
+    store.close()
+
+    df = queries.load_promotion_attempts(empty_db)
+    assert "promoted" in df.columns
+    assert df.empty
 
 
 def test_load_overview_metrics_computes_relative_improvement_and_fpr_comparison(db_path, tmp_path):

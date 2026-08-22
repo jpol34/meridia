@@ -8,6 +8,7 @@ from transitforge.evolution.store import EvolutionStore
 
 _DIFFICULTY_ORDER = ("easy", "moderate", "weak")
 _SIGNIFICANCE_CASES = ("weak", "moderate")  # matches what drives recall_score
+_RECOVERED_STATUSES = {"exact", "harmonic"}  # matches evaluation/baseline_benchmark.py::recall_by_case
 
 
 def build_champion_summary(champion_source: str, champion_recall_by_case: list[dict], champion_recall_score: float | None) -> str:
@@ -101,12 +102,11 @@ def paired_significance_test(
     }
     shared_keys = champion_by_key.keys() & candidate_by_key.keys()
 
-    recovered_statuses = {"exact", "harmonic"}
     b = 0  # champion recovered, candidate did not
     c = 0  # candidate recovered, champion did not
     for key in shared_keys:
-        champion_recovered = champion_by_key[key] in recovered_statuses
-        candidate_recovered = candidate_by_key[key] in recovered_statuses
+        champion_recovered = champion_by_key[key] in _RECOVERED_STATUSES
+        candidate_recovered = candidate_by_key[key] in _RECOVERED_STATUSES
         if champion_recovered and not candidate_recovered:
             b += 1
         elif candidate_recovered and not champion_recovered:
@@ -121,16 +121,39 @@ def paired_significance_test(
 
 
 def false_positive_rate(stage3_raw_rows: list[dict]) -> float | None:
-    """Fraction of stage3 control-case rows (no injected transit, true_period_days=None) where
-    the detector nonetheless reported a spurious top candidate (top_score is not None) -- a
-    direct measure of the "trigger-happy" gaming risk flagged in README's Limitations section
-    (recall_score alone can't distinguish a genuinely better detector from one that just fires
-    more often). None if no control rows are present (e.g. a candidate rejected before stage3
-    has no stage3_raw_rows at all). Display-only in Milestone 4 -- does NOT gate promotion."""
+    """Fraction of stage3 control-case rows (no injected transit) where the detector's top score
+    is at or above this SAME row set's own recovery floor -- the lowest top_score among its
+    genuinely recovered (status in _RECOVERED_STATUSES) injected (weak/moderate/easy) rows.
+
+    Relative rather than existence-based ("top_score is not None"): BLSDetector.detect() (and any
+    BLS-derived candidate) always returns its top-N periodogram peaks with no significance gate,
+    so an existence check on control rows reads ~100% forever regardless of detector quality --
+    there's no natural zero to compare against without an arbitrary absolute threshold. Comparing
+    each control top_score against this row set's own demonstrated "this score corresponds to a
+    real detection" floor gives a parameter-free, detector-relative baseline instead.
+
+    Returns None if there are no control rows, OR if this row set never recovered an injected case
+    (floor undefined) -- a candidate that never demonstrates a genuine detection has no basis for
+    comparison; treat this as "undefined," not "0% FPR." Display-only -- does NOT gate promotion
+    (see RESEARCH_LOG.md's FPR-gating decision)."""
     control_rows = [row for row in stage3_raw_rows if row.get("case") == "control"]
     if not control_rows:
         return None
-    n_false_positive = sum(1 for row in control_rows if row.get("top_score") is not None)
+
+    recovery_floor_scores = [
+        row["top_score"]
+        for row in stage3_raw_rows
+        if row.get("case") != "control"
+        and row.get("status") in _RECOVERED_STATUSES
+        and row.get("top_score") is not None
+    ]
+    if not recovery_floor_scores:
+        return None
+    floor = min(recovery_floor_scores)
+
+    n_false_positive = sum(
+        1 for row in control_rows if row.get("top_score") is not None and row["top_score"] >= floor
+    )
     return n_false_positive / len(control_rows)
 
 
