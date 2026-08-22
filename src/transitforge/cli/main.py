@@ -482,6 +482,137 @@ def benchmark_reference(
     )
 
 
+@app.command(name="replay-candidate")
+def replay_candidate(
+    candidate_id: int = typer.Argument(
+        ..., help="Candidate id (from evolve.db `candidates` table) to re-run"
+    ),
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/transitforge/datasets/smoke.json"),
+        help="Manifest to stress-test against -- pass a LARGER dataset than the candidate was "
+        "originally scored on for a real power increase, not just a re-run on the same stars",
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"), "--funnel-config", help="Staged funnel config YAML"
+    ),
+    budgets_config: Path = typer.Option(Path("configs/budgets.yaml"), help="Budget limits YAML"),
+    selection_config_path: Path = typer.Option(
+        Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
+    ),
+    seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
+    workers: int = typer.Option(
+        os.cpu_count() or 4, "--workers", help="Per-star process pool size for the baseline pass"
+    ),
+) -> None:
+    """Re-run one previously-generated candidate's exact stored source code through the full
+    stage1-3 sandboxed funnel, against whatever --dataset-manifest you point it at, and report a
+    paired bootstrap comparison vs the BLS baseline -- a stress test for "was this candidate's
+    margin real" independent of the sample size its original generation happened to run under.
+
+    Purely diagnostic: reads the candidate's source from evolve.db but writes nothing back to it
+    (no candidates/archive/promotion_attempts rows) -- it cannot affect parent sampling, future
+    generations, or promotion decisions no matter what it finds."""
+    from transitforge.dashboard.queries import load_candidate_detail
+    from transitforge.evolution.fitness import item_universe_from_rows, score_rows
+    from transitforge.evolution.funnel import _PreparedStarCache, run_funnel
+    from transitforge.evolution.loop import ensure_baseline_rows
+    from transitforge.evolution.statistics import paired_bootstrap_delta
+
+    db_path = cache_dir / "experiments" / "evolve.db"
+    if not db_path.exists():
+        typer.echo(f"No evolve.db found at {db_path}", err=True)
+        raise typer.Exit(code=1)
+
+    detail = load_candidate_detail(db_path, candidate_id)
+    if detail is None:
+        typer.echo(f"No candidate {candidate_id} found in {db_path}", err=True)
+        raise typer.Exit(code=1)
+    source_code = detail["source_code"]
+    if not source_code:
+        typer.echo(
+            f"Candidate {candidate_id} has no stored source (status={detail['status']!r}) -- "
+            "nothing to replay",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    typer.echo(
+        f"Replaying candidate {candidate_id} (generation {detail['generation']}, "
+        f"original status={detail['status']!r}) against dataset '{dataset_manifest.stem}' ..."
+    )
+
+    funnel_config = load_funnel_config(funnel_config_path)
+    budgets = load_budgets(budgets_config)
+    selection_config = (
+        load_selection_config(selection_config_path)
+        if selection_config_path.exists()
+        else SelectionConfig()
+    )
+    manifest = DatasetManifest.load(dataset_manifest)
+
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    star_cache = _PreparedStarCache()
+    baseline_dev_score, baseline_val_rows = ensure_baseline_rows(
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        star_cache,
+        log=lambda m: typer.echo(m),
+        max_workers=workers,
+    )
+    store.close()
+
+    funnel_result = run_funnel(
+        source_code,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        budgets.max_candidate_runtime_seconds,
+        baseline_dev_score,
+        star_cache=star_cache,
+        max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
+    )
+
+    typer.echo(f"\nStage reached: {funnel_result.stage_reached}  passed: {funnel_result.passed}")
+    if funnel_result.error:
+        typer.echo(f"error: {funnel_result.error}")
+    if funnel_result.stage3_raw_rows is None:
+        typer.echo("No stage3 rows produced -- candidate did not reach/survive stage3 this run.")
+        raise typer.Exit(code=0)
+
+    universe = item_universe_from_rows([baseline_val_rows])
+    scored = score_rows(funnel_result.stage3_raw_rows, selection_config.q, universe)
+    baseline_scored = score_rows(baseline_val_rows, selection_config.q, universe)
+    bootstrap = paired_bootstrap_delta(
+        funnel_result.stage3_raw_rows, baseline_val_rows, selection_config.q, seed
+    )
+
+    f_cand = f"{scored.fitness:.3f}" if scored.fitness is not None else "n/a"
+    f_base = f"{baseline_scored.fitness:.3f}" if baseline_scored.fitness is not None else "n/a"
+    typer.echo(
+        f"\nF(q={selection_config.q}) -- candidate {candidate_id}: {f_cand} | baseline: {f_base}"
+    )
+    if bootstrap is not None:
+        b = bootstrap
+        typer.echo(
+            f"Paired star bootstrap dF (candidate - baseline): {b.delta_observed:+.3f} "
+            f"[{b.ci_lower:+.3f}, {b.ci_upper:+.3f}] 95% CI, p={b.p_value:.4f}, "
+            f"n_stars={b.n_stars}, B={b.n_resamples}"
+        )
+        typer.echo(
+            "\nA CI that excludes zero (and p below your chosen alpha) means this margin held up "
+            "under a fresh, independently-resampled run -- not just the original generation's "
+            "single measurement. A CI straddling zero means the original margin likely was noise."
+        )
+    else:
+        typer.echo("Bootstrap comparison unavailable (no shared (tic_id, seed, case) items).")
+
+
 @app.command(name="replay")
 def replay(
     cache_dir: Path = typer.Option(

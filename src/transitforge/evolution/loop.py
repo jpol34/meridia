@@ -940,7 +940,7 @@ def _run_evolution_locked(
     Verified-champion promotion (Tier 2) is decoupled from archive admission: EVERY
     stage3-passing challenger with F above the champion's gets a paired star-level bootstrap
     p-value (statistics.py::paired_bootstrap_delta -- tau recomputed per resample), the family is
-    Holm-corrected at alpha=0.05, and the highest-F rejector is promoted. This replaces the old
+    Holm-corrected at alpha=0.10, and the highest-F rejector is promoted. This replaces the old
     argmax-McNemar gate (an uncorrected selection-of-the-maximum) and the min_champion_margin
     dial (a rejected bootstrap null already implies a meaningful delta at these sample sizes).
     Mid-run promotion reuses the same validation stars across generations, so these are
@@ -1180,7 +1180,13 @@ def _run_evolution_locked(
                 # results, not of thread completion timing.
                 bootstrap_results = [f.result() for f in bootstrap_futures]
             p_values = [b.p_value if b is not None else 1.0 for b in bootstrap_results]
-            rejections = holm_reject(p_values, alpha=0.05)
+            # Loosened 0.05 -> 0.10 on 2026-08-22: promotion here isn't a one-shot decision the way
+            # a clinical trial's alpha is -- a false positive (promoting on a fluke) just becomes
+            # next generation's champion to beat, and gets dethroned the moment a real improvement
+            # clears the bar. The asymmetric cost that justifies alpha=0.05 elsewhere (locking in a
+            # wrong conclusion) doesn't hold here, while the Type II cost (re-testing every future
+            # challenger against an unnecessarily weak champion) does.
+            rejections = holm_reject(p_values, alpha=0.10)
 
             promotable = [
                 (r, f, b, p, adj_rejected)

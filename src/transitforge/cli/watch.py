@@ -27,7 +27,11 @@ COLOR_WARNING = "#C62828"  # red -- crashed / error
 COLOR_ACCENT = "#1565C0"  # blue -- headers, secondary emphasis
 
 _N_INJECTED_CASES = sum(1 for c in DEFAULT_CASES if c.rp_rs is not None)
-_EVENTS_FEED_ROWS = 10
+# Widened 10 -> 40: with up to 4 concurrent candidates (max_concurrent_candidates) and rows now
+# grouped by candidate, 10 rows was often just 2-3 candidates' worth -- too little to see a
+# per-candidate pattern (e.g. "every `weak` case not_recovered") across a whole group. A taller
+# table is fine; the row count should track how much genuine signal fits, not a fixed screen guess.
+_EVENTS_FEED_ROWS = 40
 
 
 def expected_stage_evaluations(
@@ -95,6 +99,77 @@ def _candidate_event_progress(db_path: Path, candidate_id: int) -> tuple[str | N
         conn.close()
 
 
+def _candidate_recovery_summary(db_path: Path, candidate_ids: list[int]) -> dict[int, dict]:
+    """Cumulative (all stages, every evaluation so far) recovery-status counts + score range for
+    each given candidate -- a pattern the raw per-evaluation log can't show at a glance without
+    mentally tallying rows (e.g. "every `weak` case not_recovered so far"). Complementary to
+    `_events_feed`, not a duplicate of it: this is a synthesized rollup, not individual events."""
+    if not candidate_ids:
+        return {}
+    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+    try:
+        placeholders = ",".join("?" for _ in candidate_ids)
+        rows = conn.execute(
+            f"SELECT candidate_id, status, COUNT(*), MIN(score), MAX(score) "
+            f"FROM evaluation_events WHERE candidate_id IN ({placeholders}) "
+            f"GROUP BY candidate_id, status",
+            candidate_ids,
+        ).fetchall()
+    finally:
+        conn.close()
+    summary: dict[int, dict] = {}
+    for candidate_id, status, n, min_score, max_score in rows:
+        entry = summary.setdefault(
+            candidate_id, {"counts": {}, "min_score": None, "max_score": None, "n_total": 0}
+        )
+        entry["counts"][status or "pending"] = n
+        entry["n_total"] += n
+        if min_score is not None:
+            entry["min_score"] = (
+                min_score if entry["min_score"] is None else min(entry["min_score"], min_score)
+            )
+        if max_score is not None:
+            entry["max_score"] = (
+                max_score if entry["max_score"] is None else max(entry["max_score"], max_score)
+            )
+    return summary
+
+
+def _candidate_summary_table(summary: dict[int, dict], candidate_ids: list[int]) -> Table:
+    table = Table(title="Candidate summary (cumulative, all stages so far)", expand=True)
+    for col in (
+        "candidate",
+        "n_evals",
+        "exact",
+        "harmonic",
+        "not_recovered",
+        "crashed",
+        "score_range",
+    ):
+        table.add_column(col)
+    if not candidate_ids:
+        table.add_row("-", "-", "-", "-", "-", "-", "-")
+        return table
+    for cid in candidate_ids:
+        entry = summary.get(cid, {"counts": {}, "min_score": None, "max_score": None, "n_total": 0})
+        counts = entry["counts"]
+        score_range = (
+            f"[{entry['min_score']:.1f}, {entry['max_score']:.1f}]"
+            if entry["min_score"] is not None and entry["max_score"] is not None
+            else "n/a"
+        )
+        table.add_row(
+            str(cid),
+            str(entry["n_total"]),
+            f"[{COLOR_CHAMPION}]{counts.get('exact', 0)}[/{COLOR_CHAMPION}]",
+            f"[{COLOR_ACCENT}]{counts.get('harmonic', 0)}[/{COLOR_ACCENT}]",
+            f"[{COLOR_NEUTRAL}]{counts.get('not_recovered', 0)}[/{COLOR_NEUTRAL}]",
+            f"[{COLOR_WARNING}]{counts.get('crashed', 0)}[/{COLOR_WARNING}]",
+            score_range,
+        )
+    return table
+
+
 def _current_generation_display(run_summary: dict, gen_df, in_flight_df) -> str:
     """`generations_run` is only written once the whole run finishes, so it reads `None` for the
     entire duration of an in-progress run -- fall back to the generation actually being worked on
@@ -109,7 +184,36 @@ def _current_generation_display(run_summary: dict, gen_df, in_flight_df) -> str:
     return "0"
 
 
-def _header_panel(run_summary: dict | None, gen_df, in_flight_df) -> Panel:
+def _live_cost_usd(db_path: Path, run_id: str) -> float:
+    """`runs.total_cost_usd` is only written once, when the whole invocation finishes (same
+    UPDATE as `finished_at`/`generations_run` -- see store.py's `finish_run`), so it reads as
+    $0.0000 for the entire duration of a live run. Sum `llm_calls` directly instead -- it's written
+    incrementally as each LLM call completes, so this is the actual live-accumulating total."""
+    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        return float(row[0])
+    finally:
+        conn.close()
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = int(seconds)
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _header_panel(
+    run_summary: dict | None,
+    gen_df,
+    in_flight_df,
+    live_cost_usd: float,
+    gen_elapsed_seconds: float | None,
+) -> Panel:
     if run_summary is None:
         body = "No `evolve` runs recorded yet in this database."
     else:
@@ -119,8 +223,10 @@ def _header_panel(run_summary: dict | None, gen_df, in_flight_df) -> Panel:
             f"dataset='{run_summary['dataset_name']}'  model={run_summary['model']}  "
             f"generations={generations_display}/{run_summary['generations_requested']}  "
             f"population={run_summary['population']}  "
-            f"cost=${run_summary['total_cost_usd'] or 0.0:.4f}"
+            f"cost=${live_cost_usd:.4f}"
         )
+        if gen_elapsed_seconds is not None:
+            body += f"  gen_elapsed={_format_elapsed(gen_elapsed_seconds)}"
         baseline_rows = gen_df[gen_df["generation"] == 0] if not gen_df.empty else gen_df
         if not baseline_rows.empty:
             baseline = baseline_rows.iloc[0]
@@ -148,7 +254,10 @@ def _best_promotion_attempt_by_generation(promo_df) -> dict:
     return best
 
 
-def _generations_table(gen_df, promo_df) -> Table:
+def _generations_table(gen_df, promo_df, running_generation: int | None) -> Table:
+    """`running_generation`, when given, is the generation currently being worked on (per
+    in-flight candidates) -- its row hasn't closed out yet, so "promoted=no" would misreport an
+    in-progress generation as a finished negative result. Render it as "(running)" instead."""
     table = Table(title="Generations (vs. baseline)", expand=True)
     for col in ("gen", "best_candidate", "margin", "p_adj", "promoted", "candidates_tried"):
         table.add_column(col)
@@ -159,9 +268,12 @@ def _generations_table(gen_df, promo_df) -> Table:
     best_by_gen = _best_promotion_attempt_by_generation(promo_df)
     for _, row in body_rows.iterrows():
         gen = int(row["generation"])
+        is_running = gen == running_generation
         best = best_by_gen.get(gen)
         if best is None:
-            best_candidate, margin_text, p_text = "-", "n/a", "n/a"
+            best_candidate = "-"
+            margin_text = "[dim]running[/dim]" if is_running else "n/a"
+            p_text = "[dim]running[/dim]" if is_running else "n/a"
         else:
             best_candidate = str(int(best["candidate_id"]))
             margin = best["margin"]
@@ -173,37 +285,54 @@ def _generations_table(gen_df, promo_df) -> Table:
             )
             p_text = f"{p_value:.3f}" if p_value is not None else "n/a"
         promoted = bool(row["promoted"])
+        promoted_text = "[green]yes[/green]" if promoted else "no"
+        if is_running:
+            promoted_text = "[dim](running)[/dim]"
         table.add_row(
             str(gen),
             best_candidate,
             margin_text,
             p_text,
-            "[green]yes[/green]" if promoted else "no",
+            promoted_text,
             str(row["candidates_tried"]),
         )
     return table
 
 
 _REJECTED_LINES_LIMIT = 5
+_REJECTED_ERROR_MAX_CHARS = 88
 
 
-def _rejected_candidates_lines(rejected_df) -> list[str]:
+def _one_line_error(error: str) -> str:
+    """First line only, hard-truncated -- multi-line tracebacks (e.g. a pydantic ValidationError's
+    multi-paragraph message) otherwise blow past the panel width and break the scan pattern,
+    wrapping mid-sentence across several unrelated-looking lines."""
+    first_line = error.strip().splitlines()[0] if error.strip() else ""
+    if len(first_line) > _REJECTED_ERROR_MAX_CHARS:
+        return first_line[: _REJECTED_ERROR_MAX_CHARS - 1] + "…"
+    return first_line
+
+
+def _rejected_candidates_panel(rejected_df) -> Panel:
     """Compact, most-recent-first summary of candidates that never reached a promotion attempt
     (crashed, sandbox-rejected, or discarded before evaluation) -- otherwise these silently vanish
     from the live view (they're absent from both the Generations table's best-challenger column
     and the events feed once evaluation_events stops for that candidate)."""
     if rejected_df.empty:
-        return []
-    rows = rejected_df.tail(_REJECTED_LINES_LIMIT).iloc[::-1]
-    lines = [f"[{COLOR_WARNING}]rejected[/{COLOR_WARNING}]"]
-    for _, row in rows.iterrows():
-        detail = f": {row['error']}" if row["error"] else ""
-        lines.append(
-            f"  gen{int(row['generation'])} cand={int(row['candidate_id'])} {row['status']}{detail}"
-        )
-    if len(rejected_df) > _REJECTED_LINES_LIMIT:
-        lines.append(f"  ...and {len(rejected_df) - _REJECTED_LINES_LIMIT} earlier")
-    return lines
+        body = "[dim]none yet[/dim]"
+    else:
+        rows = rejected_df.tail(_REJECTED_LINES_LIMIT).iloc[::-1]
+        lines = []
+        for _, row in rows.iterrows():
+            detail = f": {_one_line_error(row['error'])}" if row["error"] else ""
+            lines.append(
+                f"gen{int(row['generation'])} cand={int(row['candidate_id'])} "
+                f"{row['status']}{detail}"
+            )
+        if len(rejected_df) > _REJECTED_LINES_LIMIT:
+            lines.append(f"[dim]...and {len(rejected_df) - _REJECTED_LINES_LIMIT} earlier[/dim]")
+        body = "\n".join(lines)
+    return Panel(body, title="Rejected candidates", border_style=COLOR_WARNING, title_align="left")
 
 
 def _build_progress() -> Progress:
@@ -216,7 +345,12 @@ def _build_progress() -> Progress:
     return Progress(
         TextColumn("[bold]slot {task.fields[slot]}[/bold] cand={task.fields[candidate_id]}"),
         TextColumn("{task.fields[stage]}"),
-        BarColumn(),
+        # pulse_style dimmed from rich's flashing default -- an indeterminate-total slot (the "?"
+        # in "72/?") otherwise strobes at refresh_per_second, hard on the eyes over a long slot.
+        # complete_style/finished_style overridden too: rich's own defaults are a reddish magenta
+        # for "in progress" and green for "finished", which reads as every running candidate being
+        # in an error state. Neutral blue in-progress, green only once a stage actually completes.
+        BarColumn(pulse_style="grey37", complete_style=COLOR_ACCENT, finished_style=COLOR_CHAMPION),
         MofNCompleteColumn(),
         TimeElapsedColumn(),
         TextColumn("{task.fields[note]}"),
@@ -294,10 +428,18 @@ def _events_feed(events_df) -> Table:
     table = Table(title="Recent evaluations", expand=True, show_lines=False)
     for col in ("candidate", "stage", "tic_id", "case", "status", "score", "runtime"):
         table.add_column(col)
-    rows = events_df.tail(_EVENTS_FEED_ROWS) if not events_df.empty else events_df
+    rows = events_df
     if rows.empty:
         table.add_row("-", "-", "-", "-", "-", "-", "-")
         return table
+    # Grouped by candidate (most-recently-active candidate's group first, original order preserved
+    # within a group) rather than raw chronological order -- interleaved rows from several
+    # concurrent candidates make it hard to see whether one candidate is struggling across the
+    # board; sort_values is stable, so within-group order is untouched.
+    rows = rows.iloc[::-1]
+    last_seen_order = {cid: i for i, cid in enumerate(rows["candidate_id"])}
+    rows = rows.assign(_group_rank=rows["candidate_id"].map(last_seen_order))
+    rows = rows.sort_values("_group_rank", kind="stable")
     for _, row in rows.iterrows():
         status = row["status"]
         status_style = {
@@ -327,16 +469,22 @@ def render(
     progress: Progress,
     slot_state: dict[int, int | None],
     max_concurrent_candidates: int,
+    gen_timers: dict[int, float],
 ) -> Group:
-    """Builds one frame of the live view. `progress`/`slot_state` are owned by the caller
-    (`run_watch`) and mutated in place across ticks -- see `_build_progress`'s docstring for why
-    `Progress` must never be (re)constructed as its own context manager here."""
+    """Builds one frame of the live view. `progress`/`slot_state`/`gen_timers` are owned by the
+    caller (`run_watch`) and mutated in place across ticks -- see `_build_progress`'s docstring for
+    why `Progress` must never be (re)constructed as its own context manager here. `gen_timers` maps
+    generation number -> the `time.monotonic()` value when this watch process first observed a
+    candidate in flight for it; there's no "generation started" timestamp in the schema, so this is
+    watch-session-local (resets if `watch` itself restarts) rather than the true wall-clock start."""
     run_summary = queries.load_run_summary(db_path)
     gen_df = queries.load_generation_history(db_path, run_id)
     promo_df = queries.load_promotion_attempts(db_path, run_id)
     in_flight_df = queries.load_in_flight_candidates(db_path, run_id)
     rejected_df = queries.load_rejected_candidates(db_path, run_id)
-    events_df = queries.load_recent_evaluation_events(db_path, run_id, since_id=0, limit=500)
+    events_df = queries.load_recent_evaluation_events(
+        db_path, run_id, since_id=0, limit=_EVENTS_FEED_ROWS
+    )
 
     totals = None
     if run_summary is not None:
@@ -361,15 +509,40 @@ def render(
             )
         _update_progress_task(progress, slot, candidate_id, stage, completed, total)
 
-    renderables = [
-        _header_panel(run_summary, gen_df, in_flight_df),
-        _generations_table(gen_df, promo_df),
+    running_generation = None
+    if not in_flight_df.empty:
+        running_generation = int(in_flight_df["generation"].max())
+        gen_timers.setdefault(running_generation, time.monotonic())
+
+    gen_elapsed_seconds = None
+    if running_generation is not None:
+        gen_elapsed_seconds = time.monotonic() - gen_timers[running_generation]
+
+    live_cost_usd = _live_cost_usd(db_path, run_summary["run_id"]) if run_summary else 0.0
+
+    live_panel_body = (
+        Group(progress, *(f"[{COLOR_NEUTRAL}]{line}[/{COLOR_NEUTRAL}]" for line in extra_lines))
+        if extra_lines
+        else progress
+    )
+
+    # Same candidates as the "Live candidates" slots, in slot order -- the summary table is a
+    # rollup of exactly what's currently running, not a separate/older set of candidates.
+    summary_candidate_ids = [
+        slot_state[s] for s in range(max_concurrent_candidates) if slot_state.get(s) is not None
     ]
-    renderables.extend(_rejected_candidates_lines(rejected_df))
-    renderables.append(progress)
-    for line in extra_lines:
-        renderables.append(f"[{COLOR_NEUTRAL}]{line}[/{COLOR_NEUTRAL}]")
-    renderables.append(_events_feed(events_df))
+    recovery_summary = _candidate_recovery_summary(db_path, summary_candidate_ids)
+
+    renderables = [
+        _header_panel(run_summary, gen_df, in_flight_df, live_cost_usd, gen_elapsed_seconds),
+        _generations_table(gen_df, promo_df, running_generation),
+        _rejected_candidates_panel(rejected_df),
+        Panel(
+            live_panel_body, title="Live candidates", border_style=COLOR_ACCENT, title_align="left"
+        ),
+        _candidate_summary_table(recovery_summary, summary_candidate_ids),
+        _events_feed(events_df),
+    ]
     return Group(*renderables)
 
 
@@ -387,9 +560,10 @@ def run_watch(
     console = Console()
     progress = _build_progress()
     slot_state: dict[int, int | None] = {}
+    gen_timers: dict[int, float] = {}
 
     try:
-        with Live(console=console, refresh_per_second=4) as live:
+        with Live(console=console, refresh_per_second=2) as live:
             while True:
                 group = render(
                     db_path,
@@ -399,6 +573,7 @@ def run_watch(
                     progress,
                     slot_state,
                     max_concurrent_candidates,
+                    gen_timers,
                 )
                 live.update(group)
                 time.sleep(interval)
