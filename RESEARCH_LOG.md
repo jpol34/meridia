@@ -818,3 +818,57 @@ act on it without re-deriving.
 
 This is explicitly a separate research question from Milestone 4 (dashboard visualization) and
 was NOT implemented as part of this work -- captured here per user request so it isn't lost.
+
+## FPR-gating decision: deferred pending real signal, not a threshold guess (post-Milestone 4)
+
+**Context:** with FPR now visible in the dashboard (display-only, per Milestone 4's plan), the
+natural next question is whether to make `loop.py`'s promotion logic actually gate on it -- right
+now a candidate can be promoted purely on recall margin/significance while being just as
+trigger-happy (or worse) than the champion it replaces. The one live-verified `evolve` run so far
+showed **100% FPR for both baseline and champion** -- i.e. every control (no-injection) case
+produced a spurious top candidate.
+
+**Decision: do not build a gate yet.** One run's control-case sample (a handful of rows) is not
+enough to tell whether 100% FPR is a persistent, dataset-wide property of the current
+BLS-baseline/candidate detectors, or a fluke of this specific small sample. Picking a gating
+threshold (or a "no FPR regression vs. champion" rule) off one data point would be fitting the
+mechanism to noise rather than to real behavior -- explicitly the failure mode being avoided here.
+
+**Plan instead:** run several more `evolve` generations first (now unblocked -- dashboard/schema
+work is done, so per-generation FPR is directly visible without extra instrumentation) and look at
+the FPR distribution across a real spread of candidates/generations before deciding: (a) whether
+FPR is consistently ~100% (which would suggest the *scoring metric itself* needs rethinking, not
+just a promotion gate -- see the existing Limitations discussion of `recall_score` not being
+FPR-aware), (b) what a sane gate shape would even be (hard cap vs. no-regression-vs-champion vs. a
+combined recall/FPR score), if a gate turns out to be warranted at all.
+
+Not implemented as part of this entry -- captured so the next session doesn't have to
+re-re-derive the reasoning for holding off.
+
+## FPR metric-definition bug found and fixed (supersedes the "wait for more data" framing above)
+
+**Two more `evolve` runs** were done specifically to gather the FPR distribution the entry above
+called for. Result: **100% FPR on every single generation of both runs**, regardless of which
+candidate was champion. That is not the small-sample noise the prior entry hypothesized -- it's
+mathematically guaranteed by the old metric's definition, and no amount of additional data would
+ever have shown anything different.
+
+**Root cause:** `false_positive_rate` (`evolution/context.py`) counted a control row as a false
+positive whenever `top_score is not None`. `BLSDetector.detect()`
+(`detectors/baseline/bls.py`) unconditionally returns its top-N BLS-periodogram peaks with no
+significance/SNR/p-value gate -- a periodogram over pure noise still has a highest peak, so
+`top_score` is essentially never `None` for any real input. The metric was an existence check
+("did it output *a* number"), not a signal-vs-noise comparison, so it was structurally guaranteed
+to read ~100% regardless of detector quality.
+
+**Fix (display-only, does not touch promotion logic):** FPR is now computed relative to each
+candidate's own demonstrated recovery floor -- the lowest `top_score` among that same row set's
+genuinely-recovered (`status in {"exact", "harmonic"}`) injected (weak/moderate/easy) rows. A
+control row only counts as a false positive if its `top_score` meets or exceeds that floor. If
+the candidate never recovered anything, FPR is `None` (undefined), not `0%`. Parameter-free --
+no new tunable threshold, reuses only data already captured in `stage3_raw_rows`.
+
+**Still deferred:** whether/how to gate promotion on FPR (the decision in the entry above) is
+completely unaffected by this fix -- this only corrects what the displayed number means. That
+decision should now be made against a *meaningful* FPR distribution rather than the old
+always-100% one.

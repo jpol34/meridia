@@ -260,9 +260,9 @@ def test_later_stage_crash_reason_is_persisted_even_when_earlier_stage_succeeded
     assert "SandboxViolation" in stages["stage3"]
 
 
-def test_control_rows_persisted_even_when_stage3_crashes(monkeypatch, store):
+def test_stage3_raw_rows_persisted_even_when_stage3_crashes(monkeypatch, store):
     """Regression test: a stage3 crash/timeout can still carry real (partial) stage3_raw_rows --
-    e.g. a crash-tolerant rejection after some evaluations already ran. control_rows must be
+    e.g. a crash-tolerant rejection after some evaluations already ran. stage3_raw_rows must be
     persisted from THIS path too, not just the "stage completed normally" path, or FPR data would
     be silently missing for every stage3-rejected candidate (this is exactly what a live
     verification run surfaced: both candidates were rejected_at_stage3 and control_rows came back
@@ -292,14 +292,15 @@ def test_control_rows_persisted_even_when_stage3_crashes(monkeypatch, store):
     )
 
     row = store._conn.execute(
-        "SELECT control_rows FROM candidate_metrics WHERE stage = 'stage3' ORDER BY id DESC LIMIT 1"
+        "SELECT stage3_raw_rows FROM candidate_metrics WHERE stage = 'stage3' ORDER BY id DESC LIMIT 1"
     ).fetchone()
-    assert row["control_rows"] is not None
+    assert row["stage3_raw_rows"] is not None
     import json
 
-    control_rows = json.loads(row["control_rows"])
-    assert len(control_rows) == 1
-    assert control_rows[0]["top_score"] == pytest.approx(3.2)
+    stage3_raw_rows = json.loads(row["stage3_raw_rows"])
+    assert len(stage3_raw_rows) == 2  # full multi-case set (1 control + 1 weak), not control-filtered
+    control_row = next(r for r in stage3_raw_rows if r["case"] == "control")
+    assert control_row["top_score"] == pytest.approx(3.2)
 
 
 def test_llm_max_repair_attempts_is_a_tunable_dial(monkeypatch, store):

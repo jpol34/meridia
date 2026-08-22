@@ -53,7 +53,7 @@ detector_choice = st.selectbox("Detector", options=list(candidate_options.keys()
 
 @st.cache_data(ttl=300)
 def _load_curve(tic_id: str, sector: int | None, cache_dir_str: str):
-    lc = download_light_curve(tic_id, cache_dir_str, sector)
+    lc, _cache_entry = download_light_curve(tic_id, cache_dir_str, sector)
     time_arr, flux_arr, flux_err, report = clean_light_curve(lc)
     return time_arr, flux_arr, flux_err, report
 

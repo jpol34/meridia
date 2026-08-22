@@ -428,7 +428,9 @@ See `RESEARCH_LOG.md` for the full entries and any anomalies observed.
   dimension either — a 2-second and a 590-second candidate score identically as long as both
   finish. Any "champion beat baseline" result from `evolve` today should be read narrowly as
   "recovered more weak/moderate transits," not as "is a better detector" — FPR gating (Milestone
-  4) is what would close this gap.
+  4) is what would close this gap. (FPR itself is computed relative to each candidate's own
+  demonstrated recovery floor, not as a raw existence check — see RESEARCH_LOG.md's "FPR
+  metric-definition bug found and fixed" entry.)
 - Sandbox security is subprocess-based, not container-based (per the spec's explicit Windows
   fallback allowance). What it does NOT cover: (1) no code-level network-egress blocking — a
   candidate could still make outbound network calls if it found an allowed-library code path that
