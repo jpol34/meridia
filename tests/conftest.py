@@ -1,7 +1,16 @@
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
+
+# Typer/rich wrap --help output to the detected terminal width, which defaults to 80 columns on a
+# CI runner with no real TTY -- narrow enough that option names like "dataset-config" or
+# "funnel-config" get wrapped onto a line break, breaking every `test_cli_*_smoke.py` substring
+# assertion (they passed locally only because interactive terminals here are wider). Force a wide
+# width for the whole test session so --help output stays on one line regardless of environment.
+os.environ["COLUMNS"] = "200"
 
 
 @pytest.fixture
