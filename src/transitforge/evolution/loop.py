@@ -785,13 +785,19 @@ def run_evolution(
         promoted = False
         champion_fitness_before = champion_fitness
         if challengers:
-            bootstrap_results = [
-                paired_bootstrap_delta(
-                    r.stage3_raw_rows, champion_val_rows, selection.q,
-                    seed=_hash64(seed, "promo", gen, r.candidate_id), n_resamples=4000,
-                )
-                for r, _f in challengers
-            ]
+            with ThreadPoolExecutor(max_workers=max(1, budgets.max_concurrent_candidates)) as bootstrap_executor:
+                bootstrap_futures = [
+                    bootstrap_executor.submit(
+                        paired_bootstrap_delta,
+                        r.stage3_raw_rows, champion_val_rows, selection.q,
+                        seed=_hash64(seed, "promo", gen, r.candidate_id), n_resamples=4000,
+                    )
+                    for r, _f in challengers
+                ]
+                # Challenger order, not as_completed: Holm rejection below zips bootstrap_results
+                # against challengers positionally, and must be a deterministic function of the
+                # results, not of thread completion timing.
+                bootstrap_results = [f.result() for f in bootstrap_futures]
             p_values = [b.p_value if b is not None else 1.0 for b in bootstrap_results]
             rejections = holm_reject(p_values, alpha=0.05)
 
@@ -800,7 +806,7 @@ def run_evolution(
                 for (r, f), b, p, adj_rejected in zip(challengers, bootstrap_results, p_values, rejections)
             ]
             winner = max(
-                (entry for entry in promotable if entry[4]),
+                (entry for entry in promotable if entry[4] and entry[2] is not None),
                 key=lambda entry: (entry[1], -(entry[0].candidate_id or 0)),
                 default=None,
             )
