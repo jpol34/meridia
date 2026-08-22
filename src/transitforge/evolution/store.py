@@ -109,6 +109,45 @@ CREATE TABLE IF NOT EXISTS promotion_attempts (
 -- is pure wasted multi-minute compute. val_raw_rows stores the raw (not aggregated) validation
 -- rows since paired_significance_test needs row-level (tic_id, seed, case) pairing, not just the
 -- aggregated recall_score.
+-- Behavioral-signature archive (evolution/archive.py): one row per cluster, scoped by
+-- scope_key = manifest_hash:funnel_config_hash (signatures from different item universes are
+-- never comparable). status: 'active' | 'baseline' (never evicted, never undercut) |
+-- 'reference' (displayed, never sampled as a parent) | 'evicted'. candidate_id NULL = the BLS
+-- baseline. Cluster MEMBERSHIP beyond the representative is reconstructible from
+-- candidate_metrics.signature -- not duplicated here.
+CREATE TABLE IF NOT EXISTS archive (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_key TEXT NOT NULL,
+    cluster_signature TEXT NOT NULL,
+    candidate_id INTEGER,
+    fitness REAL NOT NULL,
+    q REAL NOT NULL,
+    threshold REAL,
+    recall_weak REAL,
+    recall_moderate REAL,
+    source_len INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    inserted_generation INTEGER,
+    run_id TEXT,
+    created_at TEXT NOT NULL,
+    evicted_at TEXT
+);
+
+-- Audit trail for deterministic parent sampling (evolution/archive.py::sample_parents): which
+-- cluster representatives seeded each (generation, slot)'s prompt, at what temperature, under
+-- which rng key. The determinism acceptance test compares this table across replayed runs.
+CREATE TABLE IF NOT EXISTS parent_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    slot INTEGER NOT NULL,
+    parent_candidate_id INTEGER,
+    inspiration_candidate_id INTEGER,
+    temperature REAL,
+    rng_key TEXT,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS baseline_cache (
     cache_key TEXT PRIMARY KEY,
     manifest_hash TEXT NOT NULL,
@@ -173,6 +212,26 @@ _MIGRATIONS = [
     # own params (see loop.py::_hash_funnel_config) -- a config change must not silently reuse a
     # champion or baseline benchmarked under different funnel/baseline-detector settings.
     "ALTER TABLE runs ADD COLUMN funnel_config_hash TEXT",
+    # Archive-selection redesign: parent_id's semantics changed from "incumbent champion at
+    # proposal time" (always the same id within a generation) to "the sampled parent cluster's
+    # representative" -- true genealogy. inspiration_ids is the JSON list of additional archive
+    # candidates whose code/metrics seeded the prompt (currently one inspiration, kept as a list
+    # so multi-inspiration prompting needs no further migration). Legacy rows are
+    # distinguishable by run_id.
+    "ALTER TABLE candidates ADD COLUMN inspiration_ids TEXT",
+    # Per-candidate threshold-matched fitness (evolution/fitness.py), persisted on the stage3
+    # metrics row: F(q), the q used, the tau_q control quantile, and the behavioral signature
+    # (cluster identity; also how full cluster membership is reconstructed).
+    "ALTER TABLE candidate_metrics ADD COLUMN fitness REAL",
+    "ALTER TABLE candidate_metrics ADD COLUMN fitness_q REAL",
+    "ALTER TABLE candidate_metrics ADD COLUMN fitness_threshold REAL",
+    "ALTER TABLE candidate_metrics ADD COLUMN signature TEXT",
+    # Tier-2 promotion moved from argmax-McNemar to paired star bootstrap + Holm: p_value keeps
+    # the raw (unadjusted) bootstrap p; p_value_adjusted carries the Holm-adjusted decision
+    # value; test_kind labels which procedure produced the row ('mcnemar' rows predate the
+    # change and have NULL here).
+    "ALTER TABLE promotion_attempts ADD COLUMN p_value_adjusted REAL",
+    "ALTER TABLE promotion_attempts ADD COLUMN test_kind TEXT",
 ]
 
 
@@ -221,12 +280,15 @@ class EvolutionStore:
         status: str,
         raw_response_text: str | None = None,
         run_id: str | None = None,
+        inspiration_ids: list[int] | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO candidates (generation, parent_id, hypothesis, source_code, status, created_at, raw_response_text, run_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (generation, parent_id, hypothesis, source_code, status, datetime.now().isoformat(), raw_response_text, run_id),
+                "INSERT INTO candidates (generation, parent_id, hypothesis, source_code, status, created_at, raw_response_text, run_id, "
+                " inspiration_ids) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (generation, parent_id, hypothesis, source_code, status, datetime.now().isoformat(), raw_response_text, run_id,
+                 json.dumps(inspiration_ids) if inspiration_ids else None),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -384,13 +446,16 @@ class EvolutionStore:
         p_value: float | None,
         n_discordant: int | None,
         promoted: bool,
+        p_value_adjusted: float | None = None,
+        test_kind: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO promotion_attempts "
                 "(run_id, generation, candidate_id, champion_candidate_id_before, candidate_score, champion_score_before, "
-                " margin, margin_required, margin_met, significant, p_value, n_discordant, promoted, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " margin, margin_required, margin_met, significant, p_value, n_discordant, promoted, created_at, "
+                " p_value_adjusted, test_kind) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     generation,
@@ -406,6 +471,8 @@ class EvolutionStore:
                     n_discordant,
                     int(promoted),
                     datetime.now().isoformat(),
+                    p_value_adjusted,
+                    test_kind,
                 ),
             )
             self._conn.commit()
@@ -458,6 +525,103 @@ class EvolutionStore:
         with self._lock:
             rows = self._conn.execute("SELECT source_code FROM candidates WHERE source_code IS NOT NULL").fetchall()
             return [row["source_code"] for row in rows]
+
+    def insert_archive_entry(
+        self,
+        scope_key: str,
+        cluster_signature: str,
+        candidate_id: int | None,
+        fitness: float | None,
+        q: float,
+        threshold: float | None,
+        recall_weak: float | None,
+        recall_moderate: float | None,
+        source_len: int,
+        status: str,
+        generation: int | None,
+        run_id: str | None,
+    ) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO archive (scope_key, cluster_signature, candidate_id, fitness, q, threshold, "
+                " recall_weak, recall_moderate, source_len, status, inserted_generation, run_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (scope_key, cluster_signature, candidate_id, fitness, q, threshold, recall_weak,
+                 recall_moderate, source_len, status, generation, run_id, datetime.now().isoformat()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def update_archive_representative(self, archive_id: int, candidate_id: int, source_len: int) -> None:
+        """Same behavior, shorter program -- fitness/signature are identical by construction, so
+        only the representative pointer and its length change."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE archive SET candidate_id = ?, source_len = ? WHERE id = ?",
+                (candidate_id, source_len, archive_id),
+            )
+            self._conn.commit()
+
+    def evict_archive_entry(self, archive_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE archive SET status = 'evicted', evicted_at = ? WHERE id = ?",
+                (datetime.now().isoformat(), archive_id),
+            )
+            self._conn.commit()
+
+    def get_active_archive(self, scope_key: str) -> list[dict]:
+        """Non-evicted archive rows for one scope, joined with the representative candidate's
+        hypothesis/source (needed for prompt building), shaped for archive.py::ArchiveEntry."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT a.id AS archive_id, a.cluster_signature AS signature, a.candidate_id, "
+                "       a.fitness, a.threshold, a.recall_weak, a.recall_moderate, a.source_len, "
+                "       a.status, c.hypothesis, c.source_code "
+                "FROM archive a LEFT JOIN candidates c ON c.id = a.candidate_id "
+                "WHERE a.scope_key = ? AND a.status != 'evicted' "
+                "ORDER BY a.id ASC",
+                (scope_key,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def insert_parent_sample(
+        self,
+        run_id: str,
+        generation: int,
+        slot: int,
+        parent_candidate_id: int | None,
+        inspiration_candidate_id: int | None,
+        temperature: float,
+        rng_key: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO parent_samples "
+                "(run_id, generation, slot, parent_candidate_id, inspiration_candidate_id, temperature, rng_key, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, generation, slot, parent_candidate_id, inspiration_candidate_id,
+                 temperature, rng_key, datetime.now().isoformat()),
+            )
+            self._conn.commit()
+
+    def update_stage3_fitness(
+        self,
+        candidate_id: int,
+        fitness: float | None,
+        fitness_q: float,
+        fitness_threshold: float | None,
+        signature: str | None,
+    ) -> None:
+        """Attach the threshold-matched fitness to a candidate's stage3 metrics row (written by
+        the worker before scoring happens in the slot-ordered reduction, hence an update)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE candidate_metrics SET fitness = ?, fitness_q = ?, fitness_threshold = ?, signature = ? "
+                "WHERE candidate_id = ? AND stage = 'stage3'",
+                (fitness, fitness_q, fitness_threshold, signature, candidate_id),
+            )
+            self._conn.commit()
 
     def get_stage3_candidates(self) -> list[dict]:
         """Every candidate that ever produced stage3 raw rows, joined with its run's scope hashes

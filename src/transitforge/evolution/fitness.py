@@ -123,6 +123,22 @@ def behavioral_signature(rows: list[dict], tau: float, universe: list[ItemKey]) 
     return packed.hex()
 
 
+def signature_bits(signature: str, n_items: int) -> list[bool]:
+    """Decode a hex signature back to its per-item bits (inverse of behavioral_signature's
+    packing; trailing pad bits beyond n_items are dropped)."""
+    raw = bytes.fromhex(signature)
+    return [bool(raw[i // 8] & (1 << (7 - (i % 8)))) for i in range(n_items)]
+
+
+def unique_failures(signature: str, best_signature: str, universe: list["ItemKey"], limit: int = 5) -> list["ItemKey"]:
+    """Items the best archive cluster recovers that this signature does not -- the sharpest
+    'where you are behind' feedback for prompt building (replaces the old one-line
+    weakest_case)."""
+    bits = signature_bits(signature, len(universe))
+    best_bits = signature_bits(best_signature, len(universe))
+    return [item for item, b, best in zip(universe, bits, best_bits) if best and not b][:limit]
+
+
 def hamming_distance(sig_a: str, sig_b: str) -> int:
     """Bit-level Hamming distance between two same-universe signatures (diagnostic only -- cluster
     identity is exact equality; see the plan's signature-fragmentation risk for the pre-agreed

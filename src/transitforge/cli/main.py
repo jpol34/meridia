@@ -30,6 +30,7 @@ from transitforge.evaluation.baseline_benchmark import (
 )
 from transitforge.evaluation.benchmark import DEFAULT_CASES, run_benchmark
 from transitforge.evaluation.recovery import classify_recovery
+from transitforge.evolution.archive import SelectionConfig, load_selection_config
 from transitforge.evolution.budgets import load_budgets
 from transitforge.evolution.funnel import load_funnel_config
 from transitforge.evolution.loop import run_evolution
@@ -258,6 +259,9 @@ def evolve(
         Path("configs/funnel.yaml"), "--funnel-config", help="Staged funnel config YAML"
     ),
     pricing_config: Path = typer.Option(Path("configs/llm_pricing.yaml"), help="LLM pricing YAML"),
+    selection_config_path: Path = typer.Option(
+        Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
+    ),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed"),
     output_dir: Path = typer.Option(Path("output/evolve"), help="Where to write the run summary"),
     fresh_start: bool = typer.Option(
@@ -277,6 +281,9 @@ def evolve(
 
     budgets = load_budgets(budgets_config)
     funnel_config = load_funnel_config(funnel_config_path)
+    selection_config = (
+        load_selection_config(selection_config_path) if selection_config_path.exists() else SelectionConfig()
+    )
     pricing = yaml.safe_load(pricing_config.read_text())["models"]
 
     try:
@@ -305,6 +312,7 @@ def evolve(
         budgets,
         funnel_config,
         pricing,
+        selection_config=selection_config,
         on_progress=lambda msg: typer.echo(msg),
         fresh_start=fresh_start,
     )
