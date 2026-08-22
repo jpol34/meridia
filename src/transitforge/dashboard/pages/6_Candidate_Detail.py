@@ -95,5 +95,13 @@ with tab_metrics:
         cols[3].metric("Error", "yes" if m["error"] else "no")
         if m["error"]:
             st.caption(m["error"])
+            if m["stdout"] or m["stderr"]:
+                with st.expander("Captured stdout/stderr (bounded, from the failing invocation)"):
+                    if m["stdout"]:
+                        st.markdown("_stdout_")
+                        st.code(m["stdout"])
+                    if m["stderr"]:
+                        st.markdown("_stderr_")
+                        st.code(m["stderr"])
         if m["recall_by_case"]:
             st.dataframe(m["recall_by_case"], use_container_width=True, hide_index=True)

@@ -293,6 +293,7 @@ def _evaluate_one_candidate(
         # FPR needs the raw (pre-aggregation) multi-case rows -- `records` here is the aggregated
         # recall_by_case output, which excludes control rows entirely. Only stage3 actually runs
         # the control case (see funnel.py's skip_control_before_stage3).
+        is_terminal_stage = stage_name == funnel_result.stage_reached
         store.insert_metrics(
             candidate_id,
             stage_name,
@@ -300,8 +301,10 @@ def _evaluate_one_candidate(
             stage_score,
             funnel_result.stage_runtimes.get(stage_name, 0.0),
             len(records),
-            funnel_result.error if stage_name == funnel_result.stage_reached else None,
+            funnel_result.error if is_terminal_stage else None,
             stage3_raw_rows=funnel_result.stage3_raw_rows if stage_name == "stage3" else None,
+            stdout=funnel_result.error_stdout if is_terminal_stage else None,
+            stderr=funnel_result.error_stderr if is_terminal_stage else None,
         )
     if funnel_result.stage_reached not in funnel_result.recall_by_case:
         # A stage 0 rejection (no records at all), or a later stage crashing/timing out AFTER an
@@ -319,6 +322,8 @@ def _evaluate_one_candidate(
             0,
             funnel_result.error,
             stage3_raw_rows=funnel_result.stage3_raw_rows if funnel_result.stage_reached == "stage3" else None,
+            stdout=funnel_result.error_stdout,
+            stderr=funnel_result.error_stderr,
         )
 
     final_status = funnel_result.stage_reached if funnel_result.passed else f"rejected_at_{funnel_result.stage_reached}"
