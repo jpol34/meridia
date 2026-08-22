@@ -16,18 +16,21 @@ making the AI look good. See the original project spec for the full design (stag
 benchmarking, sealed holdout evaluation, budget controls, sandboxed candidate execution, cost
 accounting) — most of that is **not yet built**; see Limitations below.
 
-## Current status: Milestones 1-3
+## Current status: Milestones 1-4
 
-This repository implements the first three milestones: a `transitforge demo` command proving the
+This repository implements the first four milestones: a `transitforge demo` command proving the
 scientific harness works end-to-end on real data (Milestone 1); `transitforge prepare-data` (a
-curated, reproducible ~24-star smoke dataset with deterministic dev/validation/holdout splits by
+curated, reproducible 100-star smoke dataset with deterministic dev/validation/holdout splits by
 TIC ID) and `transitforge benchmark-baseline` (BLS baseline recall-by-difficulty metrics and
-throughput measurement across that dataset) (Milestone 2); and `transitforge evolve` — an
+throughput measurement across that dataset) (Milestone 2); `transitforge evolve` — an
 autonomous LLM research loop that proposes detector variants, executes them in a subprocess
 sandbox, benchmarks them through a staged funnel, and selects each generation's champion
-(Milestone 3). It does **not** yet include the SQLite full entity list, Streamlit dashboard, the
-~200-500 star "default" dataset, Docker-level sandboxing, or FPR-gated/bootstrap-CI metrics —
-those are future milestones (see Limitations below).
+(Milestone 3); and a Streamlit/Altair evolution dashboard plus expanded SQLite schema
+(runs/generations/promotion_attempts tables, `false_positive_rate` and `bootstrap_recall_ci`
+metrics) and Docker packaging (Milestone 4). It does **not** yet include the full spec SQLite
+entity list (datasets/stars/injections beyond the existing JSON manifest), the ~200-500 star
+"default" dataset, or FPR-*gated* promotion (FPR is currently display-only in the dashboard, not
+wired into the promotion decision) — see Limitations below.
 
 What `transitforge demo` does:
 
@@ -408,14 +411,17 @@ See `RESEARCH_LOG.md` for the full entries and any anomalies observed.
 
 - No dataset-scale download/caching beyond the 100-star smoke dataset yet; the ~200-500 star
   "default" dataset is unpopulated (schema already supports it with zero code changes).
+- FPR is computed and shown in the dashboard (Milestone 4) but does not gate promotion —
+  `recall_score` is still the sole promotion metric. Wiring FPR into the promotion decision is a
+  deferred follow-up, not yet scoped.
 - Holdout-leakage prevention: `benchmark-baseline` has a CLI-level gate (`--allow-holdout`);
   `evolve`'s staged funnel goes further and has no code path that can express the holdout split at
   all. Neither is full code-level enforcement across *every* future command that might read the
   dataset manifest — a future `evaluate-holdout` command is exactly the place holdout should be
   reachable, everything else should keep excluding it by construction, not convention.
-- No SQLite full entity list (`evolve`'s DB is deliberately scoped to candidate lineage/metrics/
-  LLM-call cost — dataset/star/injection state stays in the existing JSON manifest+cache), no
-  Streamlit dashboard, no FPR-gated/bootstrap-CI metrics yet.
+- No full spec SQLite entity list (`evolve`'s DB is deliberately scoped to candidate lineage/
+  metrics/LLM-call cost plus the Milestone 4 runs/generations/promotion_attempts tables —
+  dataset/star/injection state stays in the existing JSON manifest+cache).
 - **"Better than BLS" currently means "higher recall on weak+moderate cases within a runtime
   budget" — not "controls false positives," despite that being half of the project's own stated
   primary objective.** `recall_score` (the sole promotion metric) is computed only from the
@@ -427,10 +433,10 @@ See `RESEARCH_LOG.md` for the full entries and any anomalies observed.
   pass/fail gate (`per_star_timeout_seconds`, `max_candidate_runtime_seconds`), not a graded
   dimension either — a 2-second and a 590-second candidate score identically as long as both
   finish. Any "champion beat baseline" result from `evolve` today should be read narrowly as
-  "recovered more weak/moderate transits," not as "is a better detector" — FPR gating (Milestone
-  4) is what would close this gap. (FPR itself is computed relative to each candidate's own
-  demonstrated recovery floor, not as a raw existence check — see RESEARCH_LOG.md's "FPR
-  metric-definition bug found and fixed" entry.)
+  "recovered more weak/moderate transits," not as "is a better detector" — FPR is now computed and
+  displayed (Milestone 4), but gating promotion on it is still an open follow-up (see above). (FPR
+  itself is computed relative to each candidate's own demonstrated recovery floor, not as a raw
+  existence check — see RESEARCH_LOG.md's "FPR metric-definition bug found and fixed" entry.)
 - Sandbox security is subprocess-based, not container-based (per the spec's explicit Windows
   fallback allowance). What it does NOT cover: (1) no code-level network-egress blocking — a
   candidate could still make outbound network calls if it found an allowed-library code path that
@@ -465,16 +471,13 @@ See `RESEARCH_LOG.md` for the full entries and any anomalies observed.
 
 ## Next experiments
 
-Reordered 2026-08-21: **Milestone 4 moved up to be next**, ahead of `evaluate-holdout` (explicit
-user decision — no other change in scope or priority reasoning implied).
+Milestone 4 (Streamlit dashboard, expanded SQLite schema, FPR/bootstrap-CI metrics, Docker
+packaging) is complete as of 2026-08-21 — see "Current status" above. Remaining open items:
 
-1. **Milestone 4** — Streamlit dashboard, full SQLite entity list, and FPR-gated/bootstrap-CI
-   metrics, per the spec's own staging. The FPR-gating piece in particular closes a real, currently
-   disclosed gap (see Limitations above): `recall_score` today has no mechanism stopping a
-   candidate from gaming it by becoming more "trigger-happy" on the no-injection control case.
-   This is a substantial multi-part build — start with a fresh plan-mode session and a
-   `/plan-review` pass before implementing, per the project's usual workflow, rather than
-   continuing directly from a long prior session's context.
+1. **Wire FPR into promotion (gating, not just display)** — the piece of Milestone 4's own
+   motivation that's still undone (see Limitations above): `recall_score` today has no mechanism
+   stopping a candidate from gaming it by becoming more "trigger-happy" on the no-injection control
+   case. FPR is now computed and shown in the dashboard, but promotion still ignores it.
 2. `evaluate-holdout` — the explicit, user-triggered final comparison (baseline vs. best
    conventional optimizer vs. autonomous champion) against the sealed holdout split, per the
    spec's "Final holdout evaluation" section. Not automatic, not part of `evolve`.
