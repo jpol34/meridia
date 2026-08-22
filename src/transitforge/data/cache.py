@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import time
 from datetime import datetime
 from pathlib import Path
 
 from pydantic import BaseModel
+
+_LOCK_POLL_SECONDS = 0.05
+_LOCK_TIMEOUT_SECONDS = 30.0
 
 
 class CacheManifestEntry(BaseModel):
@@ -27,6 +33,7 @@ class CacheManifest:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.cache_dir / "manifest.json"
+        self._lock_path = self.cache_dir / "manifest.json.lock"
         self._entries: list[CacheManifestEntry] = self._load()
 
     def _load(self) -> list[CacheManifestEntry]:
@@ -45,6 +52,30 @@ class CacheManifest:
                 return entry
         return None
 
+    @contextlib.contextmanager
+    def _locked(self):
+        """Cross-process advisory lock via exclusive file creation, so concurrent
+        `add()` calls from separate `ProcessPoolExecutor` workers can't clobber each
+        other's read-modify-write of manifest.json."""
+        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+        fd = None
+        while fd is None:
+            try:
+                fd = os.open(self._lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"timed out waiting for cache manifest lock at {self._lock_path}"
+                    ) from exc
+                time.sleep(_LOCK_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            os.close(fd)
+            self._lock_path.unlink(missing_ok=True)
+
     def add(self, entry: CacheManifestEntry) -> None:
-        self._entries.append(entry)
-        self.save()
+        with self._locked():
+            self._entries = self._load()
+            self._entries.append(entry)
+            self.save()

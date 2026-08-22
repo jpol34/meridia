@@ -25,7 +25,12 @@ class AnthropicProvider:
             )
         self.model = model
         self.max_output_tokens = max_output_tokens
-        self._client = anthropic.Anthropic(api_key=api_key)
+        # SDK default is 2 retries with short backoff -- not enough to ride out a real network
+        # blip (an `evolve` run observed this kill the whole process 3 generations in on a single
+        # sustained APIConnectionError). The SDK already retries connection errors, timeouts, and
+        # 429/5xx with exponential backoff internally; raising this reuses that vetted logic
+        # instead of hand-rolling a second retry loop on top of it.
+        self._client = anthropic.Anthropic(api_key=api_key, max_retries=6)
 
     def generate(self, system: str, prompt: str) -> LLMResponse:
         response = self._client.messages.create(

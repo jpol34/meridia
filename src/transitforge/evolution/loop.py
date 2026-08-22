@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import threading
 import time as time_module
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -484,6 +485,7 @@ def stage3_rows_for_trusted_detector(
     seed: int,
     funnel_config: FunnelConfig,
     star_cache: _PreparedStarCache,
+    max_workers: int = 1,
 ) -> list[dict]:
     """Stage3-equivalent validation rows for a TRUSTED in-process detector (the BLS baseline at
     generation 0, or a hand-written reference like the TLS-like control).
@@ -498,13 +500,27 @@ def stage3_rows_for_trusted_detector(
         seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds))
     )
     val_dfs = []
-    for stage3_seed in stage3_seeds:
-        seed_val_df, _ = run_baseline_benchmark(
-            manifest, cache_dir, detector, stage3_seed, splits=(SplitName.VALIDATION,)
+    with contextlib.ExitStack() as stack:
+        # One pool reused across every stage3 seed, rather than paying ProcessPoolExecutor
+        # startup/teardown cost per seed.
+        pool = (
+            stack.enter_context(ProcessPoolExecutor(max_workers=max_workers))
+            if max_workers > 1
+            else None
         )
-        seed_val_df = seed_val_df.copy()
-        seed_val_df["seed"] = stage3_seed
-        val_dfs.append(seed_val_df[seed_val_df["case"] != "control"])
+        for stage3_seed in stage3_seeds:
+            seed_val_df, _ = run_baseline_benchmark(
+                manifest,
+                cache_dir,
+                detector,
+                stage3_seed,
+                splits=(SplitName.VALIDATION,),
+                max_workers=max_workers,
+                executor=pool,
+            )
+            seed_val_df = seed_val_df.copy()
+            seed_val_df["seed"] = stage3_seed
+            val_dfs.append(seed_val_df[seed_val_df["case"] != "control"])
     val_df = pd.concat(val_dfs, ignore_index=True)
     return val_df.to_dict(orient="records") + _baseline_control_rows(
         manifest, cache_dir, detector, seed, funnel_config.stage3_control_seeds, star_cache
@@ -520,6 +536,7 @@ def ensure_baseline_rows(
     star_cache: _PreparedStarCache,
     log: Callable[[str], None] | None = None,
     fresh_start: bool = False,
+    max_workers: int = 1,
 ) -> tuple[float | None, list[dict]]:
     """Get-or-compute the BLS baseline's dev score and stage3-equivalent validation rows,
     cached by the content-based cache_key. The cold path always computes BOTH the dev split and
@@ -543,11 +560,11 @@ def ensure_baseline_rows(
 
     _log("Benchmarking BLS baseline (generation 0 champion) ...")
     dev_df, _outcomes = run_baseline_benchmark(
-        manifest, cache_dir, BLSDetector(), seed, splits=(SplitName.DEV,)
+        manifest, cache_dir, BLSDetector(), seed, splits=(SplitName.DEV,), max_workers=max_workers
     )
     baseline_dev_score = recall_score_from_recall_by_case(recall_by_case(dev_df))
     baseline_val_rows = stage3_rows_for_trusted_detector(
-        BLSDetector(), manifest, cache_dir, seed, funnel_config, star_cache
+        BLSDetector(), manifest, cache_dir, seed, funnel_config, star_cache, max_workers=max_workers
     )
     val_score_for_cache = recall_score_from_recall_by_case(
         recall_by_case(pd.DataFrame(baseline_val_rows))
@@ -587,6 +604,7 @@ def run_reference_benchmark(
     funnel_config: FunnelConfig,
     selection_config: SelectionConfig,
     log: Callable[[str], None] | None = None,
+    max_workers: int = 1,
 ) -> ReferenceBenchmarkReport:
     """Score a TRUSTED hand-written reference detector under the exact stage3 protocol the BLS
     baseline gets, insert it into the behavioral archive with status='reference' (displayed,
@@ -612,7 +630,14 @@ def run_reference_benchmark(
     run_id = "reference-benchmark"
 
     _, baseline_val_rows = ensure_baseline_rows(
-        store, manifest, cache_dir, seed, funnel_config, star_cache, log=_log
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        star_cache,
+        log=_log,
+        max_workers=max_workers,
     )
     universe = item_universe_from_rows([baseline_val_rows])
     archive = Archive(store, scope_key, universe, selection_config, seed)
@@ -635,7 +660,7 @@ def run_reference_benchmark(
     if rows is None:
         _log(f"Benchmarking reference detector '{detector.name}' (stage3 protocol, in-process) ...")
         rows = stage3_rows_for_trusted_detector(
-            detector, manifest, cache_dir, seed, funnel_config, star_cache
+            detector, manifest, cache_dir, seed, funnel_config, star_cache, max_workers=max_workers
         )
         store.insert_reference_cache(
             ref_cache_key, manifest_hash, seed, funnel_config_hash, detector.name, rows

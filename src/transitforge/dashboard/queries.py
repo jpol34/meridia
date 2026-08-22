@@ -421,6 +421,50 @@ def load_recent_evaluation_events(
 
 _IN_FLIGHT_CANDIDATES_COLUMNS = ["id", "generation", "parent_id", "hypothesis", "created_at"]
 
+_REJECTED_CANDIDATES_COLUMNS = ["candidate_id", "generation", "status", "error"]
+
+
+def load_rejected_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
+    """Candidates that never reached a promotion attempt -- rejected mid-funnel
+    (status='rejected_at_stageN'), discarded before evaluation ever started
+    (status='llm_invalid_output'), or that passed the funnel but scored below the champion
+    and so never became a promotion challenger (status='stage1'/'stage2'/'stage3' with no
+    matching `promotion_attempts` row) -- with the most recent recorded error message, if any.
+    `candidate_metrics.error` is only populated for a crash-tolerant rejection that actually ran
+    (see evolution/loop.py), so `error` is None for e.g. `llm_invalid_output` or a non-challenger
+    pass. Still in-flight candidates (status='pending') are excluded -- see
+    `load_in_flight_candidates`."""
+    conn = _connect(db_path)
+    try:
+        if run_id is None:
+            run_id_row = conn.execute(
+                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+            run_id = run_id_row["run_id"] if run_id_row else None
+        if run_id is None:
+            return pd.DataFrame(columns=_REJECTED_CANDIDATES_COLUMNS)
+        rows = conn.execute(
+            """
+            SELECT c.id AS candidate_id, c.generation, c.status,
+                   (SELECT cm.error FROM candidate_metrics cm
+                    WHERE cm.candidate_id = c.id AND cm.error IS NOT NULL
+                    ORDER BY cm.id DESC LIMIT 1) AS error
+            FROM candidates c
+            WHERE c.run_id = ?
+              AND c.status != 'pending'
+              AND NOT EXISTS (
+                  SELECT 1 FROM promotion_attempts pa WHERE pa.candidate_id = c.id
+              )
+            ORDER BY c.generation, c.id
+            """,
+            (run_id,),
+        ).fetchall()
+        if not rows:
+            return pd.DataFrame(columns=_REJECTED_CANDIDATES_COLUMNS)
+        return pd.DataFrame([dict(r) for r in rows])
+    finally:
+        conn.close()
+
 
 def load_in_flight_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
     """Candidates currently mid-funnel-evaluation (status == 'pending') for a run, defaulting to
