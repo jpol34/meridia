@@ -130,6 +130,67 @@ def test_insert_metrics_stdout_stderr_default_to_null(store):
     assert row["stderr"] is None
 
 
+def test_insert_evaluation_event_round_trip(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_evaluation_event(
+        "run-1", 1, candidate_id, "tic1", "weak", 42, "stage3", "exact", 0.9, 1.5
+    )
+
+    row = store._conn.execute(
+        "SELECT * FROM evaluation_events WHERE candidate_id = ?", (candidate_id,)
+    ).fetchone()
+    assert row["run_id"] == "run-1"
+    assert row["generation"] == 1
+    assert row["tic_id"] == "tic1"
+    assert row["case_label"] == "weak"
+    assert row["seed"] == 42
+    assert row["stage"] == "stage3"
+    assert row["status"] == "exact"
+    assert row["score"] == pytest.approx(0.9)
+    assert row["elapsed_seconds"] == pytest.approx(1.5)
+
+
+def test_insert_evaluation_event_concurrent_writes_are_not_lost(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    n_threads = 16
+    errors = []
+
+    def _worker(i):
+        try:
+            store.insert_evaluation_event(
+                "run-1", 1, candidate_id, f"tic{i}", "weak", i, "stage3", "exact", 0.9, 1.0
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    count = store._conn.execute(
+        "SELECT COUNT(*) AS n FROM evaluation_events WHERE candidate_id = ?", (candidate_id,)
+    ).fetchone()
+    assert count["n"] == n_threads
+
+
+def test_prune_evaluation_events_none_is_a_noop(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_evaluation_event("run-1", 1, candidate_id, "tic1", "weak", 1, "stage3", "exact", 0.9, 1.0)
+
+    store.prune_evaluation_events(None)
+
+    count = store._conn.execute("SELECT COUNT(*) AS n FROM evaluation_events").fetchone()
+    assert count["n"] == 1
+
+
+def test_prune_evaluation_events_with_n_raises_not_implemented(store):
+    with pytest.raises(NotImplementedError):
+        store.prune_evaluation_events(3)
+
+
 def test_insert_and_finish_run_round_trip(store):
     store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
     row = store._conn.execute("SELECT * FROM runs WHERE run_id = ?", ("run1",)).fetchone()

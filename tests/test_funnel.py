@@ -561,6 +561,14 @@ def test_run_funnel_signature_has_no_holdout_parameter():
     assert not any("holdout" in name.lower() for name in params)
 
 
+def test_run_funnel_signature_on_evaluation_defaults_to_none():
+    import inspect
+
+    params = inspect.signature(run_funnel).parameters
+    assert "on_evaluation" in params
+    assert params["on_evaluation"].default is None
+
+
 def test_stage_runtimes_are_per_stage_not_cumulative(monkeypatch, make_synthetic_light_curve):
     """Each stage's persisted runtime must be that stage's own elapsed time, not a running total
     across stages -- stage3's runtime must not include stage1+stage2 time."""
@@ -582,3 +590,55 @@ def test_stage_runtimes_are_per_stage_not_cumulative(monkeypatch, make_synthetic
     # stage3: 2 stars x (3 injected cases x 2 seeds + 8 control realizations) x 0.01s = 0.28s
     # -- NOT stage1+stage2+stage3 summed
     assert result.stage_runtimes["stage3"] == pytest.approx(0.28)
+
+
+def test_on_evaluation_emits_one_event_per_work_item(monkeypatch, make_synthetic_light_curve):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    events = []
+    manifest = _manifest(["d1", "d2"], ["v1"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
+        FunnelConfig(stage1_n_dev_stars=1, stage3_injection_seeds=1, stage3_control_seeds=1),
+        300.0, champion_recall_score=0.5, on_evaluation=events.append,
+    )
+
+    assert result.stage_reached == "stage3"
+    # stage1: 1 star x 3 cases = 3; stage2: 2 stars x 3 cases = 6;
+    # stage3: 1 star x (3 injected cases x 1 seed + 1 control realization) = 4
+    assert len(events) == 3 + 6 + 4
+    assert all(e.stage in ("stage1", "stage2", "stage3") for e in events)
+    stage_counts = {}
+    for e in events:
+        stage_counts[e.stage] = stage_counts.get(e.stage, 0) + 1
+    assert stage_counts == {"stage1": 3, "stage2": 6, "stage3": 4}
+    # every injected-case event under the always-correct fake sandbox recovers exactly
+    assert all(e.status == "exact" for e in events if e.case != "control")
+
+
+def test_on_evaluation_emits_crashed_status_on_crash_path(monkeypatch, make_synthetic_light_curve):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_crash)
+
+    events = []
+    manifest = _manifest(["d1", "d2"], ["v1"])
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=1),
+        300.0, champion_recall_score=None, on_evaluation=events.append,
+    )
+
+    assert len(events) >= 1
+    assert all(e.status == "crashed" for e in events)
+
+
+def test_on_evaluation_defaults_to_none_and_run_funnel_still_works(monkeypatch, make_synthetic_light_curve):
+    """Backward-compatible default -- every existing `run_funnel(...)` call in this test suite
+    doesn't pass `on_evaluation` and must keep working unchanged."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1"], ["v1"])
+    result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=1), 300.0, champion_recall_score=0.5)
+
+    assert result.stage_reached == "stage3"

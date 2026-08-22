@@ -172,6 +172,30 @@ CREATE TABLE IF NOT EXISTS reference_cache (
     val_raw_rows TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- Structured per-evaluation event stream (funnel.py::EvaluationEvent): one row per (star, case,
+-- seed) work item a candidate's stage1/2/3 funnel run produces, emitted live via `run_funnel`'s
+-- `on_evaluation` callback -- unlike `candidate_metrics` (one row per STAGE, written once the
+-- whole stage finishes), this gives the dashboard visibility into a candidate mid-evaluation.
+-- Retained PERMANENTLY by explicit design decision: this data has standalone
+-- historical/educational value beyond live monitoring, so nothing here is pruned automatically
+-- (see EvolutionStore.prune_evaluation_events -- defined but never called).
+CREATE TABLE IF NOT EXISTS evaluation_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    candidate_id INTEGER NOT NULL,
+    tic_id TEXT NOT NULL,
+    case_label TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    status TEXT,
+    score REAL,
+    elapsed_seconds REAL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (candidate_id) REFERENCES candidates (id)
+);
+CREATE INDEX IF NOT EXISTS idx_evaluation_events_run_id ON evaluation_events (run_id, id);
 """
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
@@ -501,6 +525,43 @@ class EvolutionStore:
                 ),
             )
             self._conn.commit()
+
+    def insert_evaluation_event(
+        self,
+        run_id: str,
+        generation: int,
+        candidate_id: int,
+        tic_id: str,
+        case_label: str,
+        seed: int,
+        stage: str,
+        status: str | None,
+        score: float | None,
+        elapsed_seconds: float,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO evaluation_events "
+                "(run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score, "
+                " elapsed_seconds, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score,
+                 elapsed_seconds, datetime.now().isoformat()),
+            )
+            self._conn.commit()
+
+    def prune_evaluation_events(self, keep_last_n_runs: int | None = None) -> None:
+        """Defined-but-unwired retention seam for `evaluation_events` -- per explicit user
+        decision, this data is retained permanently for now (standalone historical/educational
+        value, not just an operational nice-to-have to bound), so nothing calls this yet: not
+        `run_evolution()`, not the CLI, not a schedule. `keep_last_n_runs=None` is the only
+        behavior exercised/tested in this PR (a no-op); any other value raises explicitly rather
+        than silently no-op'ing in a way that could be mistaken for working retention. Future
+        retention policy fills in the delete logic here without touching call sites, schema, or
+        the dashboard."""
+        if keep_last_n_runs is None:
+            return
+        raise NotImplementedError("evaluation_events retention policy is not implemented yet")
 
     def get_recent_candidates(self, n: int) -> list[dict]:
         with self._lock:

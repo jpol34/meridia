@@ -766,3 +766,44 @@ def test_fresh_start_flag_forces_baseline_recompute_and_ignores_champion(monkeyp
     )
     assert call_counter["n"] > calls_after_first  # baseline recomputed despite a matching cache entry
     assert second.champion_history[0].champion_candidate_id is None  # resume bypassed
+
+
+def test_run_funnel_called_with_on_evaluation_and_it_writes_to_store(monkeypatch, store):
+    """`_evaluate_one_candidate` must pass a non-None `on_evaluation` to `run_funnel`, and
+    invoking that callback must result in a persisted `evaluation_events` row (via
+    `store.insert_evaluation_event`) -- the loop.py <-> funnel.py wiring for PR2's live event
+    stream."""
+    from transitforge.evolution.funnel import EvaluationEvent
+
+    _patch_baseline(monkeypatch)
+    captured_kwargs = {}
+
+    def fake_run_funnel(source_code, manifest, cache_dir, seed, funnel_config, max_runtime, champion_dev_score, **kw):
+        captured_kwargs.update(kw)
+        on_evaluation = kw.get("on_evaluation")
+        assert on_evaluation is not None
+        on_evaluation(
+            EvaluationEvent(
+                tic_id="v0", case="weak", seed=1, stage="stage3", status="exact",
+                score=0.9, elapsed_seconds=0.1, timestamp="2026-01-01T00:00:00",
+            )
+        )
+        return _passing_funnel_result(0.5, all_recovered=True)
+
+    monkeypatch.setattr(loop_module, "run_funnel", fake_run_funnel)
+
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    funnel_config = FunnelConfig(min_champion_margin=0.0625)
+    run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+
+    assert captured_kwargs.get("on_evaluation") is not None
+    row = store._conn.execute("SELECT * FROM evaluation_events").fetchone()
+    assert row is not None
+    assert row["tic_id"] == "v0"
+    assert row["case_label"] == "weak"
+    assert row["stage"] == "stage3"
+    assert row["status"] == "exact"
+    assert row["score"] == pytest.approx(0.9)

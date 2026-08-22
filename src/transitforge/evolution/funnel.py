@@ -3,7 +3,9 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 import pandas as pd
 import yaml
@@ -164,6 +166,33 @@ class StageOutcome:
     crash_stderr: str | None = None
 
 
+@dataclass
+class EvaluationEvent:
+    """One (star, case, seed) evaluation's outcome, emitted live as `_eval_one` produces it --
+    PR2's structured per-evaluation event stream, distinct from `_log`'s human-readable
+    candidate-level narration (see `run_funnel`'s `on_evaluation` param).
+
+    `run_id`/`generation`/`candidate_id` default to empty/zero here because `run_funnel` (and
+    everything it calls, including `_eval_one`) has no candidate identity to attach -- it only
+    ever sees `candidate_source` as raw text. The consuming closure built in
+    `loop.py::_evaluate_one_candidate` (`_on_evaluation`) already closes over the real
+    `run_id`/`generation`/`candidate_id` for the candidate it's evaluating and supplies those to
+    `store.insert_evaluation_event(...)` directly, ignoring these placeholders -- candidate_id at
+    that point is always a real int (evaluations only happen for an already-inserted candidate;
+    `store.insert_candidate(...)` runs before `run_funnel(...)` in that same function)."""
+    tic_id: str
+    case: str
+    seed: int
+    stage: str  # "stage1" | "stage2" | "stage3"
+    status: str | None  # classify_recovery's values, plus "crashed"; None for a control evaluation
+    score: float | None
+    elapsed_seconds: float
+    timestamp: str  # ISO, set at emission
+    run_id: str = ""
+    generation: int = 0
+    candidate_id: int = 0
+
+
 def _run_stage(
     candidate_source: str,
     star_entries: list,
@@ -177,6 +206,8 @@ def _run_stage(
     max_concurrent_evaluations: int = 1,
     seeds: tuple[int, ...] | None = None,
     control_seeds: tuple[int, ...] | None = None,
+    stage_name: str = "",
+    on_evaluation: Callable[[EvaluationEvent], None] | None = None,
 ) -> StageOutcome:
     """Returns a `StageOutcome`. A star that can't even be downloaded/cleaned is skipped (infra
     failure, same isolation philosophy as evaluation/baseline_benchmark.py). `crash_error` carries
@@ -233,7 +264,13 @@ def _run_stage(
     instead of `seeds`, with the FIRST entry evaluated as the identity (real curve) and every
     later entry as a block-scrambled realization (evaluation/controls.py) -- the F(q) threshold's
     control-score sample. Cleaning is seed-independent, so control evaluations always prepare the
-    star under the ambient `seed` rather than paying a redundant clean per control seed."""
+    star under the ambient `seed` rather than paying a redundant clean per control seed.
+
+    `stage_name`/`on_evaluation`: when `on_evaluation` is given, `_eval_one` emits one
+    `EvaluationEvent` (tagged with `stage_name`) per work item, right after that item's sandbox
+    invocation returns -- both the crash and success paths emit (a crash emits status="crashed",
+    never a skipped event). Structured, per-evaluation channel distinct from `_run_stage`'s own
+    return value/the crash-tracking above; see `EvaluationEvent`."""
     stage_seeds = seeds if seeds is not None else (seed,)
     work_items = [
         (entry, case, sd)
@@ -265,6 +302,27 @@ def _run_stage(
         sandbox_result = run_candidate_in_sandbox(
             candidate_source, time_arr, case_flux, flux_err, timeout_seconds=funnel_config.per_star_timeout_seconds
         )
+
+        if on_evaluation is not None:
+            if sandbox_result.error is not None:
+                event_status, event_score = "crashed", None
+            else:
+                event_top = sandbox_result.detection_result.candidates[0] if sandbox_result.detection_result.candidates else None
+                if true_period is None:
+                    event_status = None
+                elif event_top is None:
+                    event_status = RecoveryStatus.NOT_RECOVERED.value
+                else:
+                    event_status = classify_recovery(true_period, event_top.period_days).value
+                event_score = event_top.score if event_top else None
+            on_evaluation(
+                EvaluationEvent(
+                    tic_id=entry.tic_id, case=case.label, seed=sd, stage=stage_name,
+                    status=event_status, score=event_score, elapsed_seconds=sandbox_result.elapsed_seconds,
+                    timestamp=datetime.now().isoformat(),
+                )
+            )
+
         return entry, case, sd, true_period, sandbox_result
 
     rows: list[dict] = []
@@ -386,6 +444,7 @@ def run_funnel(
     champion_recall_score: float | None,
     star_cache: "_PreparedStarCache | None" = None,
     max_concurrent_evaluations: int = 1,
+    on_evaluation: Callable[[EvaluationEvent], None] | None = None,
 ) -> CandidateFunnelResult:
     """Stage 0-3 staged funnel. Only ever reads `manifest.stars_in_split(SplitName.DEV)` /
     `(SplitName.VALIDATION)` -- no parameter here accepts or can express SplitName.HOLDOUT, so
@@ -395,7 +454,11 @@ def run_funnel(
 
     `star_cache`: pass a shared `_PreparedStarCache` (see evolution/loop.py) so repeated candidates
     across a generation/run reuse cleaned star data. Defaults to a fresh, single-use cache when
-    omitted (e.g. in tests/one-off calls) -- functionally identical to no caching at all."""
+    omitted (e.g. in tests/one-off calls) -- functionally identical to no caching at all.
+
+    `on_evaluation`: optional callback invoked once per (star, case, seed) work item, right after
+    its sandbox invocation returns -- see `EvaluationEvent`. Passed through unchanged to every
+    `_run_stage` call below, each supplying its own stage name."""
     violations = validate_candidate_source(candidate_source)
     if violations:
         return CandidateFunnelResult("stage0", False, {}, None, "; ".join(violations), False, violations)
@@ -418,6 +481,7 @@ def run_funnel(
     stage1_outcome = _run_stage(
         candidate_source, stage1_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
         star_cache, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
+        stage_name="stage1", on_evaluation=on_evaluation,
     )
     cumulative_seconds += stage1_outcome.elapsed_seconds_added
     stage_runtimes["stage1"] = stage1_outcome.elapsed_seconds_added
@@ -432,6 +496,7 @@ def run_funnel(
     stage2_outcome = _run_stage(
         candidate_source, dev_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
         star_cache, crash_tolerant=True, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
+        stage_name="stage2", on_evaluation=on_evaluation,
     )
     stage2_rows = stage2_outcome.rows
     cumulative_seconds += stage2_outcome.elapsed_seconds_added
@@ -456,7 +521,7 @@ def run_funnel(
     stage3_outcome = _run_stage(
         candidate_source, validation_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
         star_cache, crash_tolerant=True, max_concurrent_evaluations=max_concurrent_evaluations, seeds=stage3_seeds,
-        control_seeds=stage3_control_seeds,
+        control_seeds=stage3_control_seeds, stage_name="stage3", on_evaluation=on_evaluation,
     )
     stage3_rows = stage3_outcome.rows
     cumulative_seconds += stage3_outcome.elapsed_seconds_added
