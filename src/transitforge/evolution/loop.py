@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
 import threading
 import time as time_module
 import uuid
@@ -48,10 +49,10 @@ from transitforge.evolution.statistics import (
 )
 from transitforge.evolution.store import EvolutionStore
 from transitforge.llm.prompts import (
+    _REPAIR_SUFFIX,
     SYSTEM_PROMPT,
     build_generation_prompt,
     build_program_block,
-    build_repair_prompt,
     extract_hypothesis_and_code,
 )
 from transitforge.llm.provider import LLMProvider, estimate_cost_usd
@@ -61,6 +62,51 @@ BASELINE_SOURCE_DESCRIPTION = (
     "src/transitforge/detectors/baseline/bls.py"
 )
 
+_RUN_LOCK_POLL_SECONDS = 0.05
+# Short on purpose, unlike cache.py's manifest lock -- this lock is held for a WHOLE run
+# (potentially hours), so a second invocation racing the same run_id should fail fast rather than
+# block. The timeout only bridges a genuinely transient race at startup.
+_RUN_LOCK_ACQUIRE_TIMEOUT_SECONDS = 2.0
+
+
+class ResumeTargetNotFoundError(RuntimeError):
+    """Raised when `resume=True` but no unfinished prior run matches
+    (manifest_hash, seed, funnel_config_hash) -- either no run exists in scope at all, or the
+    most recent one in scope already finished normally."""
+
+
+class RunAlreadyInProgressError(RuntimeError):
+    """Raised when `run_evolution` can't acquire the lock for `run_id` -- another invocation
+    (a still-running original process, or a racing concurrent resume) already holds it."""
+
+
+@contextlib.contextmanager
+def _run_lock(cache_dir: Path, run_id: str):
+    """Cross-process advisory lock (same `O_CREAT | O_EXCL` pattern as
+    `data/cache.py::CacheManifest._locked`) preventing two `run_evolution` invocations from
+    racing on the same `run_id`. Fresh runs get a new `uuid4()` `run_id` per invocation, which
+    made this practically impossible before resume was added -- resume deliberately reuses
+    `run_id`, and `generations` has no uniqueness constraint on `(run_id, generation)`, so two
+    concurrent invocations against the same `run_id` could otherwise both compute the same
+    `start_generation` and insert conflicting rows."""
+    lock_path = Path(cache_dir) / f"run_{run_id}.lock"
+    deadline = time_module.monotonic() + _RUN_LOCK_ACQUIRE_TIMEOUT_SECONDS
+    fd = None
+    while fd is None:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError as exc:
+            if time_module.monotonic() >= deadline:
+                raise RunAlreadyInProgressError(
+                    f"run {run_id} already in progress (lock held at {lock_path})"
+                ) from exc
+            time_module.sleep(_RUN_LOCK_POLL_SECONDS)
+    try:
+        yield
+    finally:
+        os.close(fd)
+        lock_path.unlink(missing_ok=True)
+
 
 def _hash_source(source_code: str) -> str:
     """Exact-match (not fuzzy) fingerprint for duplicate-candidate detection -- whitespace at the
@@ -68,6 +114,12 @@ def _hash_source(source_code: str) -> str:
     similarity notion would need its own tuning and risks misclassifying genuinely different
     candidates as duplicates."""
     return hashlib.sha256(source_code.strip().encode("utf-8")).hexdigest()
+
+
+def _joined(messages: list[dict[str, str]]) -> str:
+    """Flattens a conversation into one string for the budget tracker's length-based worst-case
+    cost estimate -- it only needs "roughly how much text," not the real wire format."""
+    return "\n".join(m["content"] for m in messages)
 
 
 def _hash_manifest(manifest: DatasetManifest) -> str:
@@ -223,24 +275,26 @@ def _evaluate_one_candidate(
         parent_block, inspiration_block, archive_digest, budget_summary, diverge=diverge
     )
 
-    # Attempt 0 is the real generation prompt; attempts 1..max_repair_attempts are independent
-    # repair retries (each built fresh from the original `prompt`, not chained) when the previous
-    # response didn't parse. `max_repair_attempts` is a tunable dial (configs/budgets.yaml).
+    # Attempt 0 is the real generation prompt; attempts 1..max_repair_attempts continue the SAME
+    # conversation (the model's own malformed reply plus a short reformat instruction) rather than
+    # resending the whole original prompt from scratch. `max_repair_attempts` is a tunable dial
+    # (configs/budgets.yaml).
     parsed = None
     stop_reason: str | None = None
     last_response_text: str | None = None
-    for attempt in range(1 + budgets.llm_max_repair_attempts):
-        attempt_prompt = prompt if attempt == 0 else build_repair_prompt(prompt)
+    messages: list[dict[str, str]] = [{"role": "user", "content": prompt}]
+    for _attempt in range(1 + budgets.llm_max_repair_attempts):
+        joined = _joined(messages)
 
-        violation = tracker.check_before_llm_call(gen, llm_provider.model, attempt_prompt)
+        violation = tracker.check_before_llm_call(gen, llm_provider.model, joined)
         if violation:
             stop_reason = violation.reason
             break
 
         try:
-            response = llm_provider.generate(SYSTEM_PROMPT, attempt_prompt)
+            response = llm_provider.generate(SYSTEM_PROMPT, messages)
         finally:
-            tracker.release_reservation(gen, llm_provider.model, attempt_prompt)
+            tracker.release_reservation(gen, llm_provider.model, joined)
 
         cost = estimate_cost_usd(
             response.model, response.input_tokens, response.output_tokens, pricing
@@ -253,6 +307,9 @@ def _evaluate_one_candidate(
         parsed = extract_hypothesis_and_code(response.text)
         if parsed is not None:
             break
+
+        messages.append({"role": "assistant", "content": response.text})
+        messages.append({"role": "user", "content": _REPAIR_SUFFIX})
 
     if stop_reason:
         return _CandidateEvalResult(None, False, None, None, None, None, None, stop_reason)
@@ -717,6 +774,96 @@ def run_evolution(
     selection_config: SelectionConfig | None = None,
     on_progress: Callable[[str], None] | None = None,
     fresh_start: bool = False,
+    resume: bool = False,
+) -> EvolutionSummary:
+    """Thin wrapper around `_run_evolution_locked`: resolves the `run_id` (a fresh `uuid4()`, or
+    -- under `resume=True` -- the most recent UNFINISHED prior run whose (manifest_hash, seed,
+    funnel_config_hash) identity matches, via `EvolutionStore.get_last_completed_generation`),
+    then holds the run's advisory lock (`_run_lock`) for the whole invocation so a second
+    concurrent invocation against the same `run_id` fails fast instead of racing.
+
+    Raises `ResumeTargetNotFoundError` if `resume=True` but no unfinished matching run exists
+    (never started, or the most recent match already finished normally) -- callers must not
+    silently fall through to a fresh run on a scope mismatch. Raises `RunAlreadyInProgressError`
+    if another invocation already holds the target `run_id`'s lock."""
+    if resume and fresh_start:
+        raise ValueError("resume and fresh_start are mutually exclusive")
+
+    manifest_hash = _hash_manifest(manifest)
+    funnel_config_hash = _hash_funnel_config(funnel_config)
+
+    if resume:
+        resume_target = store.get_last_completed_generation(manifest_hash, seed, funnel_config_hash)
+        if resume_target is None:
+            raise ResumeTargetNotFoundError(
+                "--resume: no unfinished prior run found for this manifest/seed/funnel-config "
+                "scope -- nothing to resume"
+            )
+        run_id, start_generation = resume_target
+        if on_progress:
+            on_progress(f"Resuming run {run_id} from generation {start_generation}")
+    else:
+        # Identifies this specific invocation for budget scoping only -- generation numbers
+        # restart at 1 every fresh invocation, but the DB persists across invocations that share
+        # a cache dir (dedup and lineage want that continuity), so without a run_id,
+        # max_llm_calls_per_generation would incorrectly inherit an earlier invocation's
+        # already-spent generation-1 call count. See EvolutionStore.total_llm_calls_this_generation.
+        run_id = uuid.uuid4().hex
+        start_generation = 0
+        store.insert_run(
+            run_id,
+            datetime.now().isoformat(),
+            generations,
+            population,
+            llm_provider.model,
+            manifest.dataset_name,
+            seed,
+            manifest_hash,
+            funnel_config_hash,
+        )
+
+    with _run_lock(cache_dir, run_id):
+        return _run_evolution_locked(
+            generations=generations,
+            population=population,
+            manifest=manifest,
+            cache_dir=cache_dir,
+            seed=seed,
+            llm_provider=llm_provider,
+            store=store,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=pricing,
+            selection_config=selection_config,
+            on_progress=on_progress,
+            fresh_start=fresh_start,
+            resume=resume,
+            run_id=run_id,
+            start_generation=start_generation,
+            manifest_hash=manifest_hash,
+            funnel_config_hash=funnel_config_hash,
+        )
+
+
+def _run_evolution_locked(
+    generations: int,
+    population: int,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    llm_provider: LLMProvider,
+    store: EvolutionStore,
+    budgets: Budgets,
+    funnel_config: FunnelConfig,
+    pricing: dict,
+    selection_config: SelectionConfig | None,
+    on_progress: Callable[[str], None] | None,
+    fresh_start: bool,
+    resume: bool,
+    run_id: str,
+    start_generation: int,
+    manifest_hash: str,
+    funnel_config_hash: str,
 ) -> EvolutionSummary:
     """Archive-driven selection (see evolution/archive.py): every stage3-passing candidate joins
     a behavioral-signature-clustered archive seeded with the BLS baseline, each generation's
@@ -741,11 +888,15 @@ def run_evolution(
     tie-breaking is total-ordered. Replaying stored responses through a fake provider must
     reproduce identical archive states, promotion decisions, and parent samples.
 
-    Baseline/resume behavior is unchanged from before: gen 0 resumes a prior promoted champion
-    or benchmarks/loads the BLS baseline, scoped by content hashes of manifest/seed/funnel
-    config. New here: the baseline's control rows are produced under the same
-    control-realization protocol as candidates (_baseline_control_rows), or its F(q) threshold
-    would not be comparable."""
+    Baseline/resume behavior: the anchor generation (`start_generation` -- 0 for a fresh run, or
+    the resumed run's last-completed generation) resumes a prior promoted champion or
+    benchmarks/loads the BLS baseline, scoped by content hashes of manifest/seed/funnel config.
+    Under `resume=True`, champion state comes from `get_champion_state_as_of(run_id,
+    start_generation)` -- scoped to THIS run_id only, not `get_resumable_champion`'s cross-run_id
+    walk, which could otherwise pick a different run's later champion -- and the anchor's
+    `generations` row is NOT re-inserted (it already exists from before the crash). The baseline's
+    control rows are produced under the same control-realization protocol as candidates
+    (_baseline_control_rows), or its F(q) threshold would not be comparable."""
 
     log_lock = threading.Lock()
 
@@ -754,25 +905,6 @@ def run_evolution(
             with log_lock:
                 on_progress(msg)
 
-    # Identifies this specific invocation for budget scoping only -- generation numbers restart
-    # at 1 every invocation, but the DB persists across invocations that share a cache dir (dedup
-    # and lineage want that continuity), so without a run_id, max_llm_calls_per_generation would
-    # incorrectly inherit an earlier invocation's already-spent generation-1 call count. See
-    # EvolutionStore.total_llm_calls_this_generation.
-    run_id = uuid.uuid4().hex
-    manifest_hash = _hash_manifest(manifest)
-    funnel_config_hash = _hash_funnel_config(funnel_config)
-    store.insert_run(
-        run_id,
-        datetime.now().isoformat(),
-        generations,
-        population,
-        llm_provider.model,
-        manifest.dataset_name,
-        seed,
-        manifest_hash,
-        funnel_config_hash,
-    )
     tracker = BudgetTracker(budgets, store, pricing, run_id)
     # Seeded from the store, not just this process's memory, so an exact-duplicate proposal is
     # caught even against candidates persisted by an earlier `evolve` run sharing this DB file.
@@ -822,11 +954,14 @@ def run_evolution(
     champion_candidate_id: int | None = None
     champion_dev_score = baseline_dev_score
 
-    resumed = (
-        None
-        if fresh_start
-        else store.get_resumable_champion(manifest_hash, seed, funnel_config_hash)
-    )
+    if resume:
+        resumed = store.get_champion_state_as_of(run_id, start_generation)
+    else:
+        resumed = (
+            None
+            if fresh_start
+            else store.get_resumable_champion(manifest_hash, seed, funnel_config_hash)
+        )
     if resumed is not None and resumed["val_raw_rows"] is not None:
         resumed_scored = archive.score(resumed["val_raw_rows"])
         if resumed_scored.fitness is not None:
@@ -845,23 +980,28 @@ def run_evolution(
 
     history = [
         GenerationRecord(
-            0, champion_candidate_id, champion_score, champion_candidate_id is not None, 0
+            start_generation,
+            champion_candidate_id,
+            champion_score,
+            champion_candidate_id is not None,
+            0,
         )
     ]
-    store.insert_generation(
-        run_id,
-        0,
-        champion_candidate_id,
-        champion_score,
-        false_positive_rate(champion_val_rows),
-        champion_candidate_id is not None,
-        0,
-        champion_val_rows,
-        champion_dev_score,
-    )
+    if not resume:
+        store.insert_generation(
+            run_id,
+            start_generation,
+            champion_candidate_id,
+            champion_score,
+            false_positive_rate(champion_val_rows),
+            champion_candidate_id is not None,
+            0,
+            champion_val_rows,
+            champion_dev_score,
+        )
     stop_reason: str | None = None
 
-    for gen in range(1, generations + 1):
+    for gen in range(start_generation + 1, start_generation + 1 + generations):
         _log(
             f"Generation {gen}/{generations} starting (champion F={champion_fitness:.3f}, "
             f"T={archive.temperature(gen):.3f}, {len(archive.sampleable())} archive cluster(s)) ..."
@@ -1055,10 +1195,11 @@ def run_evolution(
 
     total_cost_usd = store.total_cost_usd()
     total_llm_calls = store.total_llm_calls()
+    generations_run = start_generation + len(history) - 1
     store.finish_run(
         run_id,
         datetime.now().isoformat(),
-        len(history) - 1,
+        generations_run,
         total_cost_usd,
         total_llm_calls,
         stop_reason,
@@ -1066,7 +1207,7 @@ def run_evolution(
     )
 
     return EvolutionSummary(
-        generations_run=len(history) - 1,
+        generations_run=generations_run,
         champion_history=history,
         total_cost_usd=total_cost_usd,
         total_llm_calls=total_llm_calls,

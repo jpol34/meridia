@@ -171,7 +171,3 @@ def extract_hypothesis_and_code(text: str) -> tuple[str, str] | None:
         return None
 
     return hypothesis, source_code
-
-
-def build_repair_prompt(original_prompt: str) -> str:
-    return original_prompt + _REPAIR_SUFFIX

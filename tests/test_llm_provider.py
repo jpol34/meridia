@@ -19,7 +19,7 @@ class FakeLLMProvider:
         self._responses = responses or []
         self._calls = 0
 
-    def generate(self, system: str, prompt: str) -> LLMResponse:
+    def generate(self, system: str, messages: list[dict[str, str]]) -> LLMResponse:
         text = self._responses[self._calls] if self._calls < len(self._responses) else ""
         self._calls += 1
         return LLMResponse(text=text, input_tokens=100, output_tokens=50, model=self.model)
@@ -28,7 +28,7 @@ class FakeLLMProvider:
 def test_fake_provider_satisfies_protocol():
     provider = FakeLLMProvider(["hello"])
     assert isinstance(provider, LLMProvider)
-    response = provider.generate("system", "prompt")
+    response = provider.generate("system", [{"role": "user", "content": "prompt"}])
     assert response.text == "hello"
 
 

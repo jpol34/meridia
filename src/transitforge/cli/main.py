@@ -32,7 +32,11 @@ from transitforge.evaluation.recovery import classify_recovery
 from transitforge.evolution.archive import SelectionConfig, load_selection_config
 from transitforge.evolution.budgets import load_budgets
 from transitforge.evolution.funnel import load_funnel_config
-from transitforge.evolution.loop import run_evolution
+from transitforge.evolution.loop import (
+    ResumeTargetNotFoundError,
+    RunAlreadyInProgressError,
+    run_evolution,
+)
 from transitforge.evolution.store import EvolutionStore
 from transitforge.injection.inject import InjectionParams, inject_transit
 from transitforge.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
@@ -283,10 +287,24 @@ def evolve(
             "and recompute it, exactly like every invocation did before this flag existed."
         ),
     ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        help=(
+            "Continue the most recent unfinished `evolve` run (same manifest/seed/funnel-config "
+            "scope) under its ORIGINAL run_id and generation counter, instead of starting a new "
+            "run. `generations` still means 'how many to run this invocation' -- under --resume "
+            "that's how many MORE beyond the run's last completed generation. Fails with a clear "
+            "error (not a silent fresh run) if no matching unfinished run exists, or if it "
+            "conflicts with --fresh-start."
+        ),
+    ),
 ) -> None:
     """Run the autonomous LLM research loop: propose detector variants, sandbox-execute them,
     benchmark through the staged funnel, and select each generation's champion. Never touches
     the holdout split. Makes real, billed calls to the Anthropic API."""
+    if resume and fresh_start:
+        raise typer.BadParameter("--resume and --fresh-start are mutually exclusive")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     budgets = load_budgets(budgets_config)
@@ -310,26 +328,42 @@ def evolve(
     store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
     store.init_schema()
 
-    typer.echo(
-        f"Starting evolve: generations={generations} population={population} "
-        f"model={model} dataset='{manifest.dataset_name}'"
-    )
+    if resume:
+        typer.echo(
+            f"Resuming evolve: up to {generations} more generation(s) "
+            f"population={population} model={model} dataset='{manifest.dataset_name}'"
+        )
+    else:
+        typer.echo(
+            f"Starting evolve: generations={generations} population={population} "
+            f"model={model} dataset='{manifest.dataset_name}'"
+        )
 
-    summary = run_evolution(
-        generations,
-        population,
-        manifest,
-        cache_dir,
-        seed,
-        llm_provider,
-        store,
-        budgets,
-        funnel_config,
-        pricing,
-        selection_config=selection_config,
-        on_progress=lambda msg: typer.echo(msg),
-        fresh_start=fresh_start,
-    )
+    try:
+        summary = run_evolution(
+            generations,
+            population,
+            manifest,
+            cache_dir,
+            seed,
+            llm_provider,
+            store,
+            budgets,
+            funnel_config,
+            pricing,
+            selection_config=selection_config,
+            on_progress=lambda msg: typer.echo(msg),
+            fresh_start=fresh_start,
+            resume=resume,
+        )
+    except ResumeTargetNotFoundError as exc:
+        store.close()
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    except RunAlreadyInProgressError as exc:
+        store.close()
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
     store.close()
 
     typer.echo("\nChampion history:")

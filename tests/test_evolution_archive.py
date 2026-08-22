@@ -305,7 +305,7 @@ class _ScriptedLLMProvider:
         self.calls = 0
         self._lock = threading.Lock()
 
-    def generate(self, system, prompt):
+    def generate(self, system, messages):
         with self._lock:
             self.calls += 1
             n = self.calls

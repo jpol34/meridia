@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -54,7 +55,7 @@ class FakeLLMProvider:
         self.calls = 0
         self._lock = threading.Lock()
 
-    def generate(self, system, prompt):
+    def generate(self, system, messages):
         with self._lock:
             self.calls += 1
             n = self.calls
@@ -71,9 +72,33 @@ class AlwaysUnparseableLLMProvider:
         self.calls = 0
         self._lock = threading.Lock()
 
-    def generate(self, system, prompt):
+    def generate(self, system, messages):
         with self._lock:
             self.calls += 1
+        return LLMResponse(
+            text="not the expected format at all",
+            input_tokens=10,
+            output_tokens=10,
+            model=self.model,
+        )
+
+
+class _MessageRecordingLLMProvider:
+    """Always unparseable, but records every `messages` argument it receives so repair-retry
+    tests can assert the conversation is built incrementally (multi-turn), not reconstructed as a
+    single-turn prompt each attempt."""
+
+    model = "fake-model"
+
+    def __init__(self):
+        self.calls = 0
+        self.received_messages = []
+        self._lock = threading.Lock()
+
+    def generate(self, system, messages):
+        with self._lock:
+            self.calls += 1
+        self.received_messages.append(list(messages))
         return LLMResponse(
             text="not the expected format at all",
             input_tokens=10,
@@ -504,6 +529,45 @@ def test_unparseable_response_persists_raw_text_for_diagnosis(monkeypatch, store
     assert row["raw_response_text"] == "not the expected format at all"
 
 
+def test_repair_retries_continue_the_conversation_instead_of_resending_the_prompt(
+    monkeypatch, store
+):
+    """A repair retry should extend the same conversation (original prompt, the model's own
+    malformed reply, then a short reformat instruction) rather than resending a reconstructed
+    whole prompt as a fresh single-turn message."""
+    _patch_baseline(monkeypatch)
+    provider = _MessageRecordingLLMProvider()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, llm_max_repair_attempts=1
+    )
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    assert len(provider.received_messages) == 2
+    first_call_messages = provider.received_messages[0]
+    second_call_messages = provider.received_messages[1]
+    assert len(first_call_messages) == 1
+    assert first_call_messages[0]["role"] == "user"
+
+    assert len(second_call_messages) == 3
+    assert second_call_messages[0] == first_call_messages[0]
+    assert second_call_messages[1]["role"] == "assistant"
+    assert second_call_messages[1]["content"] == "not the expected format at all"
+    assert second_call_messages[2]["role"] == "user"
+    assert "could not be parsed" in second_call_messages[2]["content"]
+
+
 def test_champion_promotes_only_on_significant_fitness_improvement(monkeypatch, store):
     # Gen 1's candidate recovers 4/8 items (F=0.5 vs baseline's 0.0), gen 2's recovers 8/8 (a
     # strict superset of gen 1's recoveries, so every paired-bootstrap resample is positive) --
@@ -571,7 +635,7 @@ class _RepeatingLLMProvider:
         self.calls = 0
         self._lock = threading.Lock()
 
-    def generate(self, system, prompt):
+    def generate(self, system, messages):
         with self._lock:
             self.calls += 1
         return LLMResponse(
@@ -1078,6 +1142,333 @@ def test_fresh_start_flag_forces_baseline_recompute_and_ignores_champion(monkeyp
         call_counter["n"] > calls_after_first
     )  # baseline recomputed despite a matching cache entry
     assert second.champion_history[0].champion_candidate_id is None  # resume bypassed
+
+
+def _mark_run_unfinished(store, run_id: str) -> None:
+    """Simulates a crashed invocation: `finish_run` was never reached, so `finished_at` stays
+    NULL -- exactly the state `get_last_completed_generation` looks for as a resume target."""
+    store._conn.execute("UPDATE runs SET finished_at = NULL WHERE run_id = ?", (run_id,))
+    store._conn.commit()
+
+
+def _only_run_id(store) -> str:
+    row = store._conn.execute("SELECT run_id FROM runs").fetchone()
+    return row["run_id"]
+
+
+def test_resume_continues_generation_counter_under_same_run_id(monkeypatch, store):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=2,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    second = run_evolution(
+        generations=2,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+    )
+
+    generations_seen = {
+        row["generation"]
+        for row in store._conn.execute(
+            "SELECT generation FROM generations WHERE run_id = ?", (run_id,)
+        ).fetchall()
+    }
+    assert generations_seen == {0, 1, 2, 3, 4}
+    assert [r.generation for r in second.champion_history] == [2, 3, 4]
+    n_runs = store._conn.execute("SELECT COUNT(*) AS n FROM runs").fetchone()["n"]
+    assert n_runs == 1
+
+
+def test_resume_ignores_orphaned_partial_generation_candidates(monkeypatch, store):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    # An orphaned candidate at generation 2 -- the crashed attempt got this far but never wrote
+    # the `generations` row for it, so `get_last_completed_generation` must still say "1", not "2".
+    orphan_id = store.insert_candidate(
+        2, None, "orphan hypothesis", "ORPHAN_SOURCE", "passed_stage3", run_id=run_id
+    )
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+    )
+
+    gen2_row = store._conn.execute(
+        "SELECT generation FROM generations WHERE run_id = ? AND generation = 2", (run_id,)
+    ).fetchone()
+    assert gen2_row is not None  # generation 2 was actually (re-)run, not skipped as "already done"
+
+    all_source = store.get_all_source_code()
+    assert "ORPHAN_SOURCE" in all_source  # orphan remains visible, not dropped
+    orphan_candidate = store._conn.execute(
+        "SELECT id FROM candidates WHERE id = ?", (orphan_id,)
+    ).fetchone()
+    assert orphan_candidate is not None
+
+
+def test_resume_champion_state_is_scoped_to_the_resumed_run_id_not_scope_wide(store):
+    now = datetime.now(UTC).isoformat()
+    store.insert_run("run-a", now, 2, 1, "fake-model", "test", 1, "mh", "fh")
+    store.insert_run("run-b", now, 2, 1, "fake-model", "test", 1, "mh", "fh")
+
+    cand_a = store.insert_candidate(1, None, "hyp a", "SOURCE_A", "passed_stage3", run_id="run-a")
+    cand_b = store.insert_candidate(1, None, "hyp b", "SOURCE_B", "passed_stage3", run_id="run-b")
+
+    store.insert_generation("run-a", 0, None, 0.0, 0.0, False, 0, None)
+    store.insert_generation("run-a", 1, cand_a, 0.5, 0.1, True, 1, [{"x": 1}])
+
+    # run-b's champion is later (higher id, "better" score) but must NOT leak into run-a's lookup.
+    store.insert_generation("run-b", 0, None, 0.0, 0.0, False, 0, None)
+    store.insert_generation("run-b", 1, cand_b, 0.9, 0.1, True, 1, [{"x": 2}])
+
+    result = store.get_champion_state_as_of("run-a", 1)
+    assert result["candidate_id"] == cand_a
+    assert result["source_code"] == "SOURCE_A"
+
+
+def test_resume_without_matching_prior_run_raises(store):
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    with pytest.raises(loop_module.ResumeTargetNotFoundError):
+        run_evolution(
+            generations=1,
+            population=1,
+            manifest=manifest,
+            cache_dir=Path("."),
+            seed=1,
+            llm_provider=FakeLLMProvider(),
+            store=store,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            resume=True,
+        )
+
+
+def test_resume_against_already_finished_run_raises(monkeypatch, store):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    # The first invocation finished normally (finish_run was called) -- --resume must refuse to
+    # bolt extra generations onto it rather than silently continuing a completed run.
+    with pytest.raises(loop_module.ResumeTargetNotFoundError):
+        run_evolution(
+            generations=1,
+            population=1,
+            manifest=manifest,
+            cache_dir=Path("."),
+            seed=1,
+            llm_provider=FakeLLMProvider(),
+            store=store,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            resume=True,
+        )
+
+
+def test_resume_anchor_generation_record_uses_start_generation_not_zero(monkeypatch, store):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=2,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    second = run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+    )
+
+    assert second.champion_history[0].generation == 2  # the anchor -- NOT hardcoded 0
+    assert second.champion_history[-1].generation == 3
+
+
+def test_resume_lock_prevents_concurrent_run_on_same_run_id(monkeypatch, store, tmp_path):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    monkeypatch.setattr(loop_module, "_RUN_LOCK_ACQUIRE_TIMEOUT_SECONDS", 0.2)
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    lock_path = tmp_path / f"run_{run_id}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        with pytest.raises(loop_module.RunAlreadyInProgressError):
+            run_evolution(
+                generations=1,
+                population=1,
+                manifest=manifest,
+                cache_dir=tmp_path,
+                seed=1,
+                llm_provider=FakeLLMProvider(),
+                store=store,
+                budgets=budgets,
+                funnel_config=funnel_config,
+                pricing=_PRICING,
+                resume=True,
+            )
+    finally:
+        os.close(fd)
+        lock_path.unlink(missing_ok=True)
+
+
+def test_resume_reuses_same_run_id_so_crashed_generations_llm_calls_count_toward_budget(
+    monkeypatch, store
+):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    # A pre-crash LLM call already billed against generation 2 (the generation this resume will
+    # re-attempt) under the SAME run_id -- must count toward this generation's call budget.
+    store.insert_llm_call(None, 2, "fake-model", 10, 10, 0.0, run_id)
+
+    tight_budgets = Budgets(max_llm_calls_per_generation=1, max_external_spend_usd=1000.0)
+    provider = FakeLLMProvider()
+    summary = run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=tight_budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+    )
+
+    assert provider.calls == 0
+    assert summary.stop_reason is not None
+    assert "max_llm_calls_per_generation" in summary.stop_reason
 
 
 def test_run_funnel_called_with_on_evaluation_and_it_writes_to_store(monkeypatch, store):

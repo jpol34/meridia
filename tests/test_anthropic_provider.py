@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pytest
+
+from transitforge.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
+
+
+@dataclass
+class _FakeBlock:
+    type: str
+    text: str
+
+
+@dataclass
+class _FakeUsage:
+    input_tokens: int
+    output_tokens: int
+
+
+@dataclass
+class _FakeMessage:
+    content: list
+    usage: _FakeUsage
+
+
+class _FakeMessagesResource:
+    def __init__(self):
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return _FakeMessage(
+            content=[_FakeBlock(type="text", text="ok")],
+            usage=_FakeUsage(input_tokens=10, output_tokens=5),
+        )
+
+
+class _FakeAnthropicClient:
+    def __init__(self, **kwargs):
+        self.init_kwargs = kwargs
+        self.messages = _FakeMessagesResource()
+
+
+def _make_provider(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "transitforge.llm.anthropic_provider.anthropic.Anthropic", _FakeAnthropicClient
+    )
+    return AnthropicProvider(model="claude-sonnet-5")
+
+
+def test_missing_api_key_raises():
+    import os
+
+    old = os.environ.pop("ANTHROPIC_API_KEY", None)
+    try:
+        with pytest.raises(MissingAPIKeyError):
+            AnthropicProvider()
+    finally:
+        if old is not None:
+            os.environ["ANTHROPIC_API_KEY"] = old
+
+
+def test_generate_sends_cache_control_on_system_prompt(monkeypatch):
+    provider = _make_provider(monkeypatch)
+    messages = [{"role": "user", "content": "hello"}]
+
+    provider.generate("a system prompt", messages)
+
+    call = provider._client.messages.calls[0]
+    assert call["system"] == [
+        {"type": "text", "text": "a system prompt", "cache_control": {"type": "ephemeral"}}
+    ]
+    assert call["messages"] == messages
+
+
+def test_generate_returns_parsed_response(monkeypatch):
+    provider = _make_provider(monkeypatch)
+
+    response = provider.generate("system", [{"role": "user", "content": "hi"}])
+
+    assert response.text == "ok"
+    assert response.input_tokens == 10
+    assert response.output_tokens == 5
+    assert response.model == "claude-sonnet-5"
