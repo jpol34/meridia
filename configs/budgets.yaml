@@ -3,14 +3,18 @@
 # value explicitly and re-run to continue past a stop.
 max_external_spend_usd: 25.0
 max_storage_gb: 10.0
-# Raised from 300 to 600 after the smoke dataset was expanded from 24 to ~50 stars (better
-# validation-split statistical resolution) -- a full-funnel candidate now touches ~41 stars x 4
-# cases = ~164 evaluations (vs. ~80 before), which at the ~2.15s/eval measured rate needs ~6 min,
-# not the ~3 min the original 300s cap assumed. This is a real dial interaction: star count and
-# this budget need to move together, or larger datasets start rejecting candidates on timeout for
-# reasons unrelated to candidate quality.
-max_candidate_runtime_seconds: 600.0
-max_generation_runtime_minutes: 60.0
+# Was 600 (raised from 300 after the 24->50 star expansion) but the 50->100 star expansion
+# (Lever 1) never revisited it, despite the comment above explicitly warning that star count and
+# this budget need to move together. Confirmed live 2026-08-21: this budget is a SHARED total
+# across stages 1+2+3 for one candidate, so on the 100-star dataset stage1+stage2 alone were
+# consuming essentially the whole 600s, leaving stage3 near-zero remaining time -- every
+# candidate that reached stage3 timed out immediately (funnel.py's stage3-timeout path echoes
+# stage2's score back into the log line, which read as a real stage3 result but wasn't one).
+# Bumped generously rather than precisely recalculated -- local-testing compute is not a
+# constrained resource right now. Recalculate properly (measure actual per-eval throughput on the
+# real dataset size) before a rented-CPU/500-star run, where compute cost becomes real again.
+max_candidate_runtime_seconds: 3600.0
+max_generation_runtime_minutes: 120.0
 # Raised from 4000 after a live run: a full Python detector module + hypothesis routinely hit
 # the 4000-token cap mid-code-block, causing 5 of 9 candidates in that run to fail parsing (even
 # after the one bounded repair retry) and waste their LLM call for zero benchmark value.

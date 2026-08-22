@@ -146,6 +146,93 @@ def test_insert_generation_round_trip_with_and_without_raw_rows(store):
     assert rows[1]["champion_raw_rows"] is None
 
 
+def test_insert_and_get_cached_baseline_round_trips(store):
+    val_rows = [{"tic_id": "v0", "seed": 1, "case": "weak", "status": "not_recovered"}]
+    store.insert_baseline_cache("key1", "manifest-hash-a", 42, "funnel-hash-a", 0.4, 0.5, val_rows)
+
+    cached = store.get_cached_baseline("key1")
+    assert cached is not None
+    assert cached["dev_score"] == pytest.approx(0.4)
+    assert cached["val_score"] == pytest.approx(0.5)
+    assert cached["val_raw_rows"] == val_rows
+
+
+def test_get_cached_baseline_miss_returns_none(store):
+    assert store.get_cached_baseline("nonexistent-key") is None
+
+
+def test_insert_baseline_cache_ignores_duplicate_key(store):
+    store.insert_baseline_cache("key1", "manifest-hash-a", 42, "funnel-hash-a", 0.4, 0.5, [{"a": 1}])
+    # Second insert under the same key must be silently ignored, not raise or overwrite.
+    store.insert_baseline_cache("key1", "manifest-hash-a", 42, "funnel-hash-a", 0.9, 0.9, [{"a": 2}])
+
+    cached = store.get_cached_baseline("key1")
+    assert cached["dev_score"] == pytest.approx(0.4)  # first write wins
+    assert cached["val_raw_rows"] == [{"a": 1}]
+
+
+def test_get_resumable_champion_returns_none_when_never_promoted(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    store.insert_generation(
+        "run1", 0, None, 0.5, 0.1, False, 0, [{"tic_id": "v0"}], champion_dev_score=0.3,
+    )
+
+    assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a") is None
+
+
+def test_get_resumable_champion_returns_latest_promoted_candidate(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 2, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    candidate_a = store.insert_candidate(1, None, "hyp-a", "code-a", "stage3")
+
+    # gen0: baseline. gen1: candidate A promoted, raw rows written. gen2: still champion A, but
+    # this generation's row has NO raw_rows/dev_score (not promoted this generation) -- resume
+    # must forward-fill from gen1's row, not read gen2's NULLs.
+    store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, [{"tic_id": "v0", "gen": 0}], champion_dev_score=0.3)
+    store.insert_generation(
+        "run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0", "gen": 1}], champion_dev_score=0.4,
+    )
+    store.insert_generation("run1", 2, candidate_a, 0.6, 0.05, False, 1, None)
+
+    resumed = store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a")
+    assert resumed is not None
+    assert resumed["candidate_id"] == candidate_a
+    assert resumed["source_code"] == "code-a"
+    assert resumed["recall_score"] == pytest.approx(0.6)
+    assert resumed["dev_score"] == pytest.approx(0.4)
+    assert resumed["val_raw_rows"] == [{"tic_id": "v0", "gen": 1}]
+
+
+def test_get_resumable_champion_scoped_by_manifest_hash(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    candidate_a = store.insert_candidate(1, None, "hyp-a", "code-a", "stage3")
+    store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, None, champion_dev_score=0.3)
+    store.insert_generation("run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0"}], champion_dev_score=0.4)
+
+    # Same seed/funnel_config_hash, DIFFERENT manifest_hash -- must not see run1's champion.
+    assert store.get_resumable_champion("manifest-hash-b", 42, "funnel-hash-a") is None
+    assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a") is not None
+
+
+def test_get_resumable_champion_scoped_by_seed(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    candidate_a = store.insert_candidate(1, None, "hyp-a", "code-a", "stage3")
+    store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, None, champion_dev_score=0.3)
+    store.insert_generation("run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0"}], champion_dev_score=0.4)
+
+    assert store.get_resumable_champion("manifest-hash-a", 43, "funnel-hash-a") is None
+    assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a") is not None
+
+
+def test_get_resumable_champion_scoped_by_funnel_config_hash(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    candidate_a = store.insert_candidate(1, None, "hyp-a", "code-a", "stage3")
+    store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, None, champion_dev_score=0.3)
+    store.insert_generation("run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0"}], champion_dev_score=0.4)
+
+    assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-b") is None
+    assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a") is not None
+
+
 def test_insert_promotion_attempt_round_trip_including_near_miss(store):
     store.insert_run("run1", "2026-01-01T00:00:00", 2, 3, "claude-sonnet-5", "smoke", 42)
     # near-miss: margin not even met

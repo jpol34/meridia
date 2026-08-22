@@ -56,6 +56,41 @@ def _hash_source(source_code: str) -> str:
     return hashlib.sha256(source_code.strip().encode("utf-8")).hexdigest()
 
 
+def _hash_manifest(manifest: DatasetManifest) -> str:
+    """Content fingerprint of a dataset manifest, used to scope baseline-cache and
+    champion-resume lookups to the EXACT manifest that produced them -- not just `dataset_name`,
+    which is a user-chosen string with no uniqueness guarantee (nothing stops pointing a
+    different --dataset-manifest file with a different star list/split assignment at an existing
+    evolve.db under the same dataset_name). Excludes `created_at`, which changes on every
+    re-save of an otherwise-identical manifest and would defeat caching for no reason. Exact-match
+    only (not fuzzy), same reasoning as _hash_source: a looser "close enough" notion would need
+    its own tuning and risks silently reusing a stale result."""
+    payload = manifest.model_dump_json(exclude={"created_at"})
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _hash_funnel_config(funnel_config: FunnelConfig) -> str:
+    """Content fingerprint of the funnel config PLUS the baseline BLSDetector's own constructor
+    defaults, used alongside _hash_manifest to scope baseline-cache and champion-resume lookups.
+    Must include stage3_injection_seeds in particular -- it determines how many/which seeded
+    VALIDATION baseline runs get computed (see run_evolution's stage3_seeds derivation) -- but
+    hashing the whole config is simpler and no less correct than cherry-picking fields, and stays
+    correct if a future field is added that also affects baseline computation. BLSDetector's
+    params (min/max_period_days, n_periods, duration_days, n_top_candidates) aren't part of
+    FunnelConfig but DO affect run_baseline_benchmark's output -- they're currently hardcoded (not
+    user-configurable), so this is latent today, but a future BLS-tuning change reused against an
+    old evolve.db should bust the cache rather than silently serve a stale baseline."""
+    detector = BLSDetector()
+    detector_payload = repr(
+        (
+            detector.min_period_days, detector.max_period_days, detector.n_periods,
+            tuple(detector.duration_days), detector.n_top_candidates,
+        )
+    )
+    payload = funnel_config.model_dump_json() + detector_payload
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 @dataclass
 class GenerationRecord:
     generation: int
@@ -276,20 +311,27 @@ def run_evolution(
     pricing: dict,
     explore_every: int = 3,
     on_progress: Callable[[str], None] | None = None,
+    fresh_start: bool = False,
 ) -> EvolutionSummary:
-    """Gen 0's champion is the BLS baseline, benchmarked once here so there's a real number to
-    beat from generation 1. Each generation runs `population` candidates CONCURRENTLY (up to
-    `budgets.max_concurrent_candidates` at a time) -- they're independent of each other within a
-    generation (each is proposed against the same fixed champion, and only compared against
-    siblings after all finish), but generations themselves stay strictly sequential: generation
-    N+1's prompt depends on generation N's actual promotion decision, so there's no equivalent
-    parallelism across generations. Promotes a new champion only when BOTH conditions hold:
-    improvement of at least `funnel_config.min_champion_margin` over the incumbent's validation
-    recall_score, AND a paired McNemar significance test (context.py::paired_significance_test)
-    on the stage3 (tic_id, seed, case) items shared between champion and candidate is significant
-    at alpha=0.05 -- guards against both a large-looking-but-noisy margin and a
-    significant-but-practically-trivial one. Ties/regressions/non-significant margins all keep
-    the incumbent, so the loop never regresses."""
+    """Gen 0's champion is either a resumed prior invocation's promoted candidate, or the BLS
+    baseline (benchmarked fresh, or loaded from cache) if nothing resumable exists or
+    `fresh_start=True`. Champion state and the baseline benchmark result both persist across
+    invocations sharing a cache dir by default -- scoped by content hashes of the exact dataset
+    manifest, seed, and funnel/baseline-detector config (see _hash_manifest/_hash_funnel_config),
+    so switching any of those never wrongly inherits an unrelated invocation's state.
+    `fresh_start=True` forces the old always-fresh behavior. Each generation runs `population`
+    candidates CONCURRENTLY (up to `budgets.max_concurrent_candidates` at a time) -- they're
+    independent of each other within a generation (each is proposed against the same fixed
+    champion, and only compared against siblings after all finish), but generations themselves
+    stay strictly sequential: generation N+1's prompt depends on generation N's actual promotion
+    decision, so there's no equivalent parallelism across generations. Promotes a new champion
+    only when BOTH conditions hold: improvement of at least `funnel_config.min_champion_margin`
+    over the incumbent's validation recall_score, AND a paired McNemar significance test
+    (context.py::paired_significance_test) on the stage3 (tic_id, seed, case) items shared between
+    champion and candidate is significant at alpha=0.05 -- guards against both a
+    large-looking-but-noisy margin and a significant-but-practically-trivial one.
+    Ties/regressions/non-significant margins all keep the incumbent, so the loop never
+    regresses."""
 
     log_lock = threading.Lock()
 
@@ -304,8 +346,11 @@ def run_evolution(
     # incorrectly inherit an earlier invocation's already-spent generation-1 call count. See
     # EvolutionStore.total_llm_calls_this_generation.
     run_id = uuid.uuid4().hex
+    manifest_hash = _hash_manifest(manifest)
+    funnel_config_hash = _hash_funnel_config(funnel_config)
     store.insert_run(
-        run_id, datetime.now().isoformat(), generations, population, llm_provider.model, manifest.dataset_name, seed
+        run_id, datetime.now().isoformat(), generations, population, llm_provider.model, manifest.dataset_name, seed,
+        manifest_hash, funnel_config_hash,
     )
     tracker = BudgetTracker(budgets, store, pricing, run_id)
     # Seeded from the store, not just this process's memory, so an exact-duplicate proposal is
@@ -317,39 +362,68 @@ def run_evolution(
     # candidate. See _PreparedStarCache's docstring for why this is in-process-only.
     star_cache = _PreparedStarCache()
 
-    _log("Benchmarking BLS baseline (generation 0 champion) ...")
-    dev_df, _outcomes = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), seed, splits=(SplitName.DEV,))
-    champion_dev_score = recall_score_from_recall_by_case(recall_by_case(dev_df))
+    cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}"
+    cached_baseline = None if fresh_start else store.get_cached_baseline(cache_key)
 
-    # Validation is benchmarked once per stage3 seed and concatenated, tagged with a "seed" column
-    # -- so the generation-0 baseline is paired-compatible with candidates' multi-seed stage3 rows
-    # from generation 1 onward (see paired_significance_test), not just a single-seed snapshot.
-    # Reuses run_baseline_benchmark as-is; no internal modification needed since it already returns
-    # per-row tic_id/case/status.
-    stage3_seeds = tuple(seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds)))
-    val_dfs = []
-    for stage3_seed in stage3_seeds:
-        seed_val_df, _ = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), stage3_seed, splits=(SplitName.VALIDATION,))
-        seed_val_df = seed_val_df.copy()
-        seed_val_df["seed"] = stage3_seed
-        val_dfs.append(seed_val_df)
-    val_df = pd.concat(val_dfs, ignore_index=True)
+    if cached_baseline is not None:
+        _log("Using cached BLS baseline benchmark (matching manifest/seed/funnel-config found in store) ...")
+        champion_dev_score = cached_baseline["dev_score"]
+        champion_val_rows = cached_baseline["val_raw_rows"]
+    else:
+        _log("Benchmarking BLS baseline (generation 0 champion) ...")
+        dev_df, _outcomes = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), seed, splits=(SplitName.DEV,))
+        champion_dev_score = recall_score_from_recall_by_case(recall_by_case(dev_df))
 
-    champion_val_recall = recall_by_case(val_df).to_dict(orient="records")
-    champion_score = recall_score_from_recall_by_case(recall_by_case(val_df))
-    # Raw (pre-aggregation) validation rows -- what paired_significance_test pairs a candidate's
-    # stage3_raw_rows against by (tic_id, seed, case) identity.
-    champion_val_rows = val_df.to_dict(orient="records")
+        # Validation is benchmarked once per stage3 seed and concatenated, tagged with a "seed"
+        # column -- so the generation-0 baseline is paired-compatible with candidates' multi-seed
+        # stage3 rows from generation 1 onward (see paired_significance_test), not just a
+        # single-seed snapshot. Reuses run_baseline_benchmark as-is; no internal modification
+        # needed since it already returns per-row tic_id/case/status.
+        stage3_seeds = tuple(seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds)))
+        val_dfs = []
+        for stage3_seed in stage3_seeds:
+            seed_val_df, _ = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), stage3_seed, splits=(SplitName.VALIDATION,))
+            seed_val_df = seed_val_df.copy()
+            seed_val_df["seed"] = stage3_seed
+            val_dfs.append(seed_val_df)
+        val_df = pd.concat(val_dfs, ignore_index=True)
+        champion_val_rows = val_df.to_dict(orient="records")
+
+        val_score_for_cache = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(champion_val_rows)))
+        store.insert_baseline_cache(
+            cache_key, manifest_hash, seed, funnel_config_hash, champion_dev_score, val_score_for_cache, champion_val_rows,
+        )
+
+    champion_val_recall = recall_by_case(pd.DataFrame(champion_val_rows)).to_dict(orient="records")
+    champion_score = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(champion_val_rows)))
     # Kept separately from champion_val_recall (which gets reassigned on promotion) so every
     # candidate's per-case delta can always be compared against the ORIGINAL BLS baseline, not
     # whatever the current champion happens to be -- diagnostic only, never affects promotion.
+    # Deliberately computed BEFORE any champion-resume below, and never touched by it.
     baseline_val_recall = champion_val_recall
     champion_source = BASELINE_SOURCE_DESCRIPTION
     champion_candidate_id: int | None = None
 
-    history = [GenerationRecord(0, None, champion_score, False, 0)]
+    resumed = None if fresh_start else store.get_resumable_champion(manifest_hash, seed, funnel_config_hash)
+    if resumed is not None:
+        _log(
+            f"Resuming champion from a prior invocation: candidate {resumed['candidate_id']} "
+            f"(recall_score={resumed['recall_score']:.3f})"
+        )
+        champion_source = resumed["source_code"] or champion_source
+        champion_candidate_id = resumed["candidate_id"]
+        if resumed["recall_score"] is not None:
+            champion_score = resumed["recall_score"]
+        if resumed["dev_score"] is not None:
+            champion_dev_score = resumed["dev_score"]
+        if resumed["val_raw_rows"] is not None:
+            champion_val_rows = resumed["val_raw_rows"]
+            champion_val_recall = recall_by_case(pd.DataFrame(champion_val_rows)).to_dict(orient="records")
+
+    history = [GenerationRecord(0, champion_candidate_id, champion_score, champion_candidate_id is not None, 0)]
     store.insert_generation(
-        run_id, 0, None, champion_score, false_positive_rate(champion_val_rows), False, 0, champion_val_rows
+        run_id, 0, champion_candidate_id, champion_score, false_positive_rate(champion_val_rows),
+        champion_candidate_id is not None, 0, champion_val_rows, champion_dev_score,
     )
     stop_reason: str | None = None
 
@@ -427,7 +501,7 @@ def run_evolution(
         history.append(GenerationRecord(gen, champion_candidate_id, champion_score, promoted, candidates_tried))
         store.insert_generation(
             run_id, gen, champion_candidate_id, champion_score, false_positive_rate(champion_val_rows),
-            promoted, candidates_tried, champion_val_rows if promoted else None,
+            promoted, candidates_tried, champion_val_rows if promoted else None, champion_dev_score,
         )
 
         elapsed_minutes = (time_module.perf_counter() - gen_start) / 60.0

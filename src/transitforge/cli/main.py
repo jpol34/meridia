@@ -260,6 +260,15 @@ def evolve(
     pricing_config: Path = typer.Option(Path("configs/llm_pricing.yaml"), help="LLM pricing YAML"),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed"),
     output_dir: Path = typer.Option(Path("output/evolve"), help="Where to write the run summary"),
+    fresh_start: bool = typer.Option(
+        False,
+        "--fresh-start",
+        help=(
+            "Ignore any champion or baseline-benchmark result cached in evolve.db from a prior "
+            "invocation sharing this --cache-dir; start generation 0 from the raw BLS baseline "
+            "and recompute it, exactly like every invocation did before this flag existed."
+        ),
+    ),
 ) -> None:
     """Run the autonomous LLM research loop: propose detector variants, sandbox-execute them,
     benchmark through the staged funnel, and select each generation's champion. Never touches
@@ -297,6 +306,7 @@ def evolve(
         funnel_config,
         pricing,
         on_progress=lambda msg: typer.echo(msg),
+        fresh_start=fresh_start,
     )
     store.close()
 
