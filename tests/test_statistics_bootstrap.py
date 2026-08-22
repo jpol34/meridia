@@ -20,8 +20,12 @@ N_STARS = 27
 SEEDS = (42, 1042)
 
 
-def _row_set(rng: np.random.Generator, recover_prob: dict[str, float],
-             signal_score: float = 50.0, control_score: float = 5.0) -> list[dict]:
+def _row_set(
+    rng: np.random.Generator,
+    recover_prob: dict[str, float],
+    signal_score: float = 50.0,
+    control_score: float = 5.0,
+) -> list[dict]:
     """One candidate's stage3-shaped rows: N_STARS x 2 seeds x (weak, moderate, control)."""
     rows = []
     for i in range(N_STARS):
@@ -31,13 +35,22 @@ def _row_set(rng: np.random.Generator, recover_prob: dict[str, float],
                 recovered = rng.random() < recover_prob[case]
                 rows.append(
                     {
-                        "tic_id": tic_id, "seed": seed, "case": case,
+                        "tic_id": tic_id,
+                        "seed": seed,
+                        "case": case,
                         "status": "exact" if recovered else "not_recovered",
                         "top_score": signal_score if recovered else signal_score * 0.3,
                     }
                 )
-            rows.append({"tic_id": tic_id, "seed": seed, "case": "control",
-                         "status": None, "top_score": control_score})
+            rows.append(
+                {
+                    "tic_id": tic_id,
+                    "seed": seed,
+                    "case": "control",
+                    "status": None,
+                    "top_score": control_score,
+                }
+            )
     return rows
 
 

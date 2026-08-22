@@ -63,7 +63,9 @@ def test_tracker_rejects_on_worst_case_cost_even_when_spent_so_far_is_low(tmp_pa
     call's true cost isn't known until it completes. The worst-case estimate (using
     llm_max_output_tokens) must catch this before the call is made."""
     store = _store(tmp_path)
-    budgets = Budgets(max_external_spend_usd=0.001, max_llm_calls_per_generation=100, llm_max_output_tokens=4000)
+    budgets = Budgets(
+        max_external_spend_usd=0.001, max_llm_calls_per_generation=100, llm_max_output_tokens=4000
+    )
     tracker = BudgetTracker(budgets, store, _PRICING)
 
     # Nothing spent yet -- a spend-so-far-only check would let this through.

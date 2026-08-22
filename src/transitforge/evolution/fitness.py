@@ -130,13 +130,17 @@ def signature_bits(signature: str, n_items: int) -> list[bool]:
     return [bool(raw[i // 8] & (1 << (7 - (i % 8)))) for i in range(n_items)]
 
 
-def unique_failures(signature: str, best_signature: str, universe: list["ItemKey"], limit: int = 5) -> list["ItemKey"]:
+def unique_failures(
+    signature: str, best_signature: str, universe: list[ItemKey], limit: int = 5
+) -> list[ItemKey]:
     """Items the best archive cluster recovers that this signature does not -- the sharpest
     'where you are behind' feedback for prompt building (replaces the old one-line
     weakest_case)."""
     bits = signature_bits(signature, len(universe))
     best_bits = signature_bits(best_signature, len(universe))
-    return [item for item, b, best in zip(universe, bits, best_bits) if best and not b][:limit]
+    return [
+        item for item, b, best in zip(universe, bits, best_bits, strict=False) if best and not b
+    ][:limit]
 
 
 def hamming_distance(sig_a: str, sig_b: str) -> int:
@@ -145,7 +149,7 @@ def hamming_distance(sig_a: str, sig_b: str) -> int:
     fallback that would make distance load-bearing)."""
     if len(sig_a) != len(sig_b):
         raise ValueError("signatures from different item universes are not comparable")
-    return sum(bin(int(a, 16) ^ int(b, 16)).count("1") for a, b in zip(sig_a, sig_b))
+    return sum(bin(int(a, 16) ^ int(b, 16)).count("1") for a, b in zip(sig_a, sig_b, strict=False))
 
 
 @dataclass

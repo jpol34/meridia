@@ -68,7 +68,9 @@ def test_monotonicity_warning_none_for_well_ordered_recall():
 
 
 def test_monotonicity_warning_handles_missing_cases():
-    assert monotonicity_warning([{"case": "weak", "n": 5, "recall": 0.5, "exact_recall": 0.5}]) is None
+    assert (
+        monotonicity_warning([{"case": "weak", "n": 5, "recall": 0.5, "exact_recall": 0.5}]) is None
+    )
 
 
 def _rows(statuses: dict) -> list[dict]:
@@ -80,8 +82,12 @@ def _rows(statuses: dict) -> list[dict]:
 
 
 def test_paired_significance_test_significant_on_large_consistent_flip():
-    champion = _rows({(f"v{i}", 1, case): "not_recovered" for i in range(8) for case in ("weak", "moderate")})
-    candidate = _rows({(f"v{i}", 1, case): "exact" for i in range(8) for case in ("weak", "moderate")})
+    champion = _rows(
+        {(f"v{i}", 1, case): "not_recovered" for i in range(8) for case in ("weak", "moderate")}
+    )
+    candidate = _rows(
+        {(f"v{i}", 1, case): "exact" for i in range(8) for case in ("weak", "moderate")}
+    )
 
     result = paired_significance_test(champion, candidate)
 
@@ -93,8 +99,12 @@ def test_paired_significance_test_significant_on_large_consistent_flip():
 def test_paired_significance_test_not_significant_on_small_or_mixed_flip():
     """A single discordant pair out of many is not enough evidence to call it significant --
     guards against promoting on a large-looking-but-noisy margin."""
-    champion = _rows({(f"v{i}", 1, case): "not_recovered" for i in range(8) for case in ("weak", "moderate")})
-    candidate = _rows({(f"v{i}", 1, case): "not_recovered" for i in range(8) for case in ("weak", "moderate")})
+    champion = _rows(
+        {(f"v{i}", 1, case): "not_recovered" for i in range(8) for case in ("weak", "moderate")}
+    )
+    candidate = _rows(
+        {(f"v{i}", 1, case): "not_recovered" for i in range(8) for case in ("weak", "moderate")}
+    )
     candidate[0]["status"] = "exact"  # exactly one discordant pair
 
     result = paired_significance_test(champion, candidate)
@@ -145,15 +155,29 @@ def _approx(value: float) -> float:
 
 
 def test_false_positive_rate_none_when_no_control_rows():
-    rows = [{"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0,
-             "status": "exact", "top_score": 5.0}]
+    rows = [
+        {
+            "tic_id": "v0",
+            "seed": 1,
+            "case": "weak",
+            "true_period_days": 3.0,
+            "status": "exact",
+            "top_score": 5.0,
+        }
+    ]
     assert false_positive_rate(rows) is None
 
 
 def test_false_positive_rate_none_when_no_injected_case_ever_recovered():
     rows = [
-        {"tic_id": "w0", "seed": 1, "case": "weak", "true_period_days": 3.0,
-         "status": "not_recovered", "top_score": 1.0},
+        {
+            "tic_id": "w0",
+            "seed": 1,
+            "case": "weak",
+            "true_period_days": 3.0,
+            "status": "not_recovered",
+            "top_score": 1.0,
+        },
         {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
         {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": 3.2},
     ]
@@ -165,10 +189,22 @@ def test_false_positive_rate_relative_to_own_recovery_floor():
     # control top_scores: None (excluded), 1.5 (<floor), 2.0 (==floor, counted), 5.0 (>floor, counted)
     # -> 2 of 4 control rows >= floor -> 0.5
     rows = [
-        {"tic_id": "w0", "seed": 1, "case": "weak", "true_period_days": 3.0,
-         "status": "exact", "top_score": 2.0},
-        {"tic_id": "m0", "seed": 1, "case": "moderate", "true_period_days": 5.0,
-         "status": "harmonic", "top_score": 4.0},
+        {
+            "tic_id": "w0",
+            "seed": 1,
+            "case": "weak",
+            "true_period_days": 3.0,
+            "status": "exact",
+            "top_score": 2.0,
+        },
+        {
+            "tic_id": "m0",
+            "seed": 1,
+            "case": "moderate",
+            "true_period_days": 5.0,
+            "status": "harmonic",
+            "top_score": 4.0,
+        },
         {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
         {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": 1.5},
         {"tic_id": "v2", "seed": 1, "case": "control", "true_period_days": None, "top_score": 2.0},
@@ -179,8 +215,14 @@ def test_false_positive_rate_relative_to_own_recovery_floor():
 
 def test_false_positive_rate_zero_when_no_control_reaches_floor():
     rows = [
-        {"tic_id": "w0", "seed": 1, "case": "weak", "true_period_days": 3.0,
-         "status": "exact", "top_score": 2.0},
+        {
+            "tic_id": "w0",
+            "seed": 1,
+            "case": "weak",
+            "true_period_days": 3.0,
+            "status": "exact",
+            "top_score": 2.0,
+        },
         {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
         {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
     ]

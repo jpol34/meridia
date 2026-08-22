@@ -6,11 +6,9 @@ matplotlib.use("Agg")
 
 import json
 from pathlib import Path
-from typing import Optional
 
 import matplotlib.pyplot as plt
 import typer
-
 import yaml
 from dotenv import load_dotenv
 
@@ -116,12 +114,15 @@ def demo(
 
         recoverable = bench_df[bench_df["case"] != "control"]
         n_recovered = recoverable["status"].isin(["exact", "harmonic"]).sum()
-        typer.echo(f"Recall (exact+harmonic) on non-control cases: {n_recovered}/{len(recoverable)}")
+        typer.echo(
+            f"Recall (exact+harmonic) on non-control cases: {n_recovered}/{len(recoverable)}"
+        )
 
     stats = timer.stats
     typer.echo(
         f"Run stats: wall={stats.wall_seconds:.2f}s cpu={stats.cpu_seconds:.2f}s "
-        f"peak_memory={stats.peak_memory_mb:.1f}MB" if stats.peak_memory_mb is not None
+        f"peak_memory={stats.peak_memory_mb:.1f}MB"
+        if stats.peak_memory_mb is not None
         else f"Run stats: wall={stats.wall_seconds:.2f}s cpu={stats.cpu_seconds:.2f}s peak_memory=unavailable"
     )
 
@@ -132,8 +133,9 @@ def prepare_data(
         Path("configs/smoke_dataset.yaml"), help="Dataset config YAML"
     ),
     cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
-    output_manifest: Optional[Path] = typer.Option(
-        None, help="Override dataset manifest output path (default: <cache_dir>/datasets/<name>.json)"
+    output_manifest: Path | None = typer.Option(
+        None,
+        help="Override dataset manifest output path (default: <cache_dir>/datasets/<name>.json)",
     ),
     seed: int = typer.Option(42, help="Deterministic seed for split assignment"),
     dev_ratio: float = typer.Option(0.5, help="Fraction of stars assigned to the dev split"),
@@ -152,7 +154,9 @@ def prepare_data(
     n_failed = len(manifest.entries) - n_ok
     for entry in manifest.entries:
         if entry.status == "ok":
-            typer.echo(f"  OK     TIC {entry.tic_id} sector={entry.resolved_sector} split={entry.split.value}")
+            typer.echo(
+                f"  OK     TIC {entry.tic_id} sector={entry.resolved_sector} split={entry.split.value}"
+            )
         else:
             typer.echo(f"  FAILED TIC {entry.tic_id}: {entry.error}", err=True)
 
@@ -173,14 +177,17 @@ def benchmark_baseline(
         Path(".cache/transitforge/datasets/smoke.json"), help="Manifest produced by prepare-data"
     ),
     cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
-    output_dir: Path = typer.Option(Path("output/benchmark_baseline"), help="Where to write results"),
+    output_dir: Path = typer.Option(
+        Path("output/benchmark_baseline"), help="Where to write results"
+    ),
     split: list[SplitName] = typer.Option(
         [SplitName.DEV, SplitName.VALIDATION],
         "--split",
         help="Repeatable. Defaults to dev+validation. Holdout requires --allow-holdout.",
     ),
     allow_holdout: bool = typer.Option(
-        False, help="Required to include the holdout split (safety gate against accidental leakage)."
+        False,
+        help="Required to include the holdout split (safety gate against accidental leakage).",
     ),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed"),
 ) -> None:
@@ -206,7 +213,9 @@ def benchmark_baseline(
     stats = timer.stats
 
     recall_df = recall_by_case(combined_df)
-    throughput = compute_throughput(outcomes, n_cases=len(DEFAULT_CASES), wall_seconds=stats.wall_seconds)
+    throughput = compute_throughput(
+        outcomes, n_cases=len(DEFAULT_CASES), wall_seconds=stats.wall_seconds
+    )
 
     typer.echo("Recall by difficulty case:")
     typer.echo(recall_df.to_string(index=False))
@@ -282,12 +291,16 @@ def evolve(
     budgets = load_budgets(budgets_config)
     funnel_config = load_funnel_config(funnel_config_path)
     selection_config = (
-        load_selection_config(selection_config_path) if selection_config_path.exists() else SelectionConfig()
+        load_selection_config(selection_config_path)
+        if selection_config_path.exists()
+        else SelectionConfig()
     )
     pricing = yaml.safe_load(pricing_config.read_text())["models"]
 
     try:
-        llm_provider = AnthropicProvider(model=model, max_output_tokens=budgets.llm_max_output_tokens)
+        llm_provider = AnthropicProvider(
+            model=model, max_output_tokens=budgets.llm_max_output_tokens
+        )
     except MissingAPIKeyError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
@@ -320,7 +333,11 @@ def evolve(
 
     typer.echo("\nChampion history:")
     for record in summary.champion_history:
-        score_str = f"{record.champion_recall_score:.3f}" if record.champion_recall_score is not None else "n/a"
+        score_str = (
+            f"{record.champion_recall_score:.3f}"
+            if record.champion_recall_score is not None
+            else "n/a"
+        )
         typer.echo(
             f"  gen {record.generation}: champion={record.champion_candidate_id or 'baseline'} "
             f"recall_score={score_str} promoted={record.promoted} candidates_tried={record.candidates_tried}"
@@ -378,7 +395,9 @@ def benchmark_reference(
 
     funnel_config = load_funnel_config(funnel_config_path)
     selection_config = (
-        load_selection_config(selection_config_path) if selection_config_path.exists() else SelectionConfig()
+        load_selection_config(selection_config_path)
+        if selection_config_path.exists()
+        else SelectionConfig()
     )
     manifest = DatasetManifest.load(dataset_manifest)
     store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
@@ -400,7 +419,9 @@ def benchmark_reference(
     store.close()
 
     if report.already_present:
-        typer.echo("Reference entry with identical source already in the archive -- nothing inserted.")
+        typer.echo(
+            "Reference entry with identical source already in the archive -- nothing inserted."
+        )
     else:
         typer.echo(f"Archive insertion outcome: {report.archive_outcome}")
 
@@ -423,7 +444,9 @@ def benchmark_reference(
 
 @app.command(name="replay")
 def replay(
-    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"),
+    cache_dir: Path = typer.Option(
+        Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"
+    ),
     q: float = typer.Option(0.10, help="Target false-positive rate for the matched-FPR threshold"),
 ) -> None:
     """Re-score every stored stage3 candidate under the threshold-matched fitness F(q) and print
@@ -445,7 +468,9 @@ def replay(
 
 @app.command(name="dashboard")
 def dashboard(
-    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"),
+    cache_dir: Path = typer.Option(
+        Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"
+    ),
 ) -> None:
     """Launch the Streamlit evolution dashboard. Requires the `dashboard` extra
     (`pip install -e ".[dashboard]"`). Convenience wrapper -- `streamlit run

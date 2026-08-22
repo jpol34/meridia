@@ -90,8 +90,22 @@ def _neuter_dangerous_callables() -> None:
     os.rename = _blocked
     for name in (
         "fork",
-        "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
-        "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
     ):
         if hasattr(os, name):
             setattr(os, name, _blocked)
@@ -118,7 +132,7 @@ def _sanitize_metadata(metadata: dict) -> tuple[dict, bool]:
     rejected = False
     clean = {}
     for key, value in metadata.items():
-        if isinstance(value, (bool, int, float, str)):
+        if isinstance(value, bool | int | float | str):
             clean[key] = value
         else:
             rejected = True
@@ -171,6 +185,7 @@ def _pre_import_candidate_modules(source: str) -> None:
 
 def _run(candidate_path: str, input_path: str) -> dict:
     import numpy as np
+
     import transitforge.detectors.base  # noqa: F401 -- always needed for the DETECTOR contract
 
     with _REAL_OPEN(candidate_path, "r", encoding="utf-8") as f:

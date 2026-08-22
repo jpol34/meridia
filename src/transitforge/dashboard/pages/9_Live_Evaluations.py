@@ -45,13 +45,30 @@ if not new_rows.empty:
 
 display = st.session_state["live_evaluations_rows"]
 if display.empty:
-    st.info("No evaluation events yet for the current run -- start an `evolve` invocation to see them here.")
+    st.info(
+        "No evaluation events yet for the current run -- start an `evolve` invocation to see them here."
+    )
     st.stop()
 
-st.caption(f"Showing the last {len(display)} events (full history is retained in evolve.db regardless).")
+st.caption(
+    f"Showing the last {len(display)} events (full history is retained in evolve.db regardless)."
+)
 st.dataframe(
-    display[["id", "generation", "candidate_id", "stage", "tic_id", "case_label", "seed", "status", "score", "elapsed_seconds", "created_at"]]
-    .sort_values("id", ascending=False),
+    display[
+        [
+            "id",
+            "generation",
+            "candidate_id",
+            "stage",
+            "tic_id",
+            "case_label",
+            "seed",
+            "status",
+            "score",
+            "elapsed_seconds",
+            "created_at",
+        ]
+    ].sort_values("id", ascending=False),
     use_container_width=True,
     hide_index=True,
 )

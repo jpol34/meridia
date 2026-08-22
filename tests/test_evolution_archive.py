@@ -11,6 +11,12 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_evolution_loop import (
+    _PRICING,
+    _manifest,
+    _passing_funnel_result,
+    _patch_baseline,
+)
 from transitforge.evolution import loop as loop_module
 from transitforge.evolution.archive import Archive, SelectionConfig
 from transitforge.evolution.budgets import Budgets
@@ -20,32 +26,32 @@ from transitforge.evolution.loop import run_evolution
 from transitforge.evolution.store import EvolutionStore
 from transitforge.llm.provider import LLMResponse
 
-from tests.test_evolution_loop import (
-    _PRICING,
-    _manifest,
-    _passing_funnel_result,
-    _patch_baseline,
-)
 
-
-def _rows(recovered: set[int], control_score: float = 5.0, signal_score: float = 50.0) -> list[dict]:
+def _rows(
+    recovered: set[int], control_score: float = 5.0, signal_score: float = 50.0
+) -> list[dict]:
     """8 injected items over 2 stars x 2 seeds x 2 cases, plus controls for both stars."""
     items = [
-        (tic, sd, case)
-        for sd in (1, 1001)
-        for case in ("weak", "moderate")
-        for tic in ("v0", "v1")
+        (tic, sd, case) for sd in (1, 1001) for case in ("weak", "moderate") for tic in ("v0", "v1")
     ]
     rows = [
         {
-            "tic_id": tic, "seed": sd, "case": case,
+            "tic_id": tic,
+            "seed": sd,
+            "case": case,
             "status": "exact" if i in recovered else "not_recovered",
             "top_score": signal_score if i in recovered else signal_score * 0.1,
         }
         for i, (tic, sd, case) in enumerate(items)
     ]
     rows += [
-        {"tic_id": tic, "seed": 1 + 500_000 * i, "case": "control", "status": None, "top_score": control_score}
+        {
+            "tic_id": tic,
+            "seed": 1 + 500_000 * i,
+            "case": "control",
+            "status": None,
+            "top_score": control_score,
+        }
         for tic in ("v0", "v1")
         for i in range(4)
     ]
@@ -82,14 +88,19 @@ def test_same_behavior_shorter_source_replaces_representative(archive_env):
     archive.insert(long_id, archive.score(_rows({0, 1})), "y" * 200, "h", 1, "run-1")
 
     short_id = _insert_candidate(store, "z" * 50)
-    outcome = archive.insert(short_id, archive.score(_rows({0, 1}, signal_score=99.0)), "z" * 50, "h2", 1, "run-1")
+    outcome = archive.insert(
+        short_id, archive.score(_rows({0, 1}, signal_score=99.0)), "z" * 50, "h2", 1, "run-1"
+    )
     assert outcome == "replaced_representative"
 
     entry = next(e for e in archive.entries if e.candidate_id == short_id)
     assert entry.source_len == 50
 
     longer_id = _insert_candidate(store, "w" * 500)
-    assert archive.insert(longer_id, archive.score(_rows({0, 1})), "w" * 500, "h3", 1, "run-1") == "cluster_member"
+    assert (
+        archive.insert(longer_id, archive.score(_rows({0, 1})), "w" * 500, "h3", 1, "run-1")
+        == "cluster_member"
+    )
 
 
 def test_baseline_cluster_representative_is_never_undercut(archive_env):
@@ -123,7 +134,9 @@ def test_eviction_removes_lowest_fitness_never_baseline(tmp_path):
     assert ids[0] not in active_ids
     assert ids[1] in active_ids and ids[2] in active_ids
 
-    evicted = store._conn.execute("SELECT status FROM archive WHERE candidate_id = ?", (ids[0],)).fetchone()
+    evicted = store._conn.execute(
+        "SELECT status FROM archive WHERE candidate_id = ?", (ids[0],)
+    ).fetchone()
     assert evicted["status"] == "evicted"
     store.close()
 
@@ -147,7 +160,8 @@ def test_sampling_is_deterministic_and_pressure_favors_fitness(archive_env):
     first = archive.sample_parents(1, 0)
     second = archive.sample_parents(1, 0)
     assert (first[0].signature, first[1].signature if first[1] else None) == (
-        second[0].signature, second[1].signature if second[1] else None
+        second[0].signature,
+        second[1].signature if second[1] else None,
     )
 
     best_sig = archive.best().signature
@@ -158,8 +172,15 @@ def test_sampling_is_deterministic_and_pressure_favors_fitness(archive_env):
 def test_reference_entries_are_never_sampled(archive_env):
     store, archive, _ = archive_env
     cid = _insert_candidate(store, "tls" * 20)
-    archive.insert(cid, archive.score(_rows(set(range(8)))), "tls" * 20, "TLS-like", 1, "run-1",
-                   status="reference")
+    archive.insert(
+        cid,
+        archive.score(_rows(set(range(8)))),
+        "tls" * 20,
+        "TLS-like",
+        1,
+        "run-1",
+        status="reference",
+    )
     assert all(e.status != "reference" for e in archive.sampleable())
     # And it must not be the "best" entry the prompts are steered by.
     assert archive.best().candidate_id != cid
@@ -171,11 +192,20 @@ def test_candidate_with_reference_signature_forms_own_cluster(archive_env):
     possible outcome of the search."""
     store, archive, _ = archive_env
     ref_id = _insert_candidate(store, "tls" * 20)
-    archive.insert(ref_id, archive.score(_rows(set(range(8)))), "tls" * 20, "TLS-like", 1, "run-1",
-                   status="reference")
+    archive.insert(
+        ref_id,
+        archive.score(_rows(set(range(8)))),
+        "tls" * 20,
+        "TLS-like",
+        1,
+        "run-1",
+        status="reference",
+    )
 
     cand_id = _insert_candidate(store, "evolved" * 10)
-    outcome = archive.insert(cand_id, archive.score(_rows(set(range(8)))), "evolved" * 10, "h", 2, "run-1")
+    outcome = archive.insert(
+        cand_id, archive.score(_rows(set(range(8)))), "evolved" * 10, "h", 2, "run-1"
+    )
     assert outcome == "new_cluster"
     assert cand_id in {e.candidate_id for e in archive.sampleable()}
 
@@ -190,8 +220,9 @@ def test_reference_with_existing_active_signature_still_inserted(archive_env):
 
     n_before = len(archive.entries)
     ref_id = _insert_candidate(store, "tls" * 30)
-    outcome = archive.insert(ref_id, archive.score(_rows({0, 1})), "tls" * 30, "TLS-like", 1, "run-1",
-                             status="reference")
+    outcome = archive.insert(
+        ref_id, archive.score(_rows({0, 1})), "tls" * 30, "TLS-like", 1, "run-1", status="reference"
+    )
     assert outcome == "new_cluster"
     assert len(archive.entries) == n_before + 1
     assert ref_id not in {e.candidate_id for e in archive.sampleable()}
@@ -214,8 +245,15 @@ def test_run_reference_benchmark_inserts_quarantined_reference(tmp_path, monkeyp
 
     def _run():
         return run_reference_benchmark(
-            _FakeReferenceDetector(), "REFSOURCE" * 5, "fake reference control",
-            store, _manifest(), Path("."), 1, FunnelConfig(), SelectionConfig(),
+            _FakeReferenceDetector(),
+            "REFSOURCE" * 5,
+            "fake reference control",
+            store,
+            _manifest(),
+            Path("."),
+            1,
+            FunnelConfig(),
+            SelectionConfig(),
         )
 
     report = _run()
@@ -230,10 +268,17 @@ def test_run_reference_benchmark_inserts_quarantined_reference(tmp_path, monkeyp
     n_candidates = store._conn.execute("SELECT COUNT(*) AS n FROM candidates").fetchone()["n"]
     report2 = _run()
     assert report2.already_present is True and report2.archive_outcome is None
-    assert store._conn.execute("SELECT COUNT(*) AS n FROM candidates").fetchone()["n"] == n_candidates
-    assert sum(
-        1 for r in store._conn.execute("SELECT status FROM archive").fetchall() if r["status"] == "reference"
-    ) == 1
+    assert (
+        store._conn.execute("SELECT COUNT(*) AS n FROM candidates").fetchone()["n"] == n_candidates
+    )
+    assert (
+        sum(
+            1
+            for r in store._conn.execute("SELECT status FROM archive").fetchall()
+            if r["status"] == "reference"
+        )
+        == 1
+    )
 
     # Rows cached in reference_cache, NOT baseline_cache -- replay reads baseline_cache rows as
     # "the BLS baseline" and must never see the reference there.
@@ -283,11 +328,20 @@ def _run_once(tmp_path, name, monkeypatch):
     monkeypatch.setattr(loop_module, "run_funnel", fake_run_funnel)
 
     run_evolution(
-        generations=2, population=2, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=_ScriptedLLMProvider(), store=store,
-        budgets=Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0,
-                        max_concurrent_candidates=1),
-        funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=2,
+        population=2,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=_ScriptedLLMProvider(),
+        store=store,
+        budgets=Budgets(
+            max_llm_calls_per_generation=10,
+            max_external_spend_usd=1000.0,
+            max_concurrent_candidates=1,
+        ),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     archive_state = store._conn.execute(

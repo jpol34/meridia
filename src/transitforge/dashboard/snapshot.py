@@ -43,7 +43,9 @@ def run_snapshot_loop(
         stop_event.wait(interval_seconds)
 
 
-def start_background_refresh(src: Path, dst: Path, interval_seconds: float = 15.0) -> threading.Thread:
+def start_background_refresh(
+    src: Path, dst: Path, interval_seconds: float = 15.0
+) -> threading.Thread:
     thread = threading.Thread(
         target=run_snapshot_loop,
         args=(src, dst, interval_seconds),

@@ -9,7 +9,9 @@ from transitforge.dashboard.theme import configure_page
 
 configure_page("Performance by Difficulty")
 st.title("Performance by Difficulty")
-st.caption("Each generation's champion recall vs. injected transit depth (Rp/Rs) -- easy/moderate/weak.")
+st.caption(
+    "Each generation's champion recall vs. injected transit depth (Rp/Rs) -- easy/moderate/weak."
+)
 
 db_path = resolve_db_path()
 if not db_path.exists():

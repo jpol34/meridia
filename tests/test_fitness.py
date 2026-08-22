@@ -27,8 +27,9 @@ STARS = [f"TIC{i}" for i in range(10)]
 SEEDS = (42, 1042)
 
 
-def _rows(status_by_case: dict[str, list[str]], signal_scores: list[float],
-          control_scores: list[float]) -> list[dict]:
+def _rows(
+    status_by_case: dict[str, list[str]], signal_scores: list[float], control_scores: list[float]
+) -> list[dict]:
     """Build a stage3-shaped row set (full funnel row shape, so legacy recall_by_case can also
     consume it): 10 stars x 2 seeds x (weak, moderate, control). Statuses for injected cases
     cycle through `status_by_case[case]` per star; scores cycle through the per-star score
@@ -69,14 +70,17 @@ def _rows(status_by_case: dict[str, list[str]], signal_scores: list[float],
 
 
 def _oracle() -> list[dict]:
-    return _rows({"weak": ["exact"], "moderate": ["exact"]}, signal_scores=[100.0], control_scores=[1.0])
+    return _rows(
+        {"weak": ["exact"], "moderate": ["exact"]}, signal_scores=[100.0], control_scores=[1.0]
+    )
 
 
 def _bls_like() -> list[dict]:
     # Recovers all moderate, half of weak; clean score separation from controls.
     return _rows(
         {"weak": ["exact", "not_recovered"], "moderate": ["exact"]},
-        signal_scores=[50.0], control_scores=[5.0],
+        signal_scores=[50.0],
+        control_scores=[5.0],
     )
 
 
@@ -86,14 +90,16 @@ def _score_blind() -> list[dict]:
     # the matched-FPR threshold lands above the weaker half of the recovered rows.
     return _rows(
         {"weak": ["exact", "not_recovered"], "moderate": ["exact"]},
-        signal_scores=[100.0, 40.0], control_scores=[30.0, 30.0, 30.0, 30.0, 90.0],
+        signal_scores=[100.0, 40.0],
+        control_scores=[30.0, 30.0, 30.0, 30.0, 90.0],
     )
 
 
 def _random_detector() -> list[dict]:
     return _rows(
         {"weak": ["not_recovered"], "moderate": ["not_recovered", "not_recovered", "exact"]},
-        signal_scores=[10.0], control_scores=[10.0],
+        signal_scores=[10.0],
+        control_scores=[10.0],
     )
 
 
@@ -127,7 +133,12 @@ def test_threshold_uses_higher_interpolation_and_null_is_neg_inf():
     # 90th percentile with "higher" interpolation over [-inf, 3, 7] -> 7 (conservative).
     assert matched_fpr_threshold(rows, 0.1) == 7.0
     # No control rows at all -> undefined, never silently unthresholded.
-    assert matched_fpr_threshold([{"tic_id": "T1", "seed": 1, "case": "weak", "status": "exact", "top_score": 9.0}], 0.1) is None
+    assert (
+        matched_fpr_threshold(
+            [{"tic_id": "T1", "seed": 1, "case": "weak", "status": "exact", "top_score": 9.0}], 0.1
+        )
+        is None
+    )
 
 
 def test_recovery_requires_both_status_and_score():
@@ -136,7 +147,13 @@ def test_recovery_requires_both_status_and_score():
         # Recovered status but score below threshold -> not counted.
         {"tic_id": "T1", "seed": 1, "case": "weak", "status": "exact", "top_score": 5.0},
         # Score above threshold but wrong status -> not counted.
-        {"tic_id": "T1", "seed": 1, "case": "moderate", "status": "not_recovered", "top_score": 20.0},
+        {
+            "tic_id": "T1",
+            "seed": 1,
+            "case": "moderate",
+            "status": "not_recovered",
+            "top_score": 20.0,
+        },
         # Both -> counted.
         {"tic_id": "T2", "seed": 1, "case": "weak", "status": "harmonic", "top_score": 15.0},
     ]

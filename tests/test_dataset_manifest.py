@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from transitforge.data.splits import SplitName, SplitRatios
@@ -12,18 +12,30 @@ def _sample_manifest() -> DatasetManifest:
         config_path="configs/smoke_dataset.yaml",
         seed=42,
         split_ratios=SplitRatios(),
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
         entries=[
             DatasetStarEntry(
-                tic_id="1", sector=1, resolved_sector=1, split=SplitName.DEV,
-                status="ok", cache_local_path="/tmp/1.fits",
+                tic_id="1",
+                sector=1,
+                resolved_sector=1,
+                split=SplitName.DEV,
+                status="ok",
+                cache_local_path="/tmp/1.fits",
             ),
             DatasetStarEntry(
-                tic_id="2", sector=None, resolved_sector=2, split=SplitName.VALIDATION,
-                status="ok", cache_local_path="/tmp/2.fits",
+                tic_id="2",
+                sector=None,
+                resolved_sector=2,
+                split=SplitName.VALIDATION,
+                status="ok",
+                cache_local_path="/tmp/2.fits",
             ),
             DatasetStarEntry(
-                tic_id="3", sector=None, split=None, status="failed", error="no data found",
+                tic_id="3",
+                sector=None,
+                split=None,
+                status="failed",
+                error="no data found",
             ),
         ],
     )

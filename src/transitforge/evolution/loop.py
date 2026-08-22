@@ -4,11 +4,11 @@ import hashlib
 import threading
 import time as time_module
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
 
 import pandas as pd
 
@@ -40,7 +40,11 @@ from transitforge.evolution.funnel import (
     recall_score_from_recall_by_case,
     run_funnel,
 )
-from transitforge.evolution.statistics import PairedBootstrapResult, holm_reject, paired_bootstrap_delta
+from transitforge.evolution.statistics import (
+    PairedBootstrapResult,
+    holm_reject,
+    paired_bootstrap_delta,
+)
 from transitforge.evolution.store import EvolutionStore
 from transitforge.llm.prompts import (
     SYSTEM_PROMPT,
@@ -92,8 +96,11 @@ def _hash_funnel_config(funnel_config: FunnelConfig) -> str:
     detector = BLSDetector()
     detector_payload = repr(
         (
-            detector.min_period_days, detector.max_period_days, detector.n_periods,
-            tuple(detector.duration_days), detector.n_top_candidates,
+            detector.min_period_days,
+            detector.max_period_days,
+            detector.n_periods,
+            tuple(detector.duration_days),
+            detector.n_top_candidates,
         )
     )
     payload = funnel_config.model_dump_json() + detector_payload
@@ -211,7 +218,9 @@ def _evaluate_one_candidate(
         f"{store.total_llm_calls_this_generation(gen)}/{budgets.max_llm_calls_per_generation} "
         f"calls used this generation"
     )
-    prompt = build_generation_prompt(parent_block, inspiration_block, archive_digest, budget_summary, diverge=diverge)
+    prompt = build_generation_prompt(
+        parent_block, inspiration_block, archive_digest, budget_summary, diverge=diverge
+    )
 
     # Attempt 0 is the real generation prompt; attempts 1..max_repair_attempts are independent
     # repair retries (each built fresh from the original `prompt`, not chained) when the previous
@@ -232,7 +241,9 @@ def _evaluate_one_candidate(
         finally:
             tracker.release_reservation(gen, llm_provider.model, attempt_prompt)
 
-        cost = estimate_cost_usd(response.model, response.input_tokens, response.output_tokens, pricing)
+        cost = estimate_cost_usd(
+            response.model, response.input_tokens, response.output_tokens, pricing
+        )
         store.insert_llm_call(
             None, gen, response.model, response.input_tokens, response.output_tokens, cost, run_id
         )
@@ -246,14 +257,24 @@ def _evaluate_one_candidate(
         return _CandidateEvalResult(None, False, None, None, None, None, None, stop_reason)
 
     parent_id = parent.candidate_id
-    inspiration_ids = [inspiration.candidate_id] if inspiration is not None and inspiration.candidate_id is not None else None
+    inspiration_ids = (
+        [inspiration.candidate_id]
+        if inspiration is not None and inspiration.candidate_id is not None
+        else None
+    )
 
     if parsed is None:
         # Persist the LAST attempt's raw text (not the first) -- it's the most-repaired version
         # and the most informative one to look at when diagnosing a systemic prompt/format issue.
         candidate_id = store.insert_candidate(
-            gen, parent_id, None, None, "llm_invalid_output",
-            raw_response_text=last_response_text, run_id=run_id, inspiration_ids=inspiration_ids,
+            gen,
+            parent_id,
+            None,
+            None,
+            "llm_invalid_output",
+            raw_response_text=last_response_text,
+            run_id=run_id,
+            inspiration_ids=inspiration_ids,
         )
         log(
             f"  candidate {candidate_id}: llm_invalid_output "
@@ -270,20 +291,43 @@ def _evaluate_one_candidate(
             seen_source_hashes.add(source_hash)
         if is_duplicate:
             candidate_id = store.insert_candidate(
-                gen, parent_id, hypothesis, source_code, "skipped_duplicate", run_id=run_id,
+                gen,
+                parent_id,
+                hypothesis,
+                source_code,
+                "skipped_duplicate",
+                run_id=run_id,
                 inspiration_ids=inspiration_ids,
             )
-            log(f"  candidate {candidate_id}: skipped_duplicate (matches an already-tried candidate's source)")
-            return _CandidateEvalResult(candidate_id, False, None, source_code, None, None, None, None)
+            log(
+                f"  candidate {candidate_id}: skipped_duplicate (matches an already-tried candidate's source)"
+            )
+            return _CandidateEvalResult(
+                candidate_id, False, None, source_code, None, None, None, None
+            )
 
     candidate_id = store.insert_candidate(
-        gen, parent_id, hypothesis, source_code, "pending", run_id=run_id, inspiration_ids=inspiration_ids
+        gen,
+        parent_id,
+        hypothesis,
+        source_code,
+        "pending",
+        run_id=run_id,
+        inspiration_ids=inspiration_ids,
     )
 
     def _on_evaluation(event: EvaluationEvent) -> None:
         store.insert_evaluation_event(
-            run_id, gen, candidate_id, event.tic_id, event.case, event.seed,
-            event.stage, event.status, event.score, event.elapsed_seconds,
+            run_id,
+            gen,
+            candidate_id,
+            event.tic_id,
+            event.case,
+            event.seed,
+            event.stage,
+            event.status,
+            event.score,
+            event.elapsed_seconds,
         )
 
     # Stage2's cheap-triage gate compares against the FIXED BLS baseline dev score, not the
@@ -291,8 +335,15 @@ def _evaluate_one_candidate(
     # and a moving threshold could kill abstaining-style detectors (good F(q), mediocre raw
     # recall) before stage3 ever scores them.
     funnel_result = run_funnel(
-        source_code, manifest, cache_dir, seed, funnel_config, budgets.max_candidate_runtime_seconds, baseline_dev_score,
-        star_cache=star_cache, max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
+        source_code,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        budgets.max_candidate_runtime_seconds,
+        baseline_dev_score,
+        star_cache=star_cache,
+        max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
         on_evaluation=_on_evaluation,
     )
 
@@ -329,12 +380,18 @@ def _evaluate_one_candidate(
             funnel_result.stage_runtimes.get(funnel_result.stage_reached, 0.0),
             0,
             funnel_result.error,
-            stage3_raw_rows=funnel_result.stage3_raw_rows if funnel_result.stage_reached == "stage3" else None,
+            stage3_raw_rows=funnel_result.stage3_raw_rows
+            if funnel_result.stage_reached == "stage3"
+            else None,
             stdout=funnel_result.error_stdout,
             stderr=funnel_result.error_stderr,
         )
 
-    final_status = funnel_result.stage_reached if funnel_result.passed else f"rejected_at_{funnel_result.stage_reached}"
+    final_status = (
+        funnel_result.stage_reached
+        if funnel_result.passed
+        else f"rejected_at_{funnel_result.stage_reached}"
+    )
     store.update_candidate_status(candidate_id, final_status)
     log(
         f"  candidate {candidate_id}: stage={funnel_result.stage_reached} "
@@ -343,7 +400,9 @@ def _evaluate_one_candidate(
 
     # Diagnostic only -- computed from whatever stage the candidate actually reached (stage3
     # preferred, falling back to stage2), never fed into promotion/scoring.
-    latest_records = funnel_result.recall_by_case.get("stage3") or funnel_result.recall_by_case.get("stage2")
+    latest_records = funnel_result.recall_by_case.get("stage3") or funnel_result.recall_by_case.get(
+        "stage2"
+    )
     if latest_records:
         deltas = recall_delta_vs_baseline(latest_records, baseline_val_recall)
         if deltas:
@@ -354,7 +413,9 @@ def _evaluate_one_candidate(
 
     stage3_records = funnel_result.recall_by_case.get("stage3")
     stage2_records = funnel_result.recall_by_case.get("stage2")
-    dev_score = recall_score_from_recall_by_case(pd.DataFrame(stage2_records)) if stage2_records else None
+    dev_score = (
+        recall_score_from_recall_by_case(pd.DataFrame(stage2_records)) if stage2_records else None
+    )
 
     return _CandidateEvalResult(
         candidate_id=candidate_id,
@@ -388,7 +449,9 @@ def _baseline_control_rows(
     rows: list[dict] = []
     for entry in manifest.stars_in_split(SplitName.VALIDATION):
         try:
-            time_arr, flux_arr, flux_err, _params = star_cache.get_or_prepare(entry, cache_dir, seed)
+            time_arr, flux_arr, flux_err, _params = star_cache.get_or_prepare(
+                entry, cache_dir, seed
+            )
         except Exception:  # noqa: BLE001 -- infra failure, isolate like the funnel does
             continue
         for control_seed in control_realization_seeds(seed, n_realizations):
@@ -431,10 +494,14 @@ def stage3_rows_for_trusted_detector(
     (_baseline_control_rows): the per-seed benchmark's control inputs are byte-identical across
     seeds (duplicated scores, not information), and the detector's F(q) threshold must rest on
     the same kind of control sample as candidates' stage3 rows or the two are not comparable."""
-    stage3_seeds = tuple(seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds)))
+    stage3_seeds = tuple(
+        seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds))
+    )
     val_dfs = []
     for stage3_seed in stage3_seeds:
-        seed_val_df, _ = run_baseline_benchmark(manifest, cache_dir, detector, stage3_seed, splits=(SplitName.VALIDATION,))
+        seed_val_df, _ = run_baseline_benchmark(
+            manifest, cache_dir, detector, stage3_seed, splits=(SplitName.VALIDATION,)
+        )
         seed_val_df = seed_val_df.copy()
         seed_val_df["seed"] = stage3_seed
         val_dfs.append(seed_val_df[seed_val_df["case"] != "control"])
@@ -469,18 +536,30 @@ def ensure_baseline_rows(
     cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}"
     cached_baseline = None if fresh_start else store.get_cached_baseline(cache_key)
     if cached_baseline is not None:
-        _log("Using cached BLS baseline benchmark (matching manifest/seed/funnel-config found in store) ...")
+        _log(
+            "Using cached BLS baseline benchmark (matching manifest/seed/funnel-config found in store) ..."
+        )
         return cached_baseline["dev_score"], cached_baseline["val_raw_rows"]
 
     _log("Benchmarking BLS baseline (generation 0 champion) ...")
-    dev_df, _outcomes = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), seed, splits=(SplitName.DEV,))
+    dev_df, _outcomes = run_baseline_benchmark(
+        manifest, cache_dir, BLSDetector(), seed, splits=(SplitName.DEV,)
+    )
     baseline_dev_score = recall_score_from_recall_by_case(recall_by_case(dev_df))
     baseline_val_rows = stage3_rows_for_trusted_detector(
         BLSDetector(), manifest, cache_dir, seed, funnel_config, star_cache
     )
-    val_score_for_cache = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(baseline_val_rows)))
+    val_score_for_cache = recall_score_from_recall_by_case(
+        recall_by_case(pd.DataFrame(baseline_val_rows))
+    )
     store.insert_baseline_cache(
-        cache_key, manifest_hash, seed, funnel_config_hash, baseline_dev_score, val_score_for_cache, baseline_val_rows,
+        cache_key,
+        manifest_hash,
+        seed,
+        funnel_config_hash,
+        baseline_dev_score,
+        val_score_for_cache,
+        baseline_val_rows,
     )
     return baseline_dev_score, baseline_val_rows
 
@@ -541,7 +620,9 @@ def run_reference_benchmark(
 
     source_hash = _hash_source(source_code)
     already_present = any(
-        e.status == REFERENCE_STATUS and e.source_code and _hash_source(e.source_code) == source_hash
+        e.status == REFERENCE_STATUS
+        and e.source_code
+        and _hash_source(e.source_code) == source_hash
         for e in archive.entries
     )
 
@@ -553,7 +634,9 @@ def run_reference_benchmark(
     rows = store.get_cached_reference_rows(ref_cache_key)
     if rows is None:
         _log(f"Benchmarking reference detector '{detector.name}' (stage3 protocol, in-process) ...")
-        rows = stage3_rows_for_trusted_detector(detector, manifest, cache_dir, seed, funnel_config, star_cache)
+        rows = stage3_rows_for_trusted_detector(
+            detector, manifest, cache_dir, seed, funnel_config, star_cache
+        )
         store.insert_reference_cache(
             ref_cache_key, manifest_hash, seed, funnel_config_hash, detector.name, rows
         )
@@ -574,7 +657,12 @@ def run_reference_benchmark(
             run_id=None,
         )
         archive_outcome = archive.insert(
-            candidate_id, scored, source_code, hypothesis, generation=0, run_id=run_id,
+            candidate_id,
+            scored,
+            source_code,
+            hypothesis,
+            generation=0,
+            run_id=run_id,
             status=REFERENCE_STATUS,
         )
 
@@ -650,8 +738,15 @@ def run_evolution(
     manifest_hash = _hash_manifest(manifest)
     funnel_config_hash = _hash_funnel_config(funnel_config)
     store.insert_run(
-        run_id, datetime.now().isoformat(), generations, population, llm_provider.model, manifest.dataset_name, seed,
-        manifest_hash, funnel_config_hash,
+        run_id,
+        datetime.now().isoformat(),
+        generations,
+        population,
+        llm_provider.model,
+        manifest.dataset_name,
+        seed,
+        manifest_hash,
+        funnel_config_hash,
     )
     tracker = BudgetTracker(budgets, store, pricing, run_id)
     # Seeded from the store, not just this process's memory, so an exact-duplicate proposal is
@@ -664,7 +759,14 @@ def run_evolution(
     star_cache = _PreparedStarCache()
 
     baseline_dev_score, baseline_val_rows = ensure_baseline_rows(
-        store, manifest, cache_dir, seed, funnel_config, star_cache, log=_log, fresh_start=fresh_start,
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        star_cache,
+        log=_log,
+        fresh_start=fresh_start,
     )
 
     # Kept separately from champion state (which gets reassigned on promotion) so every
@@ -688,12 +790,18 @@ def run_evolution(
 
     champion_val_rows = baseline_val_rows
     champion_fitness = baseline_scored.fitness or 0.0
-    champion_score = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(baseline_val_rows)))
+    champion_score = recall_score_from_recall_by_case(
+        recall_by_case(pd.DataFrame(baseline_val_rows))
+    )
     champion_source = BASELINE_SOURCE_DESCRIPTION
     champion_candidate_id: int | None = None
     champion_dev_score = baseline_dev_score
 
-    resumed = None if fresh_start else store.get_resumable_champion(manifest_hash, seed, funnel_config_hash)
+    resumed = (
+        None
+        if fresh_start
+        else store.get_resumable_champion(manifest_hash, seed, funnel_config_hash)
+    )
     if resumed is not None and resumed["val_raw_rows"] is not None:
         resumed_scored = archive.score(resumed["val_raw_rows"])
         if resumed_scored.fitness is not None:
@@ -710,10 +818,21 @@ def run_evolution(
             if resumed["dev_score"] is not None:
                 champion_dev_score = resumed["dev_score"]
 
-    history = [GenerationRecord(0, champion_candidate_id, champion_score, champion_candidate_id is not None, 0)]
+    history = [
+        GenerationRecord(
+            0, champion_candidate_id, champion_score, champion_candidate_id is not None, 0
+        )
+    ]
     store.insert_generation(
-        run_id, 0, champion_candidate_id, champion_score, false_positive_rate(champion_val_rows),
-        champion_candidate_id is not None, 0, champion_val_rows, champion_dev_score,
+        run_id,
+        0,
+        champion_candidate_id,
+        champion_score,
+        false_positive_rate(champion_val_rows),
+        champion_candidate_id is not None,
+        0,
+        champion_val_rows,
+        champion_dev_score,
     )
     stop_reason: str | None = None
 
@@ -735,18 +854,43 @@ def run_evolution(
             diverge = parent.signature != best_entry.signature
             slot_draws.append((parent, inspiration, diverge))
             store.insert_parent_sample(
-                run_id, gen, slot, parent.candidate_id,
-                inspiration.candidate_id if inspiration else None, temperature, rng_key,
+                run_id,
+                gen,
+                slot,
+                parent.candidate_id,
+                inspiration.candidate_id if inspiration else None,
+                temperature,
+                rng_key,
             )
 
         with ThreadPoolExecutor(max_workers=max(1, budgets.max_concurrent_candidates)) as executor:
             futures = [
                 executor.submit(
                     _evaluate_one_candidate,
-                    gen, slot, parent, inspiration, diverge, digest, best_entry, universe, baseline_dev_score,
-                    manifest, cache_dir, seed, llm_provider, store, tracker, budgets,
-                    funnel_config, pricing, baseline_val_recall, _log,
-                    seen_source_hashes, seen_source_hashes_lock, run_id, star_cache,
+                    gen,
+                    slot,
+                    parent,
+                    inspiration,
+                    diverge,
+                    digest,
+                    best_entry,
+                    universe,
+                    baseline_dev_score,
+                    manifest,
+                    cache_dir,
+                    seed,
+                    llm_provider,
+                    store,
+                    tracker,
+                    budgets,
+                    funnel_config,
+                    pricing,
+                    baseline_val_recall,
+                    _log,
+                    seen_source_hashes,
+                    seen_source_hashes_lock,
+                    run_id,
+                    star_cache,
                 )
                 for slot, (parent, inspiration, diverge) in enumerate(slot_draws)
             ]
@@ -768,7 +912,9 @@ def run_evolution(
                 continue
             scored = archive.score(r.stage3_raw_rows)
             if scored.signature is None or scored.fitness is None:
-                _log(f"  candidate {r.candidate_id}: F(q) undefined (no control rows) -- not archived")
+                _log(
+                    f"  candidate {r.candidate_id}: F(q) undefined (no control rows) -- not archived"
+                )
                 continue
             store.update_stage3_fitness(
                 r.candidate_id, scored.fitness, scored.q, scored.threshold, scored.signature
@@ -785,12 +931,17 @@ def run_evolution(
         promoted = False
         champion_fitness_before = champion_fitness
         if challengers:
-            with ThreadPoolExecutor(max_workers=max(1, budgets.max_concurrent_candidates)) as bootstrap_executor:
+            with ThreadPoolExecutor(
+                max_workers=max(1, budgets.max_concurrent_candidates)
+            ) as bootstrap_executor:
                 bootstrap_futures = [
                     bootstrap_executor.submit(
                         paired_bootstrap_delta,
-                        r.stage3_raw_rows, champion_val_rows, selection.q,
-                        seed=_hash64(seed, "promo", gen, r.candidate_id), n_resamples=4000,
+                        r.stage3_raw_rows,
+                        champion_val_rows,
+                        selection.q,
+                        seed=_hash64(seed, "promo", gen, r.candidate_id),
+                        n_resamples=4000,
                     )
                     for r, _f in challengers
                 ]
@@ -803,7 +954,9 @@ def run_evolution(
 
             promotable = [
                 (r, f, b, p, adj_rejected)
-                for (r, f), b, p, adj_rejected in zip(challengers, bootstrap_results, p_values, rejections)
+                for (r, f), b, p, adj_rejected in zip(
+                    challengers, bootstrap_results, p_values, rejections, strict=False
+                )
             ]
             winner = max(
                 (entry for entry in promotable if entry[4] and entry[2] is not None),
@@ -811,12 +964,23 @@ def run_evolution(
                 default=None,
             )
 
-            for r, f, b, p, adj_rejected in promotable:
+            for r, f, _b, p, adj_rejected in promotable:
                 is_winner = winner is not None and r.candidate_id == winner[0].candidate_id
                 store.insert_promotion_attempt(
-                    run_id, gen, r.candidate_id, champion_candidate_id, f, champion_fitness_before,
-                    f - champion_fitness_before, None, True, adj_rejected, p,
-                    None, is_winner, p_value_adjusted=p * len(p_values) if p is not None else None,
+                    run_id,
+                    gen,
+                    r.candidate_id,
+                    champion_candidate_id,
+                    f,
+                    champion_fitness_before,
+                    f - champion_fitness_before,
+                    None,
+                    True,
+                    adj_rejected,
+                    p,
+                    None,
+                    is_winner,
+                    p_value_adjusted=p * len(p_values) if p is not None else None,
                     test_kind="paired_bootstrap_holm",
                 )
                 if not adj_rejected:
@@ -840,10 +1004,19 @@ def run_evolution(
                     f"(dF={b.delta_observed:.4f}, p={p:.4f}, Holm family={len(p_values)})"
                 )
 
-        history.append(GenerationRecord(gen, champion_candidate_id, champion_score, promoted, candidates_tried))
+        history.append(
+            GenerationRecord(gen, champion_candidate_id, champion_score, promoted, candidates_tried)
+        )
         store.insert_generation(
-            run_id, gen, champion_candidate_id, champion_score, false_positive_rate(champion_val_rows),
-            promoted, candidates_tried, champion_val_rows if promoted else None, champion_dev_score,
+            run_id,
+            gen,
+            champion_candidate_id,
+            champion_score,
+            false_positive_rate(champion_val_rows),
+            promoted,
+            candidates_tried,
+            champion_val_rows if promoted else None,
+            champion_dev_score,
         )
 
         elapsed_minutes = (time_module.perf_counter() - gen_start) / 60.0
@@ -858,7 +1031,13 @@ def run_evolution(
     total_cost_usd = store.total_cost_usd()
     total_llm_calls = store.total_llm_calls()
     store.finish_run(
-        run_id, datetime.now().isoformat(), len(history) - 1, total_cost_usd, total_llm_calls, stop_reason, champion_score
+        run_id,
+        datetime.now().isoformat(),
+        len(history) - 1,
+        total_cost_usd,
+        total_llm_calls,
+        stop_reason,
+        champion_score,
     )
 
     return EvolutionSummary(

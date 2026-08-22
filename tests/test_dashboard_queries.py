@@ -16,41 +16,91 @@ def db_path(tmp_path):
 
     # Generation 0: baseline champion, with raw rows for CI/FPR computation.
     baseline_rows = [
-        {"tic_id": f"v{i}", "seed": 1, "case": "weak", "true_period_days": 3.0, "status": "not_recovered", "top_score": None}
+        {
+            "tic_id": f"v{i}",
+            "seed": 1,
+            "case": "weak",
+            "true_period_days": 3.0,
+            "status": "not_recovered",
+            "top_score": None,
+        }
         for i in range(4)
     ] + [
-        {"tic_id": f"v{i}", "seed": 1, "case": "control", "true_period_days": None, "top_score": 1.0 if i < 2 else None}
+        {
+            "tic_id": f"v{i}",
+            "seed": 1,
+            "case": "control",
+            "true_period_days": None,
+            "top_score": 1.0 if i < 2 else None,
+        }
         for i in range(4)
     ]
     store.insert_generation("run1", 0, None, 0.0, 0.5, False, 0, baseline_rows)
 
     # Candidate 1: promoted champion of generation 1, with a better score and better FPR.
-    candidate_id = store.insert_candidate(1, None, "try a different window", "print('hi')", "stage3", run_id="run1")
+    candidate_id = store.insert_candidate(
+        1, None, "try a different window", "print('hi')", "stage3", run_id="run1"
+    )
     store.insert_metrics(
-        candidate_id, "stage2", {"case": "weak"}, 0.6, 12.0, 9,
+        candidate_id,
+        "stage2",
+        {"case": "weak"},
+        0.6,
+        12.0,
+        9,
     )
     stage3_raw_rows = [
-        {"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0, "status": "exact", "top_score": 5.0},
+        {
+            "tic_id": "v0",
+            "seed": 1,
+            "case": "weak",
+            "true_period_days": 3.0,
+            "status": "exact",
+            "top_score": 5.0,
+        },
         {"tic_id": "v1", "seed": 1, "case": "control", "true_period_days": None, "top_score": None},
         {"tic_id": "v2", "seed": 1, "case": "control", "true_period_days": None, "top_score": 6.0},
     ]
     store.insert_metrics(
-        candidate_id, "stage3", {"case": "weak"}, 0.75, 8.0, 8, stage3_raw_rows=stage3_raw_rows,
+        candidate_id,
+        "stage3",
+        {"case": "weak"},
+        0.75,
+        8.0,
+        8,
+        stage3_raw_rows=stage3_raw_rows,
     )
     store.insert_llm_call(candidate_id, 1, "claude-sonnet-5", 1000, 2000, 0.12, "run1")
 
     gen1_rows = [
-        {"tic_id": f"v{i}", "seed": 1, "case": "weak", "true_period_days": 3.0, "status": "exact", "top_score": 5.0}
+        {
+            "tic_id": f"v{i}",
+            "seed": 1,
+            "case": "weak",
+            "true_period_days": 3.0,
+            "status": "exact",
+            "top_score": 5.0,
+        }
         for i in range(4)
     ] + [
-        {"tic_id": f"v{i}", "seed": 1, "case": "control", "true_period_days": None, "top_score": None}
+        {
+            "tic_id": f"v{i}",
+            "seed": 1,
+            "case": "control",
+            "true_period_days": None,
+            "top_score": None,
+        }
         for i in range(4)
     ]
     store.insert_generation("run1", 1, candidate_id, 0.75, 0.0, True, 1, gen1_rows)
-    store.insert_promotion_attempt("run1", 1, candidate_id, None, 0.75, 0.0, 0.75, 0.0179, True, True, 0.01, 8, True)
+    store.insert_promotion_attempt(
+        "run1", 1, candidate_id, None, 0.75, 0.0, 0.75, 0.0179, True, True, 0.01, 8, True
+    )
 
     # Candidate 2: a second candidate that was rejected, child of candidate 1.
-    rejected_id = store.insert_candidate(2, candidate_id, "another idea", "print('bye')", "rejected_at_stage2", run_id="run1")
+    rejected_id = store.insert_candidate(
+        2, candidate_id, "another idea", "print('bye')", "rejected_at_stage2", run_id="run1"
+    )
     store.insert_metrics(rejected_id, "stage2", {"case": "weak"}, 0.3, 5.0, 9, error="too slow")
 
     store.finish_run("run1", "2026-01-01T01:00:00", 1, 0.12, 1, "generations_exhausted", 0.75)
@@ -166,8 +216,15 @@ def test_load_candidates_empty_run_keeps_expected_columns(tmp_path):
 
     df = queries.load_candidates(empty_db)
     assert list(df.columns) == [
-        "id", "generation", "parent_id", "hypothesis", "status", "created_at",
-        "last_stage", "last_recall_score", "total_runtime_seconds",
+        "id",
+        "generation",
+        "parent_id",
+        "hypothesis",
+        "status",
+        "created_at",
+        "last_stage",
+        "last_recall_score",
+        "total_runtime_seconds",
     ]
     assert df.empty
     # The bug this guards against: filtering an empty DataFrame missing this column crashes
@@ -218,8 +275,12 @@ def test_load_archive_and_members(tmp_path):
     cid = store.insert_candidate(1, None, "an idea", "code", "stage3", run_id="run3")
     store.insert_metrics(cid, "stage3", None, 0.5, 1.0, 8, stage3_raw_rows=[])
     store.update_stage3_fitness(cid, 0.4, 0.1, 3.0, "ab" * 8)
-    store.insert_archive_entry("scope-x", "ab" * 8, cid, 0.4, 0.1, 3.0, 0.3, 0.5, 4, "active", 1, "run3")
-    store.insert_archive_entry("scope-x", "cd" * 8, None, 0.1, 0.1, 2.0, 0.0, 0.2, 0, "baseline", 0, "run3")
+    store.insert_archive_entry(
+        "scope-x", "ab" * 8, cid, 0.4, 0.1, 3.0, 0.3, 0.5, 4, "active", 1, "run3"
+    )
+    store.insert_archive_entry(
+        "scope-x", "cd" * 8, None, 0.1, 0.1, 2.0, 0.0, 0.2, 0, "baseline", 0, "run3"
+    )
     store.close()
 
     archive = queries.load_archive(db)
@@ -255,7 +316,9 @@ def test_load_recent_evaluation_events_since_id_and_run_id_filtering(tmp_path):
     cid = store.insert_candidate(1, None, "idea", "code", "stage3", run_id="run-a")
 
     store.insert_evaluation_event("run-a", 1, cid, "v0", "weak", 1, "stage3", "exact", 0.9, 1.0)
-    store.insert_evaluation_event("run-a", 1, cid, "v1", "weak", 1, "stage3", "not_recovered", 0.1, 1.0)
+    store.insert_evaluation_event(
+        "run-a", 1, cid, "v1", "weak", 1, "stage3", "not_recovered", 0.1, 1.0
+    )
     store.insert_evaluation_event("run-b", 1, cid, "v0", "weak", 1, "stage3", "exact", 0.9, 1.0)
     store.close()
 

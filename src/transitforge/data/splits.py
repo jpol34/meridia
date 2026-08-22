@@ -18,7 +18,7 @@ class SplitRatios(BaseModel):
     holdout: float = 0.25
 
     @model_validator(mode="after")
-    def _sums_to_one(self) -> "SplitRatios":
+    def _sums_to_one(self) -> SplitRatios:
         total = self.dev + self.validation + self.holdout
         if abs(total - 1.0) > 1e-6:
             raise ValueError(f"split ratios must sum to 1.0, got {total}")

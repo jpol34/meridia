@@ -23,7 +23,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "ruff", "pre-commit"]
 dashboard = ["streamlit>=1.38", "altair>=5", "streamlit-autorefresh>=1.0"]
 
 [project.scripts]
@@ -40,4 +40,16 @@ packages = ["src/transitforge"]
 testpaths = ["tests"]
 markers = [
     "slow: statistical simulations that take ~10s+; deselect with -m 'not slow'",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = [
+    "E501",  # line length handled by ruff format
+    "E402",  # cli/main.py loads .env before importing modules that read env vars
+    "B008",  # typer.Option(...)/typer.Argument(...) as default args is the standard Typer pattern
 ]

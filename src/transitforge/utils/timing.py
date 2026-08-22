@@ -22,7 +22,7 @@ class Timer:
     """Context manager that records wall-clock, CPU time, and (if psutil is
     available) approximate peak RSS memory for the enclosed block."""
 
-    def __enter__(self) -> "Timer":
+    def __enter__(self) -> Timer:
         self._wall_start = time.perf_counter()
         self._cpu_start = time.process_time()
         self._process = psutil.Process() if _HAS_PSUTIL else None

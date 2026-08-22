@@ -55,8 +55,16 @@ def _minimal_env() -> dict:
     time and raises if it can't)."""
     env = {}
     for key in (
-        "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "TEMP", "TMP",
-        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+        "PATH",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
     ):
         value = os.environ.get(key)
         if value:
@@ -146,30 +154,65 @@ def run_candidate_in_sandbox(
 
         if timed_out:
             return SandboxResult(
-                None, "sandbox timed out", True, memory_killed, elapsed,
-                stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
+                None,
+                "sandbox timed out",
+                True,
+                memory_killed,
+                elapsed,
+                stdout=stdout,
+                stderr=stderr,
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
             )
         if memory_killed:
             return SandboxResult(
-                None, "sandbox exceeded memory limit", False, True, elapsed,
-                stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
+                None,
+                "sandbox exceeded memory limit",
+                False,
+                True,
+                elapsed,
+                stdout=stdout,
+                stderr=stderr,
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
             )
         if not output_path.exists():
             return SandboxResult(
-                None, "sandbox produced no output (crashed)", False, False, elapsed,
-                stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
+                None,
+                "sandbox produced no output (crashed)",
+                False,
+                False,
+                elapsed,
+                stdout=stdout,
+                stderr=stderr,
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
             )
 
         payload = json.loads(output_path.read_text(encoding="utf-8"))
         if payload.get("status") != "ok":
             return SandboxResult(
-                None, payload.get("error", "unknown sandbox error"), False, False, elapsed,
-                stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
+                None,
+                payload.get("error", "unknown sandbox error"),
+                False,
+                False,
+                elapsed,
+                stdout=stdout,
+                stderr=stderr,
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
             )
 
         detection_result = DetectionResult.model_validate(payload["detection_result"])
         return SandboxResult(
-            detection_result, None, False, False, elapsed,
+            detection_result,
+            None,
+            False,
+            False,
+            elapsed,
             metadata_rejected=bool(payload.get("metadata_rejected")),
-            stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
+            stdout=stdout,
+            stderr=stderr,
+            stdout_truncated=stdout_truncated,
+            stderr_truncated=stderr_truncated,
         )

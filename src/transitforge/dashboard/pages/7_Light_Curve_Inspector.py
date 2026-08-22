@@ -6,7 +6,11 @@ import matplotlib.pyplot as plt
 import streamlit as st
 
 from transitforge.dashboard import queries
-from transitforge.dashboard.data_sources import resolve_cache_dir, resolve_db_path, resolve_manifest_path
+from transitforge.dashboard.data_sources import (
+    resolve_cache_dir,
+    resolve_db_path,
+    resolve_manifest_path,
+)
 from transitforge.dashboard.theme import configure_page
 from transitforge.data.dataset_manifest import DatasetManifest
 from transitforge.data.download import download_light_curve
@@ -37,17 +41,29 @@ if not dev_stars:
     st.info("No dev-split stars in this manifest.")
     st.stop()
 
-star_entry = st.selectbox("Star (dev split)", options=dev_stars, format_func=lambda e: f"TIC {e.tic_id} (sector {e.resolved_sector})")
+star_entry = st.selectbox(
+    "Star (dev split)",
+    options=dev_stars,
+    format_func=lambda e: f"TIC {e.tic_id} (sector {e.resolved_sector})",
+)
 seed = st.number_input("Injection seed", value=manifest.seed, step=1)
-case_rp_rs = st.selectbox("Case", options=[("easy", 0.12), ("moderate", 0.06), ("weak", 0.025), ("control (no injection)", None)], format_func=lambda c: c[0])
-show_ground_truth = st.checkbox("Show ground truth (debug) -- never affects what the detector sees", value=False)
+case_rp_rs = st.selectbox(
+    "Case",
+    options=[("easy", 0.12), ("moderate", 0.06), ("weak", 0.025), ("control (no injection)", None)],
+    format_func=lambda c: c[0],
+)
+show_ground_truth = st.checkbox(
+    "Show ground truth (debug) -- never affects what the detector sees", value=False
+)
 
 db_path = resolve_db_path(cache_dir)
 candidate_options = {"BLS baseline": None}
 if db_path.exists():
     candidates_df = queries.load_candidates(db_path)
     for _, row in candidates_df[candidates_df["last_stage"].notna()].iterrows():
-        candidate_options[f"Candidate #{row['id']} (gen {row['generation']}, {row['status']})"] = int(row["id"])
+        candidate_options[f"Candidate #{row['id']} (gen {row['generation']}, {row['status']})"] = (
+            int(row["id"])
+        )
 detector_choice = st.selectbox("Detector", options=list(candidate_options.keys()))
 
 
@@ -58,7 +74,9 @@ def _load_curve(tic_id: str, sector: int | None, cache_dir_str: str):
     return time_arr, flux_arr, flux_err, report
 
 
-time_arr, flux_arr, flux_err, cleaning_report = _load_curve(star_entry.tic_id, star_entry.resolved_sector, str(cache_dir))
+time_arr, flux_arr, flux_err, cleaning_report = _load_curve(
+    star_entry.tic_id, star_entry.resolved_sector, str(cache_dir)
+)
 
 # Ground-truth params are computed here PURELY for display -- this is the same pure function
 # _PreparedStarCache already calls (evolution/funnel.py), called again here only to draw an
@@ -83,7 +101,9 @@ if candidate_id is None:
     detection_result = detector.detect(time_arr, case_flux, flux_err)
 else:
     detail = queries.load_candidate_detail(db_path, candidate_id)
-    sandbox_result = run_candidate_in_sandbox(detail["source_code"], time_arr, case_flux, flux_err, timeout_seconds=20.0)
+    sandbox_result = run_candidate_in_sandbox(
+        detail["source_code"], time_arr, case_flux, flux_err, timeout_seconds=20.0
+    )
     detection_result = sandbox_result.detection_result
     if sandbox_result.error:
         st.error(f"Sandbox error: {sandbox_result.error}")
@@ -95,7 +115,13 @@ ax.set_ylabel("Normalized flux")
 ax.set_title(f"TIC {star_entry.tic_id} — {case_label}")
 
 if show_ground_truth and true_period is not None:
-    ax.axvline(true_t0, color="#C62828", linestyle="--", linewidth=1, label=f"ground truth t0 (P={true_period:.3f}d)")
+    ax.axvline(
+        true_t0,
+        color="#C62828",
+        linestyle="--",
+        linewidth=1,
+        label=f"ground truth t0 (P={true_period:.3f}d)",
+    )
     ax.legend(loc="upper right", fontsize=8)
 
 st.pyplot(fig)

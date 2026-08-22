@@ -26,7 +26,7 @@ DEFAULT_BLOCK_DAYS = 1.0
 def _scramble_rng_seed(seed: int, tic_id: str) -> int:
     """Deterministic per-(seed, star) RNG seed -- mixing in the tic_id so the same control seed
     doesn't apply a correlated permutation pattern across stars."""
-    digest = hashlib.sha256(f"{seed}:{tic_id}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"{seed}:{tic_id}".encode()).digest()
     return int.from_bytes(digest[:8], "big")
 
 

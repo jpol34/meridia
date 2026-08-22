@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import lightkurve as lk
@@ -38,7 +38,9 @@ def download_light_curve(
         raise DownloadError(f"MAST search failed for TIC {tic_id}: {exc}") from exc
 
     if len(search) == 0:
-        raise NoDataFoundError(f"No SPOC light curve found on MAST for TIC {tic_id} (sector={sector})")
+        raise NoDataFoundError(
+            f"No SPOC light curve found on MAST for TIC {tic_id} (sector={sector})"
+        )
 
     chosen = search[0]
     resolved_sector = int(chosen.table["sequence_number"][0])
@@ -50,7 +52,9 @@ def download_light_curve(
     try:
         lc = chosen.download(download_dir=str(cache_dir))
     except Exception as exc:
-        raise DownloadError(f"MAST download failed for TIC {tic_id} sector {resolved_sector}: {exc}") from exc
+        raise DownloadError(
+            f"MAST download failed for TIC {tic_id} sector {resolved_sector}: {exc}"
+        ) from exc
 
     local_path = lc.meta.get("FILENAME") or str(cache_dir)
     source_hash = _hash_file(local_path) if Path(local_path).exists() else ""
@@ -61,7 +65,7 @@ def download_light_curve(
         cadence=str(lc.meta.get("TIMEDEL", "unknown")),
         pipeline="SPOC",
         file_id=str(lc.meta.get("OBJECT", tic_id)),
-        downloaded_at=datetime.now(timezone.utc),
+        downloaded_at=datetime.now(UTC),
         preprocessing_version=None,
         local_path=str(local_path),
         source_hash=source_hash,

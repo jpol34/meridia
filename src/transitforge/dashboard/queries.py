@@ -62,13 +62,22 @@ def load_generation_history(db_path: Path, run_id: str | None = None) -> pd.Data
     conn = _connect(db_path)
     try:
         if run_id is None:
-            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id_row = conn.execute(
+                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
             run_id = run_id_row["run_id"] if run_id_row else None
         if run_id is None:
             return pd.DataFrame(
                 columns=[
-                    "run_id", "generation", "champion_candidate_id", "champion_recall_score",
-                    "champion_fpr", "promoted", "candidates_tried", "ci_lower", "ci_upper",
+                    "run_id",
+                    "generation",
+                    "champion_candidate_id",
+                    "champion_recall_score",
+                    "champion_fpr",
+                    "promoted",
+                    "candidates_tried",
+                    "ci_lower",
+                    "ci_upper",
                 ]
             )
         rows = conn.execute(
@@ -79,7 +88,7 @@ def load_generation_history(db_path: Path, run_id: str | None = None) -> pd.Data
 
     raw_rows_per_gen = _forward_fill_champion_raw_rows(rows)
     records = []
-    for row, raw_rows in zip(rows, raw_rows_per_gen):
+    for row, raw_rows in zip(rows, raw_rows_per_gen, strict=False):
         # n_resamples=500 (not the default 2000) -- this runs on every dashboard page load/poll
         # tick, once per generation; 2000 resamples on a ~200-row DataFrame measured ~9s/generation
         # (18s for 2 generations), too slow for an interactively-refreshing page. 500 is still a
@@ -102,8 +111,15 @@ def load_generation_history(db_path: Path, run_id: str | None = None) -> pd.Data
 
 
 _CANDIDATES_COLUMNS = [
-    "id", "generation", "parent_id", "hypothesis", "status", "created_at",
-    "last_stage", "last_recall_score", "total_runtime_seconds",
+    "id",
+    "generation",
+    "parent_id",
+    "hypothesis",
+    "status",
+    "created_at",
+    "last_stage",
+    "last_recall_score",
+    "total_runtime_seconds",
 ]
 
 
@@ -121,7 +137,9 @@ def load_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
     conn = _connect(db_path)
     try:
         if run_id is None:
-            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id_row = conn.execute(
+                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
             run_id = run_id_row["run_id"] if run_id_row else None
         if run_id is None:
             return pd.DataFrame(columns=_CANDIDATES_COLUMNS)
@@ -156,7 +174,9 @@ def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
     query-layer fix -- out of scope for this dashboard pass."""
     conn = _connect(db_path)
     try:
-        candidate = conn.execute("SELECT * FROM candidates WHERE id = ?", (candidate_id,)).fetchone()
+        candidate = conn.execute(
+            "SELECT * FROM candidates WHERE id = ?", (candidate_id,)
+        ).fetchone()
         if candidate is None:
             return None
         metric_rows = conn.execute(
@@ -210,7 +230,9 @@ def load_lineage_edges(db_path: Path, run_id: str | None = None) -> pd.DataFrame
     conn = _connect(db_path)
     try:
         if run_id is None:
-            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id_row = conn.execute(
+                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
             run_id = run_id_row["run_id"] if run_id_row else None
         if run_id is None:
             return pd.DataFrame(columns=["id", "parent_id", "generation", "status"])
@@ -226,9 +248,21 @@ def load_lineage_edges(db_path: Path, run_id: str | None = None) -> pd.DataFrame
 
 
 _PROMOTION_ATTEMPTS_COLUMNS = [
-    "id", "run_id", "generation", "candidate_id", "champion_candidate_id_before",
-    "candidate_score", "champion_score_before", "margin", "margin_required", "margin_met",
-    "significant", "p_value", "n_discordant", "promoted", "created_at",
+    "id",
+    "run_id",
+    "generation",
+    "candidate_id",
+    "champion_candidate_id_before",
+    "candidate_score",
+    "champion_score_before",
+    "margin",
+    "margin_required",
+    "margin_met",
+    "significant",
+    "p_value",
+    "n_discordant",
+    "promoted",
+    "created_at",
 ]
 
 
@@ -236,7 +270,9 @@ def load_promotion_attempts(db_path: Path, run_id: str | None = None) -> pd.Data
     conn = _connect(db_path)
     try:
         if run_id is None:
-            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id_row = conn.execute(
+                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
             run_id = run_id_row["run_id"] if run_id_row else None
         if run_id is None:
             return pd.DataFrame(columns=_PROMOTION_ATTEMPTS_COLUMNS)
@@ -261,7 +297,9 @@ def load_champion_recall_by_case(db_path: Path, run_id: str | None = None) -> pd
     conn = _connect(db_path)
     try:
         if run_id is None:
-            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id_row = conn.execute(
+                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
             run_id = run_id_row["run_id"] if run_id_row else None
         if run_id is None:
             return pd.DataFrame(columns=["generation", "case", "n", "recall", "rp_rs"])
@@ -274,11 +312,16 @@ def load_champion_recall_by_case(db_path: Path, run_id: str | None = None) -> pd
             champ_id = gen_row["champion_candidate_id"]
             if champ_id is None:
                 continue
-            metric_row = conn.execute(
-                "SELECT recall_by_case FROM candidate_metrics WHERE candidate_id = ? AND stage = 'stage3'", (champ_id,)
-            ).fetchone() or conn.execute(
-                "SELECT recall_by_case FROM candidate_metrics WHERE candidate_id = ? AND stage = 'stage2'", (champ_id,)
-            ).fetchone()
+            metric_row = (
+                conn.execute(
+                    "SELECT recall_by_case FROM candidate_metrics WHERE candidate_id = ? AND stage = 'stage3'",
+                    (champ_id,),
+                ).fetchone()
+                or conn.execute(
+                    "SELECT recall_by_case FROM candidate_metrics WHERE candidate_id = ? AND stage = 'stage2'",
+                    (champ_id,),
+                ).fetchone()
+            )
             if metric_row is None or metric_row["recall_by_case"] is None:
                 continue
             for case_row in json.loads(metric_row["recall_by_case"]):
@@ -345,11 +388,23 @@ def load_recent_evaluation_events(
     conn = _connect(db_path)
     try:
         if run_id is None:
-            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id_row = conn.execute(
+                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
             run_id = run_id_row["run_id"] if run_id_row else None
         columns = [
-            "id", "run_id", "generation", "candidate_id", "tic_id", "case_label", "seed", "stage",
-            "status", "score", "elapsed_seconds", "created_at",
+            "id",
+            "run_id",
+            "generation",
+            "candidate_id",
+            "tic_id",
+            "case_label",
+            "seed",
+            "stage",
+            "status",
+            "score",
+            "elapsed_seconds",
+            "created_at",
         ]
         if run_id is None:
             return pd.DataFrame(columns=columns)
@@ -421,8 +476,12 @@ def load_overview_metrics(db_path: Path, cache_dir: Path) -> dict:
         promoted = gen_history[gen_history["promoted"]]
         champion_row = promoted.iloc[-1] if not promoted.empty else baseline_row
 
-    baseline_score = float(baseline_row["champion_recall_score"]) if baseline_row is not None else None
-    champion_score = float(champion_row["champion_recall_score"]) if champion_row is not None else None
+    baseline_score = (
+        float(baseline_row["champion_recall_score"]) if baseline_row is not None else None
+    )
+    champion_score = (
+        float(champion_row["champion_recall_score"]) if champion_row is not None else None
+    )
     relative_improvement = (
         (champion_score - baseline_score) / baseline_score
         if baseline_score not in (None, 0) and champion_score is not None
@@ -430,18 +489,28 @@ def load_overview_metrics(db_path: Path, cache_dir: Path) -> dict:
     )
 
     total_runtime_seconds = (
-        float(candidates["total_runtime_seconds"].fillna(0.0).sum()) if not candidates.empty else 0.0
+        float(candidates["total_runtime_seconds"].fillna(0.0).sum())
+        if not candidates.empty
+        else 0.0
     )
 
     return {
         "baseline_score": baseline_score,
         "champion_score": champion_score,
-        "champion_ci": (champion_row["ci_lower"], champion_row["ci_upper"]) if champion_row is not None else None,
+        "champion_ci": (champion_row["ci_lower"], champion_row["ci_upper"])
+        if champion_row is not None
+        else None,
         "relative_improvement": relative_improvement,
-        "baseline_fpr": float(baseline_row["champion_fpr"]) if baseline_row is not None and baseline_row["champion_fpr"] is not None else None,
-        "champion_fpr": float(champion_row["champion_fpr"]) if champion_row is not None and champion_row["champion_fpr"] is not None else None,
+        "baseline_fpr": float(baseline_row["champion_fpr"])
+        if baseline_row is not None and baseline_row["champion_fpr"] is not None
+        else None,
+        "champion_fpr": float(champion_row["champion_fpr"])
+        if champion_row is not None and champion_row["champion_fpr"] is not None
+        else None,
         "experiment_count": int(len(candidates)),
-        "cumulative_llm_spend_usd": float(run_summary["total_cost_usd"]) if run_summary and run_summary["total_cost_usd"] is not None else 0.0,
+        "cumulative_llm_spend_usd": float(run_summary["total_cost_usd"])
+        if run_summary and run_summary["total_cost_usd"] is not None
+        else 0.0,
         "cumulative_detector_runtime_seconds": total_runtime_seconds,
         "storage_footprint_bytes": _cache_dir_size_bytes(cache_dir),
         "run_summary": run_summary,

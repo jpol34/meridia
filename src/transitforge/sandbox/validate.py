@@ -54,7 +54,17 @@ FORBIDDEN_IMPORT_ROOTS = {
     "threading",
 }
 
-FORBIDDEN_CALL_NAMES = {"open", "eval", "exec", "compile", "__import__", "globals", "locals", "vars", "input"}
+FORBIDDEN_CALL_NAMES = {
+    "open",
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "globals",
+    "locals",
+    "vars",
+    "input",
+}
 
 FORBIDDEN_DUNDER_ATTRS = {
     "__globals__",

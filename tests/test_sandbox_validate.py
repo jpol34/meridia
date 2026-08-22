@@ -94,7 +94,9 @@ def test_bare_class_attribute_is_allowed():
     `self.__class__.__name__`-style access getting rejected outright. Bare `.__class__` is
     harmless -- reaching anything dangerous still requires chaining to a still-forbidden dunder
     (`.__mro__`, `.__subclasses__`, `.__globals__`, ...), each caught independently."""
-    violations = validate_candidate_source("name = type(self).__class__.__name__\nDETECTOR = None\n")
+    violations = validate_candidate_source(
+        "name = type(self).__class__.__name__\nDETECTOR = None\n"
+    )
     assert violations == []
 
 

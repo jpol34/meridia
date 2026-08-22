@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time as time_module
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from transitforge.data.dataset_config import DatasetConfig
@@ -75,6 +75,6 @@ def prepare_dataset(
         config_path=config_path,
         seed=seed,
         split_ratios=ratios,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
         entries=entries,
     )
