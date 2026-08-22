@@ -158,6 +158,20 @@ CREATE TABLE IF NOT EXISTS baseline_cache (
     val_raw_rows TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS reference_cache (
+    -- Stage3-equivalent rows for a trusted REFERENCE detector (e.g. the hand-written TLS-like
+    -- control). Deliberately a separate table from baseline_cache: get_baseline_row_sets reads
+    -- that table unfiltered and replay labels every row set "BLS baseline" -- a reference row
+    -- set there would render as a phantom second baseline cluster.
+    cache_key TEXT PRIMARY KEY,
+    manifest_hash TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    funnel_config_hash TEXT NOT NULL,
+    detector_name TEXT NOT NULL,
+    val_raw_rows TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
@@ -714,6 +728,36 @@ class EvolutionStore:
                 "(cache_key, manifest_hash, seed, funnel_config_hash, dev_score, val_score, val_raw_rows, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (cache_key, manifest_hash, seed, funnel_config_hash, dev_score, val_score,
+                 json.dumps(val_raw_rows), datetime.now().isoformat()),
+            )
+            self._conn.commit()
+
+    def get_cached_reference_rows(self, cache_key: str) -> list[dict] | None:
+        """Reference-detector analogue of get_cached_baseline (rows only -- a reference has no
+        dev/champion role). None on a miss."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT val_raw_rows FROM reference_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        return None if row is None else json.loads(row["val_raw_rows"])
+
+    def insert_reference_cache(
+        self,
+        cache_key: str,
+        manifest_hash: str,
+        seed: int,
+        funnel_config_hash: str,
+        detector_name: str,
+        val_raw_rows: list[dict],
+    ) -> None:
+        """INSERT OR IGNORE for the same TOCTOU reason as insert_baseline_cache."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO reference_cache "
+                "(cache_key, manifest_hash, seed, funnel_config_hash, detector_name, val_raw_rows, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cache_key, manifest_hash, seed, funnel_config_hash, detector_name,
                  json.dumps(val_raw_rows), datetime.now().isoformat()),
             )
             self._conn.commit()

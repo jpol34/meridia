@@ -155,11 +155,24 @@ class Archive:
           identical behavior, more parsimonious program (F is identical by construction, no
           score comparison involved);
         - "cluster_member": same signature, not shorter -- recorded on the candidate row only
-          (candidates.signature makes membership reconstructible), archive unchanged."""
+          (candidates.signature makes membership reconstructible), archive unchanged.
+
+        Reference entries sit outside clustering entirely: inserting with
+        status=REFERENCE_STATUS always creates its own row (never merges into a cluster), and
+        the dedup lookup below ignores reference entries -- otherwise a candidate that evolves
+        the reference's exact behavior would be swallowed as a "member" of an unsampleable
+        cluster and permanently suppressed."""
         if scored.signature is None or scored.fitness is None:
             raise ValueError("cannot archive an unscored candidate")
 
-        existing = next((e for e in self.entries if e.signature == scored.signature), None)
+        existing = None
+        if status != REFERENCE_STATUS:
+            existing = next(
+                (e for e in self.entries
+                 if e.signature == scored.signature
+                 and e.status in (ACTIVE_STATUS, BASELINE_STATUS)),
+                None,
+            )
         if existing is not None:
             # Baseline's source_len=0 sentinel can never be undercut -- by design: the baseline
             # cluster's representative stays the baseline itself, not candidate code. Reference

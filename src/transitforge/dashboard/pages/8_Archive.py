@@ -39,8 +39,15 @@ for scope_key, scoped in archive.groupby("scope_key", sort=False):
 
     active = scoped[scoped["status"] != "evicted"]
     display = active.copy()
-    display["representative"] = display["candidate_id"].map(
-        lambda cid: "BLS baseline" if pd.isna(cid) else f"candidate {int(cid)}"
+    display["representative"] = display.apply(
+        lambda row: (
+            "BLS baseline"
+            if pd.isna(row["candidate_id"])
+            else f"reference (candidate {int(row['candidate_id'])})"
+            if row["status"] == "reference"
+            else f"candidate {int(row['candidate_id'])}"
+        ),
+        axis=1,
     )
     display["idea"] = display["hypothesis"].map(
         lambda h: (h or "").strip().splitlines()[0][:120] if isinstance(h, str) and h else ""

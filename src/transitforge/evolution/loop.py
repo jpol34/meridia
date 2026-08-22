@@ -14,10 +14,17 @@ import pandas as pd
 
 from transitforge.data.dataset_manifest import DatasetManifest
 from transitforge.data.splits import SplitName
+from transitforge.detectors.base import TransitDetector
 from transitforge.detectors.baseline.bls import BLSDetector
 from transitforge.evaluation.baseline_benchmark import recall_by_case, run_baseline_benchmark
 from transitforge.evaluation.controls import control_realization_seeds, scramble_control_flux
-from transitforge.evolution.archive import Archive, ArchiveEntry, SelectionConfig, _hash64
+from transitforge.evolution.archive import (
+    REFERENCE_STATUS,
+    Archive,
+    ArchiveEntry,
+    SelectionConfig,
+    _hash64,
+)
 from transitforge.evolution.budgets import Budgets, BudgetTracker
 from transitforge.evolution.context import (
     false_positive_rate,
@@ -32,7 +39,7 @@ from transitforge.evolution.funnel import (
     recall_score_from_recall_by_case,
     run_funnel,
 )
-from transitforge.evolution.statistics import holm_reject, paired_bootstrap_delta
+from transitforge.evolution.statistics import PairedBootstrapResult, holm_reject, paired_bootstrap_delta
 from transitforge.evolution.store import EvolutionStore
 from transitforge.llm.prompts import (
     SYSTEM_PROMPT,
@@ -353,7 +360,7 @@ def _evaluate_one_candidate(
 def _baseline_control_rows(
     manifest: DatasetManifest,
     cache_dir: Path,
-    detector: BLSDetector,
+    detector: TransitDetector,
     seed: int,
     n_realizations: int,
     star_cache: _PreparedStarCache,
@@ -392,6 +399,181 @@ def _baseline_control_rows(
                 }
             )
     return rows
+
+
+def stage3_rows_for_trusted_detector(
+    detector: TransitDetector,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    star_cache: _PreparedStarCache,
+) -> list[dict]:
+    """Stage3-equivalent validation rows for a TRUSTED in-process detector (the BLS baseline at
+    generation 0, or a hand-written reference like the TLS-like control).
+
+    Validation is benchmarked once per stage3 seed and concatenated, tagged with a "seed"
+    column -- so the rows are paired-compatible with candidates' multi-seed stage3 rows. Control
+    rows from these per-seed runs are DROPPED and replaced by realization-protocol control rows
+    (_baseline_control_rows): the per-seed benchmark's control inputs are byte-identical across
+    seeds (duplicated scores, not information), and the detector's F(q) threshold must rest on
+    the same kind of control sample as candidates' stage3 rows or the two are not comparable."""
+    stage3_seeds = tuple(seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds)))
+    val_dfs = []
+    for stage3_seed in stage3_seeds:
+        seed_val_df, _ = run_baseline_benchmark(manifest, cache_dir, detector, stage3_seed, splits=(SplitName.VALIDATION,))
+        seed_val_df = seed_val_df.copy()
+        seed_val_df["seed"] = stage3_seed
+        val_dfs.append(seed_val_df[seed_val_df["case"] != "control"])
+    val_df = pd.concat(val_dfs, ignore_index=True)
+    return val_df.to_dict(orient="records") + _baseline_control_rows(
+        manifest, cache_dir, detector, seed, funnel_config.stage3_control_seeds, star_cache
+    )
+
+
+def ensure_baseline_rows(
+    store: EvolutionStore,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    star_cache: _PreparedStarCache,
+    log: Callable[[str], None] | None = None,
+    fresh_start: bool = False,
+) -> tuple[float | None, list[dict]]:
+    """Get-or-compute the BLS baseline's dev score and stage3-equivalent validation rows,
+    cached by the content-based cache_key. The cold path always computes BOTH the dev split and
+    the validation rows before writing the cache row -- a partial row (dev_score=None) hit later
+    by `evolve` would silently zero the stage-2 dev gate (funnel.py's champion-reference
+    threshold), so no caller is allowed a validation-only write to the shared BLS key."""
+
+    def _log(msg: str) -> None:
+        if log:
+            log(msg)
+
+    manifest_hash = _hash_manifest(manifest)
+    funnel_config_hash = _hash_funnel_config(funnel_config)
+    cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}"
+    cached_baseline = None if fresh_start else store.get_cached_baseline(cache_key)
+    if cached_baseline is not None:
+        _log("Using cached BLS baseline benchmark (matching manifest/seed/funnel-config found in store) ...")
+        return cached_baseline["dev_score"], cached_baseline["val_raw_rows"]
+
+    _log("Benchmarking BLS baseline (generation 0 champion) ...")
+    dev_df, _outcomes = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), seed, splits=(SplitName.DEV,))
+    baseline_dev_score = recall_score_from_recall_by_case(recall_by_case(dev_df))
+    baseline_val_rows = stage3_rows_for_trusted_detector(
+        BLSDetector(), manifest, cache_dir, seed, funnel_config, star_cache
+    )
+    val_score_for_cache = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(baseline_val_rows)))
+    store.insert_baseline_cache(
+        cache_key, manifest_hash, seed, funnel_config_hash, baseline_dev_score, val_score_for_cache, baseline_val_rows,
+    )
+    return baseline_dev_score, baseline_val_rows
+
+
+@dataclass
+class ReferenceBenchmarkReport:
+    detector_name: str
+    already_present: bool
+    archive_outcome: str | None  # None when already_present
+    fitness_reference: float | None
+    fitness_baseline: float | None
+    threshold_reference: float | None
+    q: float
+    bootstrap: PairedBootstrapResult | None  # ΔF = F_reference - F_baseline, validation split
+
+
+def run_reference_benchmark(
+    detector: TransitDetector,
+    source_code: str,
+    hypothesis: str,
+    store: EvolutionStore,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    selection_config: SelectionConfig,
+    log: Callable[[str], None] | None = None,
+) -> ReferenceBenchmarkReport:
+    """Score a TRUSTED hand-written reference detector under the exact stage3 protocol the BLS
+    baseline gets, insert it into the behavioral archive with status='reference' (displayed,
+    never sampled as a parent, never in a prompt -- the positive-control quarantine required by
+    docs/ENDPOINT.md), and report F(q) vs the baseline with a paired star-level bootstrap.
+
+    The printed comparison is a DIAGNOSTIC on the validation split, never a result: reference
+    beating baseline validates the measurement pipeline; reference losing indicts the
+    hand-rolled reference, not the metric (the synthetic ladder in tests/test_fitness.py is the
+    metric's falsifier).
+
+    Idempotent: re-running with byte-identical detector source updates nothing. Rows are cached
+    in reference_cache (NOT baseline_cache -- replay reads that table as "the BLS baseline")."""
+
+    def _log(msg: str) -> None:
+        if log:
+            log(msg)
+
+    star_cache = _PreparedStarCache()
+    manifest_hash = _hash_manifest(manifest)
+    funnel_config_hash = _hash_funnel_config(funnel_config)
+    scope_key = f"{manifest_hash}:{funnel_config_hash}"
+    run_id = "reference-benchmark"
+
+    _, baseline_val_rows = ensure_baseline_rows(
+        store, manifest, cache_dir, seed, funnel_config, star_cache, log=_log
+    )
+    universe = item_universe_from_rows([baseline_val_rows])
+    archive = Archive(store, scope_key, universe, selection_config, seed)
+    baseline_scored = archive.seed_baseline(baseline_val_rows, run_id)
+
+    source_hash = _hash_source(source_code)
+    already_present = any(
+        e.status == REFERENCE_STATUS and e.source_code and _hash_source(e.source_code) == source_hash
+        for e in archive.entries
+    )
+
+    # Cache key carries the detector's constructor params: retuning the reference must recompute
+    # its rows, same reasoning as _hash_funnel_config embedding BLSDetector's params.
+    params_hash = hashlib.sha256(repr(sorted(vars(detector).items())).encode("utf-8")).hexdigest()
+    ref_cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}:{detector.name}:{params_hash}"
+    rows = store.get_cached_reference_rows(ref_cache_key)
+    if rows is None:
+        _log(f"Benchmarking reference detector '{detector.name}' (stage3 protocol, in-process) ...")
+        rows = stage3_rows_for_trusted_detector(detector, manifest, cache_dir, seed, funnel_config, star_cache)
+        store.insert_reference_cache(
+            ref_cache_key, manifest_hash, seed, funnel_config_hash, detector.name, rows
+        )
+    else:
+        _log(f"Using cached reference rows for '{detector.name}' ...")
+
+    scored = archive.score(rows)
+    bootstrap = paired_bootstrap_delta(rows, baseline_val_rows, selection_config.q, seed)
+
+    archive_outcome = None
+    if not already_present:
+        candidate_id = store.insert_candidate(
+            generation=0,
+            parent_id=None,
+            hypothesis=hypothesis,
+            source_code=source_code,
+            status="reference",
+            run_id=None,
+        )
+        archive_outcome = archive.insert(
+            candidate_id, scored, source_code, hypothesis, generation=0, run_id=run_id,
+            status=REFERENCE_STATUS,
+        )
+
+    return ReferenceBenchmarkReport(
+        detector_name=detector.name,
+        already_present=already_present,
+        archive_outcome=archive_outcome,
+        fitness_reference=scored.fitness,
+        fitness_baseline=baseline_scored.fitness,
+        threshold_reference=scored.threshold,
+        q=selection_config.q,
+        bootstrap=bootstrap,
+    )
 
 
 def run_evolution(
@@ -467,41 +649,9 @@ def run_evolution(
     # candidate. See _PreparedStarCache's docstring for why this is in-process-only.
     star_cache = _PreparedStarCache()
 
-    cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}"
-    cached_baseline = None if fresh_start else store.get_cached_baseline(cache_key)
-
-    if cached_baseline is not None:
-        _log("Using cached BLS baseline benchmark (matching manifest/seed/funnel-config found in store) ...")
-        baseline_dev_score = cached_baseline["dev_score"]
-        baseline_val_rows = cached_baseline["val_raw_rows"]
-    else:
-        _log("Benchmarking BLS baseline (generation 0 champion) ...")
-        dev_df, _outcomes = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), seed, splits=(SplitName.DEV,))
-        baseline_dev_score = recall_score_from_recall_by_case(recall_by_case(dev_df))
-
-        # Validation is benchmarked once per stage3 seed and concatenated, tagged with a "seed"
-        # column -- so the generation-0 baseline is paired-compatible with candidates' multi-seed
-        # stage3 rows. Control rows from these per-seed runs are DROPPED and replaced by
-        # realization-protocol control rows (_baseline_control_rows): the per-seed benchmark's
-        # control inputs are byte-identical across seeds (duplicated scores, not information),
-        # and the baseline's F(q) threshold must rest on the same kind of control sample as
-        # candidates' stage3 rows or the two are not comparable.
-        stage3_seeds = tuple(seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds)))
-        val_dfs = []
-        for stage3_seed in stage3_seeds:
-            seed_val_df, _ = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), stage3_seed, splits=(SplitName.VALIDATION,))
-            seed_val_df = seed_val_df.copy()
-            seed_val_df["seed"] = stage3_seed
-            val_dfs.append(seed_val_df[seed_val_df["case"] != "control"])
-        val_df = pd.concat(val_dfs, ignore_index=True)
-        baseline_val_rows = val_df.to_dict(orient="records") + _baseline_control_rows(
-            manifest, cache_dir, BLSDetector(), seed, funnel_config.stage3_control_seeds, star_cache
-        )
-
-        val_score_for_cache = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(baseline_val_rows)))
-        store.insert_baseline_cache(
-            cache_key, manifest_hash, seed, funnel_config_hash, baseline_dev_score, val_score_for_cache, baseline_val_rows,
-        )
+    baseline_dev_score, baseline_val_rows = ensure_baseline_rows(
+        store, manifest, cache_dir, seed, funnel_config, star_cache, log=_log, fresh_start=fresh_start,
+    )
 
     # Kept separately from champion state (which gets reassigned on promotion) so every
     # candidate's per-case delta can always be compared against the ORIGINAL BLS baseline --
