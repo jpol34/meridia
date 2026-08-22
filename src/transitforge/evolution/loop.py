@@ -80,6 +80,53 @@ class RunAlreadyInProgressError(RuntimeError):
     (a still-running original process, or a racing concurrent resume) already holds it."""
 
 
+class ResumeConfigMismatchError(RuntimeError):
+    """Raised when `--resume` targets a run whose stored `population`/`model` don't match this
+    invocation's -- resuming with different values would silently shift archive-sampling dynamics
+    and per-generation LLM-call semantics mid-run while the `runs` row (never updated on resume)
+    keeps reporting the ORIGINAL invocation's config."""
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+
+        # OpenProcess alone is NOT sufficient -- it can succeed for a PID whose process has
+        # already exited (the OS may keep the process object/PID valid briefly after exit).
+        # GetExitCodeProcess distinguishes "still running" (STILL_ACTIVE, 259) from "exited".
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, just owned by someone else
+    return True
+
+
+def _lock_is_stale(lock_path: Path) -> bool:
+    """A lock file is stale if the PID recorded in it is no longer a live process -- meaning the
+    process that held it was killed (SIGKILL, OOM, power loss) without running the `finally` that
+    would normally unlink it. Only meaningful for a lock from THIS machine; unreadable/malformed
+    content is treated as "not stale" (safe default: never steal a lock we can't verify)."""
+    try:
+        pid = int(lock_path.read_text().strip())
+    except (OSError, ValueError):
+        return False
+    return not _pid_is_alive(pid)
+
+
 @contextlib.contextmanager
 def _run_lock(cache_dir: Path, run_id: str):
     """Cross-process advisory lock (same `O_CREAT | O_EXCL` pattern as
@@ -88,7 +135,10 @@ def _run_lock(cache_dir: Path, run_id: str):
     made this practically impossible before resume was added -- resume deliberately reuses
     `run_id`, and `generations` has no uniqueness constraint on `(run_id, generation)`, so two
     concurrent invocations against the same `run_id` could otherwise both compute the same
-    `start_generation` and insert conflicting rows."""
+    `start_generation` and insert conflicting rows. The lock file records the holder's PID so a
+    process that was hard-killed (not a normal Python exception, which `finally` already handles)
+    doesn't block every future resume attempt forever -- `_lock_is_stale` detects that case and
+    the lock is reclaimed."""
     lock_path = Path(cache_dir) / f"run_{run_id}.lock"
     deadline = time_module.monotonic() + _RUN_LOCK_ACQUIRE_TIMEOUT_SECONDS
     fd = None
@@ -96,11 +146,15 @@ def _run_lock(cache_dir: Path, run_id: str):
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError as exc:
+            if _lock_is_stale(lock_path):
+                lock_path.unlink(missing_ok=True)
+                continue
             if time_module.monotonic() >= deadline:
                 raise RunAlreadyInProgressError(
                     f"run {run_id} already in progress (lock held at {lock_path})"
                 ) from exc
             time_module.sleep(_RUN_LOCK_POLL_SECONDS)
+    os.write(fd, str(os.getpid()).encode("utf-8"))
     try:
         yield
     finally:
@@ -800,6 +854,17 @@ def run_evolution(
                 "scope -- nothing to resume"
             )
         run_id, start_generation = resume_target
+        original_config = store.get_run_config(run_id)
+        if original_config is not None:
+            original_population, original_model = original_config
+            if original_population != population or original_model != llm_provider.model:
+                raise ResumeConfigMismatchError(
+                    f"--resume: run {run_id} was started with population={original_population} "
+                    f"model={original_model!r}, but this invocation has population={population} "
+                    f"model={llm_provider.model!r} -- resuming with a different population/model "
+                    "would silently change archive-sampling and per-generation call semantics "
+                    "mid-run. Re-run with the original --population/--model, or start fresh."
+                )
         if on_progress:
             on_progress(f"Resuming run {run_id} from generation {start_generation}")
     else:

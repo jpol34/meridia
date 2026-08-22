@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -1420,6 +1422,136 @@ def test_resume_lock_prevents_concurrent_run_on_same_run_id(monkeypatch, store, 
     finally:
         os.close(fd)
         lock_path.unlink(missing_ok=True)
+
+
+def test_resume_lock_reclaims_a_stale_lock_left_by_a_dead_process(monkeypatch, store, tmp_path):
+    """A hard-killed process (SIGKILL/OOM/power loss) never runs `_run_lock`'s `finally`, so its
+    lock file would otherwise block every future `--resume` attempt forever -- exactly the crash
+    scenario this feature exists for. A lock file recording a PID that's no longer alive must be
+    reclaimed, not treated as a live holder."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_pid = dead_proc.pid
+    dead_proc.wait()
+
+    lock_path = tmp_path / f"run_{run_id}.lock"
+    lock_path.write_text(str(dead_pid))
+
+    result = run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+    )
+
+    assert result.generations_run == 2
+    assert not lock_path.exists()  # released normally after this (successful) run completed
+
+
+def test_resume_with_different_population_raises_config_mismatch(monkeypatch, store):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    with pytest.raises(loop_module.ResumeConfigMismatchError):
+        run_evolution(
+            generations=1,
+            population=2,  # differs from the original invocation's population=1
+            manifest=manifest,
+            cache_dir=Path("."),
+            seed=1,
+            llm_provider=FakeLLMProvider(),
+            store=store,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            resume=True,
+        )
+
+
+def test_resume_with_different_model_raises_config_mismatch(monkeypatch, store):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    class _DifferentModelProvider(FakeLLMProvider):
+        model = "a-different-fake-model"
+
+    with pytest.raises(loop_module.ResumeConfigMismatchError):
+        run_evolution(
+            generations=1,
+            population=1,
+            manifest=manifest,
+            cache_dir=Path("."),
+            seed=1,
+            llm_provider=_DifferentModelProvider(),
+            store=store,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            resume=True,
+        )
 
 
 def test_resume_reuses_same_run_id_so_crashed_generations_llm_calls_count_toward_budget(

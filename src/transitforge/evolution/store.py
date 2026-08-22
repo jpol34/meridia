@@ -973,6 +973,19 @@ class EvolutionStore:
             "val_raw_rows": last_raw_rows,
         }
 
+    def get_run_config(self, run_id: str) -> tuple[int, str] | None:
+        """(population, model) as recorded for `run_id` at `insert_run` time -- used by
+        `run_evolution`'s resume path to reject a `--resume` invocation whose `population`/
+        `model` don't match the original run (silently proceeding would shift archive-sampling
+        and per-generation LLM-call semantics mid-run while this row keeps reporting the
+        ORIGINAL config, since resume never re-calls `insert_run`). Returns `None` if `run_id`
+        doesn't exist."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT population, model FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            return (row["population"], row["model"]) if row else None
+
     def get_last_completed_generation(
         self, manifest_hash: str, seed: int, funnel_config_hash: str
     ) -> tuple[str, int] | None:

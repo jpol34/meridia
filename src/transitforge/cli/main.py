@@ -33,6 +33,7 @@ from transitforge.evolution.archive import SelectionConfig, load_selection_confi
 from transitforge.evolution.budgets import load_budgets
 from transitforge.evolution.funnel import load_funnel_config
 from transitforge.evolution.loop import (
+    ResumeConfigMismatchError,
     ResumeTargetNotFoundError,
     RunAlreadyInProgressError,
     run_evolution,
@@ -356,11 +357,7 @@ def evolve(
             fresh_start=fresh_start,
             resume=resume,
         )
-    except ResumeTargetNotFoundError as exc:
-        store.close()
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    except RunAlreadyInProgressError as exc:
+    except (ResumeTargetNotFoundError, RunAlreadyInProgressError, ResumeConfigMismatchError) as exc:
         store.close()
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
