@@ -15,6 +15,7 @@ dependencies = [
   "matplotlib",
   "pydantic>=2",
   "typer",
+  "rich",
   "psutil",
   "setuptools",
   "pyyaml",

@@ -341,3 +341,29 @@ def test_load_recent_evaluation_events_empty_when_no_runs(tmp_path):
     store.init_schema()
     store.close()
     assert queries.load_recent_evaluation_events(empty_db).empty
+
+
+def test_load_in_flight_candidates_returns_only_pending(db_path):
+    store = EvolutionStore(db_path)
+    pending_id = store.insert_candidate(
+        2, 1, "a candidate mid-funnel", "print('running')", "pending", run_id="run1"
+    )
+    store.close()
+
+    df = queries.load_in_flight_candidates(db_path)
+    assert list(df["id"]) == [pending_id]
+    assert list(df.columns) == ["id", "generation", "parent_id", "hypothesis", "created_at"]
+
+
+def test_load_in_flight_candidates_empty_when_none_pending(db_path):
+    df = queries.load_in_flight_candidates(db_path)
+    assert df.empty
+    assert list(df.columns) == ["id", "generation", "parent_id", "hypothesis", "created_at"]
+
+
+def test_load_in_flight_candidates_empty_when_no_runs(tmp_path):
+    empty_db = tmp_path / "empty.db"
+    store = EvolutionStore(empty_db)
+    store.init_schema()
+    store.close()
+    assert queries.load_in_flight_candidates(empty_db).empty

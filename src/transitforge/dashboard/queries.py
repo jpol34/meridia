@@ -419,6 +419,37 @@ def load_recent_evaluation_events(
         conn.close()
 
 
+_IN_FLIGHT_CANDIDATES_COLUMNS = ["id", "generation", "parent_id", "hypothesis", "created_at"]
+
+
+def load_in_flight_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
+    """Candidates currently mid-funnel-evaluation (status == 'pending') for a run, defaulting to
+    the most recent run -- same convention as every other `load_*` function here. `status` is
+    rewritten away from 'pending' the instant a candidate's funnel run finishes (see
+    evolution/store.py::update_candidate_status), so this is the live "what's running right now"
+    signal, distinct from `load_candidates`' `last_stage` (which lags a full stage behind since
+    it's only written on stage completion)."""
+    conn = _connect(db_path)
+    try:
+        if run_id is None:
+            run_id_row = conn.execute(
+                "SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+            run_id = run_id_row["run_id"] if run_id_row else None
+        if run_id is None:
+            return pd.DataFrame(columns=_IN_FLIGHT_CANDIDATES_COLUMNS)
+        rows = conn.execute(
+            "SELECT id, generation, parent_id, hypothesis, created_at FROM candidates "
+            "WHERE run_id = ? AND status = 'pending' ORDER BY id",
+            (run_id,),
+        ).fetchall()
+        if not rows:
+            return pd.DataFrame(columns=_IN_FLIGHT_CANDIDATES_COLUMNS)
+        return pd.DataFrame([dict(r) for r in rows])
+    finally:
+        conn.close()
+
+
 def load_archive(db_path: Path) -> pd.DataFrame:
     """Behavioral-signature archive clusters (evolution/archive.py), newest scope first --
     columns: scope_key, signature, candidate_id (NULL = BLS baseline), fitness F(q), q,
