@@ -45,6 +45,7 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+extend-exclude = ["*.md"]  # ruff format's markdown code-fence formatting isn't wanted for docs
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -52,4 +53,5 @@ ignore = [
     "E501",  # line length handled by ruff format
     "E402",  # cli/main.py loads .env before importing modules that read env vars
     "B008",  # typer.Option(...)/typer.Argument(...) as default args is the standard Typer pattern
+    "UP042",  # str+Enum (not enum.StrEnum) is used deliberately for JSON/SQLite round-tripping
 ]
