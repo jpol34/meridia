@@ -11,3 +11,4 @@ dist/
 build/
 .env
 *.db
+HANDOFF.md
