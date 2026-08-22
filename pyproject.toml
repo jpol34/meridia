@@ -38,3 +38,6 @@ packages = ["src/transitforge"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: statistical simulations that take ~10s+; deselect with -m 'not slow'",
+]

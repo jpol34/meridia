@@ -1,0 +1,246 @@
+"""Behavioral-signature archive and softmax parent sampling -- the selection core.
+
+FunSearch-style, one island: candidates are clustered by EXACT equality of their behavioral
+signature (fitness.py::behavioral_signature -- the bit-vector of thresholded recovery outcomes),
+each cluster keeps one representative (shortest source, then lowest candidate id), and parents
+for the next generation's prompts are drawn from cluster representatives with probability
+softmax(F_c / T), temperature annealed over generations. Behaviorally new candidates are always
+admitted (novelty pressure is structural, not a bolt-on); admission never requires a
+significance test -- that's reserved for the decoupled verified-champion track (loop.py's
+Tier-2 promotion via statistics.py::paired_bootstrap_delta + holm_reject).
+
+Determinism contract: every method here is a pure function of (store state, selection config,
+run seed, generation, slot). Sampling RNG is seeded per (run_seed, generation, slot); ties in
+eviction and representative choice break on (source_len, candidate_id). Nothing reads a clock
+or unseeded RNG.
+
+Scoping: an archive instance is bound to one scope_key = f"{manifest_hash}:{funnel_config_hash}"
+-- signatures from different item universes are never comparable (different star lists, seed
+counts, or funnel settings change the bit layout), so cross-scope rows are invisible here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import yaml
+from pydantic import BaseModel
+
+from transitforge.evolution.fitness import ItemKey, ScoredRows, score_rows
+from transitforge.evolution.store import EvolutionStore
+
+BASELINE_STATUS = "baseline"
+ACTIVE_STATUS = "active"
+REFERENCE_STATUS = "reference"  # displayed, never sampled as a parent (e.g. TLS-like control)
+
+
+class SelectionConfig(BaseModel):
+    # Target false-positive rate for the matched-FPR fitness F(q). 0.10 is the mid-run floor --
+    # the control-score sample is star-limited (see configs/funnel.yaml's stage3_control_seeds
+    # comment); smaller q belongs to the holdout endpoint only.
+    q: float = 0.10
+    # Softmax temperature over cluster fitness: T anneals linearly from temperature_initial to
+    # temperature_min across anneal_generations, then stays at the floor. F is in [0, 1], so
+    # T=0.1 means a 0.05 fitness edge multiplies sampling odds by ~e^0.5 = 1.65 -- real pressure
+    # without collapsing onto the single best cluster. This is the "selectively pressure toward
+    # better iterations" dial.
+    temperature_initial: float = 0.10
+    temperature_min: float = 0.02
+    anneal_generations: int = 12
+    # Cluster capacity; eviction removes the lowest-F cluster (never baseline). Far above
+    # realistic candidate counts at current budgets -- exists so the softmax stays meaningful if
+    # the budget is ever raised.
+    archive_capacity: int = 32
+
+
+def load_selection_config(path: Path) -> SelectionConfig:
+    return SelectionConfig.model_validate(yaml.safe_load(Path(path).read_text()))
+
+
+def _hash64(*parts) -> int:
+    """First 8 bytes of sha256 over the repr of the parts -- the deterministic RNG seed
+    derivation used for parent sampling (same idiom as loop.py's content hashes)."""
+    digest = hashlib.sha256(repr(parts).encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+@dataclass
+class ArchiveEntry:
+    archive_id: int
+    signature: str
+    candidate_id: int | None  # None = the BLS baseline
+    fitness: float
+    threshold: float | None
+    recall_weak: float | None
+    recall_moderate: float | None
+    source_len: int
+    status: str
+    hypothesis: str | None = None
+    source_code: str | None = None
+
+    @property
+    def is_baseline(self) -> bool:
+        return self.status == BASELINE_STATUS
+
+
+class Archive:
+    """In-memory mirror of the `archive` table for one scope, kept consistent with the store on
+    every mutation. Load once per run_evolution call; mutations go through insert()/-helpers so
+    DB and memory never diverge."""
+
+    def __init__(
+        self,
+        store: EvolutionStore,
+        scope_key: str,
+        universe: list[ItemKey],
+        config: SelectionConfig,
+        run_seed: int,
+    ) -> None:
+        self.store = store
+        self.scope_key = scope_key
+        self.universe = universe
+        self.config = config
+        self.run_seed = run_seed
+        self.entries: list[ArchiveEntry] = [
+            ArchiveEntry(**row) for row in store.get_active_archive(scope_key)
+        ]
+
+    # ---------------------------------------------------------------- scoring
+
+    def score(self, rows: list[dict]) -> ScoredRows:
+        return score_rows(rows, self.config.q, self.universe)
+
+    # ---------------------------------------------------------------- insertion
+
+    def seed_baseline(self, rows: list[dict], run_id: str) -> ScoredRows:
+        """Ensure the BLS baseline occupies its behavioral cluster (idempotent across resumed
+        invocations sharing this scope). The baseline cluster is never evicted, so parent
+        sampling always has a floor to fall back to."""
+        scored = self.score(rows)
+        if scored.signature is None:
+            raise ValueError("baseline rows produced no scoreable signature (no control rows?)")
+        if any(e.status == BASELINE_STATUS for e in self.entries):
+            return scored
+        archive_id = self.store.insert_archive_entry(
+            self.scope_key, scored.signature, None, scored.fitness, scored.q, scored.threshold,
+            (scored.recall_by_case or {}).get("weak", {}).get("recall"),
+            (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
+            source_len=0, status=BASELINE_STATUS, generation=0, run_id=run_id,
+        )
+        self.entries.append(
+            ArchiveEntry(archive_id, scored.signature, None, scored.fitness or 0.0, scored.threshold,
+                         (scored.recall_by_case or {}).get("weak", {}).get("recall"),
+                         (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
+                         0, BASELINE_STATUS)
+        )
+        return scored
+
+    def insert(
+        self,
+        candidate_id: int,
+        scored: ScoredRows,
+        source_code: str,
+        hypothesis: str | None,
+        generation: int,
+        run_id: str,
+        status: str = ACTIVE_STATUS,
+    ) -> str:
+        """Admission per the plan's rules. Returns one of:
+        - "new_cluster": behaviorally novel, inserted (evicting the worst cluster if over
+          capacity);
+        - "replaced_representative": same signature as an existing cluster but SHORTER source --
+          identical behavior, more parsimonious program (F is identical by construction, no
+          score comparison involved);
+        - "cluster_member": same signature, not shorter -- recorded on the candidate row only
+          (candidates.signature makes membership reconstructible), archive unchanged."""
+        if scored.signature is None or scored.fitness is None:
+            raise ValueError("cannot archive an unscored candidate")
+
+        existing = next((e for e in self.entries if e.signature == scored.signature), None)
+        if existing is not None:
+            # Baseline's source_len=0 sentinel can never be undercut -- by design: the baseline
+            # cluster's representative stays the baseline itself, not candidate code. Reference
+            # entries likewise keep their own representative.
+            if existing.status == ACTIVE_STATUS and 0 < len(source_code) < existing.source_len:
+                self.store.update_archive_representative(
+                    existing.archive_id, candidate_id, len(source_code)
+                )
+                existing.candidate_id = candidate_id
+                existing.source_len = len(source_code)
+                existing.hypothesis = hypothesis
+                existing.source_code = source_code
+                return "replaced_representative"
+            return "cluster_member"
+
+        archive_id = self.store.insert_archive_entry(
+            self.scope_key, scored.signature, candidate_id, scored.fitness, scored.q, scored.threshold,
+            (scored.recall_by_case or {}).get("weak", {}).get("recall"),
+            (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
+            source_len=len(source_code), status=status, generation=generation, run_id=run_id,
+        )
+        self.entries.append(
+            ArchiveEntry(archive_id, scored.signature, candidate_id, scored.fitness, scored.threshold,
+                         (scored.recall_by_case or {}).get("weak", {}).get("recall"),
+                         (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
+                         len(source_code), status, hypothesis, source_code)
+        )
+        self._evict_if_over_capacity()
+        return "new_cluster"
+
+    def _evict_if_over_capacity(self) -> None:
+        active = [e for e in self.entries if e.status == ACTIVE_STATUS]
+        while len(active) + sum(1 for e in self.entries if e.status == BASELINE_STATUS) > self.config.archive_capacity:
+            # Lowest fitness first; ties -> longer source, then higher candidate id (older/larger
+            # loses). Baseline and reference entries are never candidates for eviction.
+            victim = min(
+                active,
+                key=lambda e: (e.fitness, -e.source_len, -(e.candidate_id or 0)),
+            )
+            self.store.evict_archive_entry(victim.archive_id)
+            self.entries.remove(victim)
+            active.remove(victim)
+
+    # ---------------------------------------------------------------- sampling
+
+    def temperature(self, generation: int) -> float:
+        cfg = self.config
+        n = max(1, cfg.anneal_generations)
+        frac = min(1.0, max(0, generation - 1) / n)
+        return max(cfg.temperature_min, cfg.temperature_initial * (1.0 - frac) + cfg.temperature_min * frac)
+
+    def sampleable(self) -> list[ArchiveEntry]:
+        """Cluster representatives eligible as parents: active + baseline, never reference
+        entries (a reference detector like the hand-written TLS-like control must not leak the
+        known answer into prompts). Sorted by (fitness desc, signature) for a deterministic
+        iteration order independent of insertion history."""
+        pool = [e for e in self.entries if e.status in (ACTIVE_STATUS, BASELINE_STATUS)]
+        return sorted(pool, key=lambda e: (-e.fitness, e.signature))
+
+    def sample_parents(self, generation: int, slot: int) -> tuple[ArchiveEntry, ArchiveEntry | None, float, str]:
+        """Draw (parent, inspiration) without replacement from cluster representatives with
+        probability softmax(F/T). Returns (parent, inspiration_or_None, temperature, rng_key).
+        With a single cluster in the archive the inspiration is None. Deterministic given
+        (run_seed, generation, slot) and archive state."""
+        pool = self.sampleable()
+        if not pool:
+            raise ValueError("archive is empty -- seed_baseline must run before sampling")
+
+        temp = self.temperature(generation)
+        rng_key = f"parents:{self.run_seed}:{generation}:{slot}"
+        rng = np.random.default_rng(_hash64(self.run_seed, "parents", generation, slot))
+
+        fitnesses = np.array([e.fitness for e in pool])
+        logits = fitnesses / temp
+        weights = np.exp(logits - logits.max())
+        probs = weights / weights.sum()
+
+        if len(pool) == 1:
+            return pool[0], None, temp, rng_key
+        idx = rng.choice(len(pool), size=2, replace=False, p=probs)
+        return pool[int(idx[0])], pool[int(idx[1])], temp, rng_key
+
+    def best(self) -> ArchiveEntry:
+        return self.sampleable()[0]

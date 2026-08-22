@@ -4,7 +4,7 @@ import hashlib
 import threading
 import time as time_module
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -16,27 +16,28 @@ from transitforge.data.dataset_manifest import DatasetManifest
 from transitforge.data.splits import SplitName
 from transitforge.detectors.baseline.bls import BLSDetector
 from transitforge.evaluation.baseline_benchmark import recall_by_case, run_baseline_benchmark
+from transitforge.evaluation.controls import control_realization_seeds, scramble_control_flux
+from transitforge.evolution.archive import Archive, ArchiveEntry, SelectionConfig, _hash64
 from transitforge.evolution.budgets import Budgets, BudgetTracker
 from transitforge.evolution.context import (
-    build_champion_summary,
     false_positive_rate,
     format_recall_delta,
     monotonicity_warning,
-    paired_significance_test,
     recall_delta_vs_baseline,
-    summarize_recent_candidates,
-    weakest_case,
 )
+from transitforge.evolution.fitness import item_universe_from_rows, unique_failures
 from transitforge.evolution.funnel import (
     FunnelConfig,
     _PreparedStarCache,
     recall_score_from_recall_by_case,
     run_funnel,
 )
+from transitforge.evolution.statistics import holm_reject, paired_bootstrap_delta
 from transitforge.evolution.store import EvolutionStore
 from transitforge.llm.prompts import (
     SYSTEM_PROMPT,
     build_generation_prompt,
+    build_program_block,
     build_repair_prompt,
     extract_hypothesis_and_code,
 )
@@ -122,16 +123,51 @@ class _CandidateEvalResult:
     dev_score: float | None
     stop_reason: str | None
     stage3_raw_rows: list[dict] | None = None
+    hypothesis: str | None = None
+
+
+def _program_block_for(entry: ArchiveEntry, label: str, best: ArchiveEntry, universe: list) -> str:
+    """Prompt block for one archive representative. The baseline cluster has no candidate module
+    -- its 'source' is the standing description of the BLS baseline, same as the old
+    champion-summary behavior."""
+    failures = None
+    if entry.signature != best.signature:
+        failures = unique_failures(entry.signature, best.signature, universe)
+    recall_by_case_view = {}
+    if entry.recall_weak is not None:
+        recall_by_case_view["weak"] = {"recall": entry.recall_weak}
+    if entry.recall_moderate is not None:
+        recall_by_case_view["moderate"] = {"recall": entry.recall_moderate}
+    return build_program_block(
+        label,
+        entry.source_code or BASELINE_SOURCE_DESCRIPTION,
+        entry.hypothesis,
+        entry.fitness,
+        recall_by_case_view or None,
+        failures,
+    )
+
+
+def _archive_digest(archive: Archive) -> str:
+    lines = []
+    for entry in archive.sampleable():
+        label = "BLS baseline" if entry.is_baseline else f"candidate {entry.candidate_id}"
+        idea = (entry.hypothesis or "").strip().splitlines()[0][:120] if entry.hypothesis else ""
+        idea_part = f" -- {idea}" if idea else ""
+        lines.append(f"- F={entry.fitness:.3f} ({label}){idea_part}")
+    return "\n".join(lines)
 
 
 def _evaluate_one_candidate(
     gen: int,
-    explore: bool,
-    champion_source: str,
-    champion_val_recall: list[dict],
-    champion_score: float,
-    champion_dev_score: float | None,
-    champion_candidate_id: int | None,
+    slot: int,
+    parent: ArchiveEntry,
+    inspiration: ArchiveEntry | None,
+    diverge: bool,
+    archive_digest: str,
+    best_entry: ArchiveEntry,
+    universe: list,
+    baseline_dev_score: float | None,
     manifest: DatasetManifest,
     cache_dir: Path,
     seed: int,
@@ -148,21 +184,26 @@ def _evaluate_one_candidate(
     run_id: str,
     star_cache: _PreparedStarCache,
 ) -> _CandidateEvalResult:
-    """One full candidate lifecycle: build prompt, call the LLM (with bounded repair retries),
-    run the staged funnel, persist to the store. Runs inside a worker thread -- every shared
-    resource it touches (`store`, `tracker`) is internally lock-protected, and every argument
-    here is read-only champion/config state snapshotted once per generation, not mutated by any
-    candidate mid-generation. Returns a small result the caller reduces over after all of a
-    generation's candidates complete."""
-    champion_summary = build_champion_summary(champion_source, champion_val_recall, champion_score)
-    weak = weakest_case(champion_val_recall)
-    recent = summarize_recent_candidates(store, 5)
+    """One full candidate lifecycle: build prompt from the slot's sampled (parent, inspiration)
+    archive representatives, call the LLM (with bounded repair retries), run the staged funnel,
+    persist to the store. Runs inside a worker thread -- every shared resource it touches
+    (`store`, `tracker`) is internally lock-protected, and every argument here is read-only
+    archive/config state snapshotted once per generation BEFORE the fan-out (parent sampling
+    happens in the main thread; see run_evolution), not mutated by any candidate mid-generation.
+    The caller reduces over results in SLOT ORDER after all of a generation's candidates
+    complete -- archive insertion and promotion never happen here."""
+    parent_block = _program_block_for(parent, "PARENT program", best_entry, universe)
+    inspiration_block = (
+        _program_block_for(inspiration, "Inspiration program", best_entry, universe)
+        if inspiration is not None and inspiration.signature != parent.signature
+        else None
+    )
     budget_summary = (
         f"${store.total_cost_usd():.4f} spent of ${budgets.max_external_spend_usd:.2f} total; "
         f"{store.total_llm_calls_this_generation(gen)}/{budgets.max_llm_calls_per_generation} "
         f"calls used this generation"
     )
-    prompt = build_generation_prompt(champion_summary, weak, recent, budget_summary, explore=explore)
+    prompt = build_generation_prompt(parent_block, inspiration_block, archive_digest, budget_summary, diverge=diverge)
 
     # Attempt 0 is the real generation prompt; attempts 1..max_repair_attempts are independent
     # repair retries (each built fresh from the original `prompt`, not chained) when the previous
@@ -196,12 +237,15 @@ def _evaluate_one_candidate(
     if stop_reason:
         return _CandidateEvalResult(None, False, None, None, None, None, None, stop_reason)
 
+    parent_id = parent.candidate_id
+    inspiration_ids = [inspiration.candidate_id] if inspiration is not None and inspiration.candidate_id is not None else None
+
     if parsed is None:
         # Persist the LAST attempt's raw text (not the first) -- it's the most-repaired version
         # and the most informative one to look at when diagnosing a systemic prompt/format issue.
         candidate_id = store.insert_candidate(
-            gen, champion_candidate_id, None, None, "llm_invalid_output",
-            raw_response_text=last_response_text, run_id=run_id,
+            gen, parent_id, None, None, "llm_invalid_output",
+            raw_response_text=last_response_text, run_id=run_id, inspiration_ids=inspiration_ids,
         )
         log(
             f"  candidate {candidate_id}: llm_invalid_output "
@@ -218,15 +262,22 @@ def _evaluate_one_candidate(
             seen_source_hashes.add(source_hash)
         if is_duplicate:
             candidate_id = store.insert_candidate(
-                gen, champion_candidate_id, hypothesis, source_code, "skipped_duplicate", run_id=run_id
+                gen, parent_id, hypothesis, source_code, "skipped_duplicate", run_id=run_id,
+                inspiration_ids=inspiration_ids,
             )
             log(f"  candidate {candidate_id}: skipped_duplicate (matches an already-tried candidate's source)")
             return _CandidateEvalResult(candidate_id, False, None, source_code, None, None, None, None)
 
-    candidate_id = store.insert_candidate(gen, champion_candidate_id, hypothesis, source_code, "pending", run_id=run_id)
+    candidate_id = store.insert_candidate(
+        gen, parent_id, hypothesis, source_code, "pending", run_id=run_id, inspiration_ids=inspiration_ids
+    )
 
+    # Stage2's cheap-triage gate compares against the FIXED BLS baseline dev score, not the
+    # moving champion's: under F(q)-driven selection candidates no longer optimize raw recall,
+    # and a moving threshold could kill abstaining-style detectors (good F(q), mediocre raw
+    # recall) before stage3 ever scores them.
     funnel_result = run_funnel(
-        source_code, manifest, cache_dir, seed, funnel_config, budgets.max_candidate_runtime_seconds, champion_dev_score,
+        source_code, manifest, cache_dir, seed, funnel_config, budgets.max_candidate_runtime_seconds, baseline_dev_score,
         star_cache=star_cache, max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
     )
 
@@ -295,7 +346,52 @@ def _evaluate_one_candidate(
         dev_score=dev_score,
         stop_reason=None,
         stage3_raw_rows=funnel_result.stage3_raw_rows,
+        hypothesis=hypothesis,
     )
+
+
+def _baseline_control_rows(
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    detector: BLSDetector,
+    seed: int,
+    n_realizations: int,
+    star_cache: _PreparedStarCache,
+) -> list[dict]:
+    """The BLS baseline's control-case rows under the SAME realization protocol candidates get
+    in stage3 (identity first, then block-scrambled variants) -- without this, the baseline's
+    F(q) threshold would rest on n duplicated copies of one score per star while candidates'
+    rest on genuinely distinct realizations, and the two would not be comparable.
+    run_baseline_benchmark's own control rows are dropped by the caller in favor of these.
+    Trusted baseline code runs in-process (no sandbox), same as run_baseline_benchmark; a star
+    that fails preparation is skipped as an isolated infra failure."""
+    rows: list[dict] = []
+    for entry in manifest.stars_in_split(SplitName.VALIDATION):
+        try:
+            time_arr, flux_arr, flux_err, _params = star_cache.get_or_prepare(entry, cache_dir, seed)
+        except Exception:  # noqa: BLE001 -- infra failure, isolate like the funnel does
+            continue
+        for control_seed in control_realization_seeds(seed, n_realizations):
+            flux = (
+                flux_arr
+                if control_seed == seed
+                else scramble_control_flux(time_arr, flux_arr, control_seed, entry.tic_id)
+            )
+            result = detector.detect(time_arr, flux, flux_err)
+            top = result.candidates[0] if result.candidates else None
+            rows.append(
+                {
+                    "tic_id": entry.tic_id,
+                    "seed": control_seed,
+                    "case": "control",
+                    "injected_rp_rs": None,
+                    "true_period_days": None,
+                    "recovered_period_days": top.period_days if top else None,
+                    "status": None,
+                    "top_score": top.score if top else None,
+                }
+            )
+    return rows
 
 
 def run_evolution(
@@ -309,29 +405,38 @@ def run_evolution(
     budgets: Budgets,
     funnel_config: FunnelConfig,
     pricing: dict,
-    explore_every: int = 3,
+    selection_config: SelectionConfig | None = None,
     on_progress: Callable[[str], None] | None = None,
     fresh_start: bool = False,
 ) -> EvolutionSummary:
-    """Gen 0's champion is either a resumed prior invocation's promoted candidate, or the BLS
-    baseline (benchmarked fresh, or loaded from cache) if nothing resumable exists or
-    `fresh_start=True`. Champion state and the baseline benchmark result both persist across
-    invocations sharing a cache dir by default -- scoped by content hashes of the exact dataset
-    manifest, seed, and funnel/baseline-detector config (see _hash_manifest/_hash_funnel_config),
-    so switching any of those never wrongly inherits an unrelated invocation's state.
-    `fresh_start=True` forces the old always-fresh behavior. Each generation runs `population`
-    candidates CONCURRENTLY (up to `budgets.max_concurrent_candidates` at a time) -- they're
-    independent of each other within a generation (each is proposed against the same fixed
-    champion, and only compared against siblings after all finish), but generations themselves
-    stay strictly sequential: generation N+1's prompt depends on generation N's actual promotion
-    decision, so there's no equivalent parallelism across generations. Promotes a new champion
-    only when BOTH conditions hold: improvement of at least `funnel_config.min_champion_margin`
-    over the incumbent's validation recall_score, AND a paired McNemar significance test
-    (context.py::paired_significance_test) on the stage3 (tic_id, seed, case) items shared between
-    champion and candidate is significant at alpha=0.05 -- guards against both a
-    large-looking-but-noisy margin and a significant-but-practically-trivial one.
-    Ties/regressions/non-significant margins all keep the incumbent, so the loop never
-    regresses."""
+    """Archive-driven selection (see evolution/archive.py): every stage3-passing candidate joins
+    a behavioral-signature-clustered archive seeded with the BLS baseline, each generation's
+    `population` slots draw their own (parent, inspiration) pair from cluster representatives by
+    softmax(F/T) BEFORE the concurrent fan-out, and the primary fitness is the threshold-matched
+    F(q) = recall at matched false-positive rate (evolution/fitness.py) -- NOT the legacy
+    unthresholded recall_score, which is still recorded for continuity/diagnostics.
+
+    Verified-champion promotion (Tier 2) is decoupled from archive admission: EVERY
+    stage3-passing challenger with F above the champion's gets a paired star-level bootstrap
+    p-value (statistics.py::paired_bootstrap_delta -- tau recomputed per resample), the family is
+    Holm-corrected at alpha=0.05, and the highest-F rejector is promoted. This replaces the old
+    argmax-McNemar gate (an uncorrected selection-of-the-maximum) and the min_champion_margin
+    dial (a rejected bootstrap null already implies a meaningful delta at these sample sizes).
+    Mid-run promotion reuses the same validation stars across generations, so these are
+    SELECTION metrics, never results -- the scientific claim belongs to the one-shot holdout
+    endpoint (docs/ENDPOINT.md).
+
+    Determinism contract: the LLM is the only stochastic operator. Parent sampling is seeded per
+    (run seed, generation, slot); the reduction, archive insertion, and promotion run after the
+    executor barrier in SLOT ORDER (futures submission order, never as_completed); all
+    tie-breaking is total-ordered. Replaying stored responses through a fake provider must
+    reproduce identical archive states, promotion decisions, and parent samples.
+
+    Baseline/resume behavior is unchanged from before: gen 0 resumes a prior promoted champion
+    or benchmarks/loads the BLS baseline, scoped by content hashes of manifest/seed/funnel
+    config. New here: the baseline's control rows are produced under the same
+    control-realization protocol as candidates (_baseline_control_rows), or its F(q) threshold
+    would not be comparable."""
 
     log_lock = threading.Lock()
 
@@ -367,58 +472,79 @@ def run_evolution(
 
     if cached_baseline is not None:
         _log("Using cached BLS baseline benchmark (matching manifest/seed/funnel-config found in store) ...")
-        champion_dev_score = cached_baseline["dev_score"]
-        champion_val_rows = cached_baseline["val_raw_rows"]
+        baseline_dev_score = cached_baseline["dev_score"]
+        baseline_val_rows = cached_baseline["val_raw_rows"]
     else:
         _log("Benchmarking BLS baseline (generation 0 champion) ...")
         dev_df, _outcomes = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), seed, splits=(SplitName.DEV,))
-        champion_dev_score = recall_score_from_recall_by_case(recall_by_case(dev_df))
+        baseline_dev_score = recall_score_from_recall_by_case(recall_by_case(dev_df))
 
         # Validation is benchmarked once per stage3 seed and concatenated, tagged with a "seed"
         # column -- so the generation-0 baseline is paired-compatible with candidates' multi-seed
-        # stage3 rows from generation 1 onward (see paired_significance_test), not just a
-        # single-seed snapshot. Reuses run_baseline_benchmark as-is; no internal modification
-        # needed since it already returns per-row tic_id/case/status.
+        # stage3 rows. Control rows from these per-seed runs are DROPPED and replaced by
+        # realization-protocol control rows (_baseline_control_rows): the per-seed benchmark's
+        # control inputs are byte-identical across seeds (duplicated scores, not information),
+        # and the baseline's F(q) threshold must rest on the same kind of control sample as
+        # candidates' stage3 rows or the two are not comparable.
         stage3_seeds = tuple(seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds)))
         val_dfs = []
         for stage3_seed in stage3_seeds:
             seed_val_df, _ = run_baseline_benchmark(manifest, cache_dir, BLSDetector(), stage3_seed, splits=(SplitName.VALIDATION,))
             seed_val_df = seed_val_df.copy()
             seed_val_df["seed"] = stage3_seed
-            val_dfs.append(seed_val_df)
+            val_dfs.append(seed_val_df[seed_val_df["case"] != "control"])
         val_df = pd.concat(val_dfs, ignore_index=True)
-        champion_val_rows = val_df.to_dict(orient="records")
-
-        val_score_for_cache = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(champion_val_rows)))
-        store.insert_baseline_cache(
-            cache_key, manifest_hash, seed, funnel_config_hash, champion_dev_score, val_score_for_cache, champion_val_rows,
+        baseline_val_rows = val_df.to_dict(orient="records") + _baseline_control_rows(
+            manifest, cache_dir, BLSDetector(), seed, funnel_config.stage3_control_seeds, star_cache
         )
 
-    champion_val_recall = recall_by_case(pd.DataFrame(champion_val_rows)).to_dict(orient="records")
-    champion_score = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(champion_val_rows)))
-    # Kept separately from champion_val_recall (which gets reassigned on promotion) so every
-    # candidate's per-case delta can always be compared against the ORIGINAL BLS baseline, not
-    # whatever the current champion happens to be -- diagnostic only, never affects promotion.
-    # Deliberately computed BEFORE any champion-resume below, and never touched by it.
-    baseline_val_recall = champion_val_recall
+        val_score_for_cache = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(baseline_val_rows)))
+        store.insert_baseline_cache(
+            cache_key, manifest_hash, seed, funnel_config_hash, baseline_dev_score, val_score_for_cache, baseline_val_rows,
+        )
+
+    # Kept separately from champion state (which gets reassigned on promotion) so every
+    # candidate's per-case delta can always be compared against the ORIGINAL BLS baseline --
+    # diagnostic only, never affects promotion. Never touched by champion-resume below.
+    baseline_val_recall = recall_by_case(pd.DataFrame(baseline_val_rows)).to_dict(orient="records")
+
+    # The behavioral archive: scoped by (manifest_hash, funnel_config_hash) -- signatures from
+    # different item universes are never comparable -- and persistent across invocations sharing
+    # this DB (same table the dashboard reads). The item universe comes from the baseline's
+    # injected rows: the full validation-star x stage3-seed x fitness-case battery.
+    selection = selection_config or SelectionConfig()
+    scope_key = f"{manifest_hash}:{funnel_config_hash}"
+    universe = item_universe_from_rows([baseline_val_rows])
+    archive = Archive(store, scope_key, universe, selection, seed)
+    baseline_scored = archive.seed_baseline(baseline_val_rows, run_id)
+    _log(
+        f"Archive: {len(archive.sampleable())} cluster(s); baseline F(q={selection.q})="
+        f"{baseline_scored.fitness:.3f} (tau={baseline_scored.threshold:.4g})"
+    )
+
+    champion_val_rows = baseline_val_rows
+    champion_fitness = baseline_scored.fitness or 0.0
+    champion_score = recall_score_from_recall_by_case(recall_by_case(pd.DataFrame(baseline_val_rows)))
     champion_source = BASELINE_SOURCE_DESCRIPTION
     champion_candidate_id: int | None = None
+    champion_dev_score = baseline_dev_score
 
     resumed = None if fresh_start else store.get_resumable_champion(manifest_hash, seed, funnel_config_hash)
-    if resumed is not None:
-        _log(
-            f"Resuming champion from a prior invocation: candidate {resumed['candidate_id']} "
-            f"(recall_score={resumed['recall_score']:.3f})"
-        )
-        champion_source = resumed["source_code"] or champion_source
-        champion_candidate_id = resumed["candidate_id"]
-        if resumed["recall_score"] is not None:
-            champion_score = resumed["recall_score"]
-        if resumed["dev_score"] is not None:
-            champion_dev_score = resumed["dev_score"]
-        if resumed["val_raw_rows"] is not None:
+    if resumed is not None and resumed["val_raw_rows"] is not None:
+        resumed_scored = archive.score(resumed["val_raw_rows"])
+        if resumed_scored.fitness is not None:
+            _log(
+                f"Resuming champion from a prior invocation: candidate {resumed['candidate_id']} "
+                f"(F={resumed_scored.fitness:.3f})"
+            )
+            champion_source = resumed["source_code"] or champion_source
+            champion_candidate_id = resumed["candidate_id"]
+            champion_fitness = resumed_scored.fitness
             champion_val_rows = resumed["val_raw_rows"]
-            champion_val_recall = recall_by_case(pd.DataFrame(champion_val_rows)).to_dict(orient="records")
+            if resumed["recall_score"] is not None:
+                champion_score = resumed["recall_score"]
+            if resumed["dev_score"] is not None:
+                champion_dev_score = resumed["dev_score"]
 
     history = [GenerationRecord(0, champion_candidate_id, champion_score, champion_candidate_id is not None, 0)]
     store.insert_generation(
@@ -428,75 +554,121 @@ def run_evolution(
     stop_reason: str | None = None
 
     for gen in range(1, generations + 1):
-        _log(f"Generation {gen}/{generations} starting (champion recall_score={champion_score:.3f}) ...")
+        _log(
+            f"Generation {gen}/{generations} starting (champion F={champion_fitness:.3f}, "
+            f"T={archive.temperature(gen):.3f}, {len(archive.sampleable())} archive cluster(s)) ..."
+        )
         gen_start = time_module.perf_counter()
-        explore = gen % explore_every == 0
+
+        # Parent sampling happens HERE, in the main thread, before the fan-out -- one seeded
+        # draw per slot, recorded to parent_samples for the determinism audit trail. The archive
+        # digest and best entry are snapshotted once so every slot sees the same state.
+        best_entry = archive.best()
+        digest = _archive_digest(archive)
+        slot_draws = []
+        for slot in range(population):
+            parent, inspiration, temperature, rng_key = archive.sample_parents(gen, slot)
+            diverge = parent.signature != best_entry.signature
+            slot_draws.append((parent, inspiration, diverge))
+            store.insert_parent_sample(
+                run_id, gen, slot, parent.candidate_id,
+                inspiration.candidate_id if inspiration else None, temperature, rng_key,
+            )
 
         with ThreadPoolExecutor(max_workers=max(1, budgets.max_concurrent_candidates)) as executor:
             futures = [
                 executor.submit(
                     _evaluate_one_candidate,
-                    gen, explore, champion_source, champion_val_recall, champion_score, champion_dev_score,
-                    champion_candidate_id, manifest, cache_dir, seed, llm_provider, store, tracker, budgets,
+                    gen, slot, parent, inspiration, diverge, digest, best_entry, universe, baseline_dev_score,
+                    manifest, cache_dir, seed, llm_provider, store, tracker, budgets,
                     funnel_config, pricing, baseline_val_recall, _log,
                     seen_source_hashes, seen_source_hashes_lock, run_id, star_cache,
                 )
-                for _ in range(population)
+                for slot, (parent, inspiration, diverge) in enumerate(slot_draws)
             ]
-            results = [f.result() for f in as_completed(futures)]
+            # Slot order, never as_completed: the reduction below (archive insertion, promotion)
+            # must be a deterministic function of the results, not of thread completion timing.
+            results = [f.result() for f in futures]
 
         candidates_tried = sum(1 for r in results if r.candidate_id is not None)
         gen_stop_reasons = [r.stop_reason for r in results if r.stop_reason]
         if gen_stop_reasons:
             stop_reason = gen_stop_reasons[0]
 
-        gen_best_candidate_id: int | None = None
-        gen_best_score: float | None = None
-        gen_best_source: str | None = None
-        gen_best_val_recall: list[dict] | None = None
-        gen_best_dev_score: float | None = None
-        gen_best_stage3_raw_rows: list[dict] | None = None
+        # Archive insertion in slot order for every stage3-passing candidate (a materially
+        # complete row set by construction -- crashed/timed-out stage3 runs have passed=False
+        # and are recorded in the store but not archived; a partial signature is not comparable).
+        challengers: list[tuple[_CandidateEvalResult, float]] = []
         for r in results:
-            if r.passed and r.recall_score is not None:
-                if gen_best_score is None or r.recall_score > gen_best_score:
-                    gen_best_score = r.recall_score
-                    gen_best_candidate_id = r.candidate_id
-                    gen_best_source = r.source_code
-                    gen_best_val_recall = r.stage3_records or []
-                    gen_best_dev_score = r.dev_score
-                    gen_best_stage3_raw_rows = r.stage3_raw_rows
+            if not (r.passed and r.stage3_raw_rows and r.candidate_id is not None):
+                continue
+            scored = archive.score(r.stage3_raw_rows)
+            if scored.signature is None or scored.fitness is None:
+                _log(f"  candidate {r.candidate_id}: F(q) undefined (no control rows) -- not archived")
+                continue
+            store.update_stage3_fitness(
+                r.candidate_id, scored.fitness, scored.q, scored.threshold, scored.signature
+            )
+            outcome = archive.insert(
+                r.candidate_id, scored, r.source_code or "", r.hypothesis, gen, run_id
+            )
+            _log(f"  candidate {r.candidate_id}: F={scored.fitness:.3f} archive={outcome}")
+            if scored.fitness > champion_fitness:
+                challengers.append((r, scored.fitness))
 
+        # Tier-2 verified-champion promotion: paired star-level bootstrap for EVERY challenger,
+        # Holm across the family -- never just the argmax.
         promoted = False
-        margin_required = funnel_config.min_champion_margin
-        champion_score_before = champion_score
-        if gen_best_score is not None and (gen_best_score - champion_score) >= margin_required:
-            sig = paired_significance_test(champion_val_rows, gen_best_stage3_raw_rows or [])
-            if sig.significant:
-                champion_score = gen_best_score
-                champion_candidate_id = gen_best_candidate_id
-                champion_source = gen_best_source or champion_source
-                champion_val_recall = gen_best_val_recall or champion_val_recall
-                champion_val_rows = gen_best_stage3_raw_rows or champion_val_rows
-                if gen_best_dev_score is not None:
-                    champion_dev_score = gen_best_dev_score
-                promoted = True
-            else:
-                _log(
-                    f"  margin met (+{gen_best_score - champion_score:.4f}) but not statistically "
-                    f"significant (p={sig.p_value:.3f}, n_discordant={sig.n_discordant}) -- not promoting"
+        champion_fitness_before = champion_fitness
+        if challengers:
+            bootstrap_results = [
+                paired_bootstrap_delta(
+                    r.stage3_raw_rows, champion_val_rows, selection.q,
+                    seed=_hash64(seed, "promo", gen, r.candidate_id), n_resamples=4000,
                 )
-            store.insert_promotion_attempt(
-                run_id, gen, gen_best_candidate_id, champion_candidate_id, gen_best_score, champion_score_before,
-                gen_best_score - champion_score_before, margin_required, True, sig.significant, sig.p_value,
-                sig.n_discordant, promoted,
+                for r, _f in challengers
+            ]
+            p_values = [b.p_value if b is not None else 1.0 for b in bootstrap_results]
+            rejections = holm_reject(p_values, alpha=0.05)
+
+            promotable = [
+                (r, f, b, p, adj_rejected)
+                for (r, f), b, p, adj_rejected in zip(challengers, bootstrap_results, p_values, rejections)
+            ]
+            winner = max(
+                (entry for entry in promotable if entry[4]),
+                key=lambda entry: (entry[1], -(entry[0].candidate_id or 0)),
+                default=None,
             )
-        elif gen_best_score is not None:
-            # Margin itself wasn't met -- record this too, so "near-miss" data is genuinely
-            # complete rather than only covering significance-test near-misses.
-            store.insert_promotion_attempt(
-                run_id, gen, gen_best_candidate_id, champion_candidate_id, gen_best_score, champion_score_before,
-                gen_best_score - champion_score_before, margin_required, False, None, None, None, False,
-            )
+
+            for r, f, b, p, adj_rejected in promotable:
+                is_winner = winner is not None and r.candidate_id == winner[0].candidate_id
+                store.insert_promotion_attempt(
+                    run_id, gen, r.candidate_id, champion_candidate_id, f, champion_fitness_before,
+                    f - champion_fitness_before, None, True, adj_rejected, p,
+                    None, is_winner, p_value_adjusted=p * len(p_values) if p is not None else None,
+                    test_kind="paired_bootstrap_holm",
+                )
+                if not adj_rejected:
+                    _log(
+                        f"  candidate {r.candidate_id}: F +{f - champion_fitness_before:.4f} over champion "
+                        f"but not significant under Holm (p={p:.3f}, family={len(p_values)}) -- not promoting"
+                    )
+
+            if winner is not None:
+                r, f, b, p, _adj = winner
+                champion_fitness = f
+                champion_score = r.recall_score if r.recall_score is not None else champion_score
+                champion_candidate_id = r.candidate_id
+                champion_source = r.source_code or champion_source
+                champion_val_rows = r.stage3_raw_rows or champion_val_rows
+                if r.dev_score is not None:
+                    champion_dev_score = r.dev_score
+                promoted = True
+                _log(
+                    f"  PROMOTED candidate {r.candidate_id}: F {champion_fitness_before:.3f} -> {f:.3f} "
+                    f"(dF={b.delta_observed:.4f}, p={p:.4f}, Holm family={len(p_values)})"
+                )
 
         history.append(GenerationRecord(gen, champion_candidate_id, champion_score, promoted, candidates_tried))
         store.insert_generation(

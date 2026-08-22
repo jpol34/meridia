@@ -125,7 +125,22 @@ def _patch_baseline(monkeypatch, call_counter: dict | None = None):
         split_values = {s.value for s in splits}
         return df[df["split"].isin(split_values)].reset_index(drop=True), []
 
+    def fake_baseline_control_rows(manifest, cache_dir, detector, seed, n_realizations, star_cache):
+        # Realization-protocol control rows for the fake baseline: distinct scores per
+        # realization (what the real _baseline_control_rows produces via block scrambling),
+        # low enough that recovered candidate scores clear the resulting tau.
+        return [
+            {
+                "tic_id": tic, "seed": seed + 500_000 * i, "case": "control",
+                "injected_rp_rs": None, "true_period_days": None,
+                "recovered_period_days": None, "status": None, "top_score": 1.0 + 0.1 * i,
+            }
+            for tic in ("v0", "v1")
+            for i in range(max(1, n_realizations))
+        ]
+
     monkeypatch.setattr(loop_module, "run_baseline_benchmark", fake_run_baseline_benchmark)
+    monkeypatch.setattr(loop_module, "_baseline_control_rows", fake_baseline_control_rows)
 
 
 @pytest.fixture
@@ -136,24 +151,48 @@ def store(tmp_path):
     s.close()
 
 
-def _passing_funnel_result(score: float, all_recovered: bool = True) -> CandidateFunnelResult:
-    """`all_recovered` controls the (tic_id, seed, case) recovery pattern used by
-    paired_significance_test -- deliberately independent of `score` (which only sets the reported
-    recall_score) so a test can force a full flip against whatever the current champion_val_rows
-    pattern is, guaranteeing a significant paired result regardless of concurrent completion
-    order. Keys (tic v0/v1, seed 1/1001) match what run_evolution actually derives for this test
-    file's manifest/seed=1/default stage3_injection_seeds=2, so they pair against the real
-    champion_val_rows built from the (mocked) baseline benchmark."""
-    status = "exact" if all_recovered else "not_recovered"
-    stage3_raw_rows = [
-        # true_period_days included (not just tic_id/seed/case/status) so a resumed champion's
-        # raw rows can also be re-aggregated via recall_by_case(), which filters on it -- real
-        # production stage3_raw_rows always carries it (funnel.py); paired_significance_test
-        # itself only reads tic_id/seed/case/status.
-        {"tic_id": tic, "seed": sd, "case": case, "status": status, "true_period_days": 3.5}
-        for tic in ("v0", "v1")
+def _passing_funnel_result(score: float, all_recovered: bool | None = None, n_recovered: int | None = None) -> CandidateFunnelResult:
+    """Fake stage3 result whose FITNESS tracks `score`: of the 8 (tic v0/v1, seed 1/1001, case
+    weak/moderate) injected items, round(score*8) are recovered (unless `n_recovered` overrides
+    the count, or `all_recovered` forces all/none) -- so under the archive's F(q) selection,
+    higher `score` means genuinely better thresholded behavior, distinct signatures, and a real
+    paired-bootstrap delta against the fake baseline (which recovers nothing). Control rows use
+    the same realization seeds as the fake baseline with scores below every recovered item's
+    score, so tau never blocks a recovered item. Keys match what run_evolution derives for this
+    test file's manifest/seed=1/default stage3_injection_seeds=2."""
+    if all_recovered is not None:
+        n_rec = 8 if all_recovered else 0
+    elif n_recovered is not None:
+        n_rec = n_recovered
+    else:
+        n_rec = round(score * 8)
+
+    # Star-interleaved enumeration: recovered items spread evenly across v0/v1, because the
+    # star-level bootstrap (correctly) cannot call an improvement concentrated on a single one
+    # of two stars significant -- a recovery pattern like that would make every promotion test
+    # fail for the right statistical reason and the wrong test reason.
+    items = [
+        (tic, sd, case)
         for sd in (1, 1001)
         for case in ("weak", "moderate")
+        for tic in ("v0", "v1")
+    ]
+    stage3_raw_rows = [
+        {
+            "tic_id": tic, "seed": sd, "case": case,
+            "status": "exact" if i < n_rec else "not_recovered",
+            "true_period_days": 3.5,
+            "top_score": 50.0 if i < n_rec else 3.0,
+        }
+        for i, (tic, sd, case) in enumerate(items)
+    ] + [
+        {
+            "tic_id": tic, "seed": 1 + 500_000 * i, "case": "control",
+            "injected_rp_rs": None, "true_period_days": None,
+            "recovered_period_days": None, "status": None, "top_score": 1.0 + 0.1 * i,
+        }
+        for tic in ("v0", "v1")
+        for i in range(8)
     ]
     return CandidateFunnelResult(
         stage_reached="stage3",
@@ -350,25 +389,25 @@ def test_unparseable_response_persists_raw_text_for_diagnosis(monkeypatch, store
     assert row["raw_response_text"] == "not the expected format at all"
 
 
-def test_champion_promotes_only_on_margin_improvement(monkeypatch, store):
+def test_champion_promotes_only_on_significant_fitness_improvement(monkeypatch, store):
+    # Gen 1's candidate recovers 4/8 items (F=0.5 vs baseline's 0.0), gen 2's recovers 8/8 (a
+    # strict superset of gen 1's recoveries, so every paired-bootstrap resample is positive) --
+    # both promotions must clear the Holm-corrected bootstrap.
+    call_specs = iter([0.5, 0.99])
     _patch_baseline(monkeypatch)
-    # Each gap well above min_champion_margin (0.0625); all_recovered alternates so each new
-    # candidate's stage3_raw_rows fully flips against whatever the current champion pattern is,
-    # guaranteeing paired_significance_test finds a significant result at every promotion step.
-    call_specs = iter([(0.5, True), (0.99, False)])
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(*next(call_specs)))
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(next(call_specs)))
 
     provider = FakeLLMProvider()
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
-    funnel_config = FunnelConfig(min_champion_margin=0.0625)
 
     summary = run_evolution(
         generations=2, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
     )
 
     assert summary.champion_history[1].promoted is True
     assert summary.champion_history[1].champion_candidate_id is not None
+    assert summary.champion_history[2].promoted is True
     assert summary.final_champion_recall_score == pytest.approx(0.99)
 
 
@@ -505,20 +544,20 @@ def test_budget_stop_halts_before_exceeding_call_cap(monkeypatch, store):
 
 
 def test_lineage_parent_id_recorded(monkeypatch, store):
+    """parent_id is now true genealogy -- the sampled parent cluster's representative. Gen 1's
+    candidate can only descend from the baseline (parent_id NULL); after it enters the archive
+    and gets promoted, later candidates sampling it as parent record its id. Also confirms the
+    parent_samples audit table mirrors the same lineage per (generation, slot)."""
+    call_specs = iter([0.5, 0.99])
     _patch_baseline(monkeypatch)
-    # Each gap well above min_champion_margin (0.0625); all_recovered alternates so each new
-    # candidate's stage3_raw_rows fully flips against whatever the current champion pattern is,
-    # guaranteeing paired_significance_test finds a significant result at every promotion step.
-    call_specs = iter([(0.5, True), (0.99, False)])
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(*next(call_specs)))
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(next(call_specs)))
 
     provider = FakeLLMProvider()
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
-    funnel_config = FunnelConfig(min_champion_margin=0.0625)
 
     summary = run_evolution(
         generations=2, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
     )
 
     gen1_champion_id = summary.champion_history[1].champion_candidate_id
@@ -526,6 +565,17 @@ def test_lineage_parent_id_recorded(monkeypatch, store):
     assert gen1_champion_id is not None
     assert gen2_champion_id is not None
     assert gen2_champion_id != gen1_champion_id
+
+    rows = store._conn.execute(
+        "SELECT id, parent_id FROM candidates ORDER BY id ASC"
+    ).fetchall()
+    parent_by_id = {r["id"]: r["parent_id"] for r in rows}
+    assert parent_by_id[gen1_champion_id] is None  # descended from the baseline cluster
+
+    samples = store._conn.execute(
+        "SELECT generation, slot, parent_candidate_id FROM parent_samples ORDER BY generation, slot"
+    ).fetchall()
+    assert [(s["generation"], s["slot"]) for s in samples] == [(1, 0), (2, 0)]
 
 
 def test_run_generation_and_promotion_records_persisted_on_promotion(monkeypatch, store):
@@ -535,16 +585,15 @@ def test_run_generation_and_promotion_records_persisted_on_promotion(monkeypatch
     passed -- previously all of this only existed in-memory (EvolutionSummary) or in
     evolve_summary.json, lost once the process exited."""
     _patch_baseline(monkeypatch)
-    call_specs = iter([(0.5, True), (0.99, False)])
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(*next(call_specs)))
+    call_specs = iter([0.5, 0.99])
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(next(call_specs)))
 
     provider = FakeLLMProvider()
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
-    funnel_config = FunnelConfig(min_champion_margin=0.0625)
 
     summary = run_evolution(
         generations=2, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
     )
 
     run_row = store._conn.execute("SELECT * FROM runs").fetchone()
@@ -565,27 +614,31 @@ def test_run_generation_and_promotion_records_persisted_on_promotion(monkeypatch
     assert [r["generation"] for r in attempt_rows] == [1, 2]  # both generations had a passing candidate
 
 
-def test_promotion_attempt_records_margin_not_met_as_near_miss(monkeypatch, store):
-    """A candidate that clears stage3 but never even meets `min_champion_margin` must still get a
-    promotion_attempts row (margin_met=False, significant=NULL since the significance test was
-    never run) -- otherwise this class of near-miss is invisible to the dashboard."""
+def test_promotion_attempt_records_not_significant_as_near_miss(monkeypatch, store):
+    """A candidate whose F beats the champion's but whose paired-bootstrap p-value fails the
+    Holm-corrected test must still get a promotion_attempts row (promoted=0,
+    test_kind='paired_bootstrap_holm') -- otherwise this class of near-miss is invisible to the
+    dashboard. One recovered item out of 8, concentrated on one of two stars, is a real-but-tiny
+    delta the 2-star bootstrap cannot call significant."""
     _patch_baseline(monkeypatch)
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.001))
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.0, n_recovered=1))
 
     provider = FakeLLMProvider()
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
-    funnel_config = FunnelConfig(min_champion_margin=0.5)  # effectively unreachable margin
 
     run_evolution(
         generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
     )
 
-    row = store._conn.execute("SELECT margin_met, significant, promoted FROM promotion_attempts").fetchone()
+    row = store._conn.execute(
+        "SELECT significant, promoted, test_kind, p_value FROM promotion_attempts"
+    ).fetchone()
     assert row is not None
-    assert row["margin_met"] == 0
-    assert row["significant"] is None
+    assert row["significant"] == 0
     assert row["promoted"] == 0
+    assert row["test_kind"] == "paired_bootstrap_holm"
+    assert row["p_value"] > 0.05
 
 
 def test_cache_hit_skips_run_baseline_benchmark_call(monkeypatch, store):

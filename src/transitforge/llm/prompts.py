@@ -60,6 +60,10 @@ Rules for the Python module:
   a few seconds). A very high-resolution search (e.g. a heavily oversampled period grid, or many
   repeated full scans) is likely to be rejected purely for exceeding the runtime budget, even if
   the idea itself is reasonable -- prefer a smarter/cheaper search over a more exhaustive one.
+- Your candidates' `score` values are compared against your scores on transit-FREE light curves:
+  a detection only counts if its score clears a high quantile of your own scores on signal-free
+  data. Scores must therefore be meaningful detection statistics that separate real signals from
+  noise -- not ranks, not constants. A detector that scores everything highly gains nothing.
 - Do not add explanatory prose outside the <hypothesis> tag and the code block.
 """
 
@@ -70,33 +74,67 @@ nothing else.
 """
 
 
-def build_generation_prompt(
-    champion_summary: str,
-    failure_slice: str,
-    recent_candidates: str,
-    budget_summary: str,
-    explore: bool = False,
+def build_program_block(
+    label: str,
+    source_text: str,
+    hypothesis: str | None,
+    fitness: float | None,
+    recall_by_case: dict | None,
+    unique_failures: list | None,
 ) -> str:
+    """One archive program as prompt context: its idea, its thresholded per-case performance,
+    the specific items it fails that the best archive member recovers, and its code."""
+    lines = [f"### {label}"]
+    if hypothesis:
+        lines.append(f"Idea: {hypothesis.strip()}")
+    if fitness is not None:
+        per_case = ""
+        if recall_by_case:
+            per_case = "  (" + ", ".join(
+                f"{case} recall {entry['recall']:.0%}" for case, entry in sorted(recall_by_case.items())
+            ) + ")"
+        lines.append(f"Fitness F(q) -- recall at matched false-positive rate: {fitness:.3f}{per_case}")
+    if unique_failures:
+        items = "; ".join(f"TIC {tic} / {case} (seed {sd})" for tic, sd, case in unique_failures)
+        lines.append(f"Items the best archive program recovers that this one misses: {items}")
+    lines.append(f"```python\n{source_text.strip()}\n```")
+    return "\n".join(lines)
+
+
+def build_generation_prompt(
+    parent_block: str,
+    inspiration_block: str | None,
+    archive_digest: str,
+    budget_summary: str,
+    diverge: bool = False,
+) -> str:
+    """FunSearch-style best-shot prompting: programs ordered ascending by fitness (inspiration
+    first, parent last -- recency/quality bias goes to the end of the prompt), plus a one-line
+    digest of every behavioral niche the archive currently holds. `diverge=True` fires when the
+    sampled parent is NOT the top cluster: the sampler deliberately handed out a weaker/different
+    lineage, and the instruction makes that intent explicit."""
     mode_instruction = (
-        "Propose a MATERIALLY DIFFERENT detection strategy from the current champion -- not a "
-        "small parameter tweak. Try a structurally different approach (different preprocessing, "
-        "a different detection statistic, an ensemble, etc.)."
-        if explore
-        else "Propose either a structural modification to the current champion, or a "
-        "materially different approach if you believe the champion's approach has a "
-        "fundamental limitation."
+        "You were deliberately given a NON-TOP program as your parent: diverge from the "
+        "top cluster's approach. Propose a MATERIALLY DIFFERENT detection strategy -- not a "
+        "small parameter tweak. Occupy a behavioral niche the archive digest doesn't already "
+        "cover, or beat one decisively."
+        if diverge
+        else "Propose either a structural improvement to the parent program, or a materially "
+        "different approach if you believe its strategy has a fundamental limitation. Ideas "
+        "from the other program shown (and the archive digest) may be combined with it."
     )
 
+    inspiration_section = f"\n{inspiration_block}\n" if inspiration_block else ""
+
     return f"""\
-Current champion:
-{champion_summary}
+Programs from the archive (ordered worst to best -- the LAST one is your parent, the primary
+program to improve on):
+{inspiration_section}
+{parent_block}
 
-Where the champion is weakest:
-{failure_slice}
-
-Recently tried approaches (avoid repeating failed ones without a new hypothesis for why they'd
-work now):
-{recent_candidates}
+Archive digest -- behavioral niches already occupied (one line per cluster; avoid re-proposing
+an equivalent of one of these unless you can beat it):
+{archive_digest}
 
 Remaining budget:
 {budget_summary}

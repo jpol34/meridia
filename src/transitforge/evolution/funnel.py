@@ -13,6 +13,7 @@ from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from transitforge.data.download import download_light_curve
 from transitforge.data.splits import SplitName
 from transitforge.evaluation.baseline_benchmark import recall_by_case
+from transitforge.evaluation.controls import control_realization_seeds, scramble_control_flux
 from transitforge.evaluation.benchmark import DEFAULT_CASES, BenchmarkCase
 from transitforge.evaluation.recovery import RecoveryStatus, classify_recovery
 from transitforge.injection.inject import inject_transit
@@ -92,6 +93,14 @@ class FunnelConfig(BaseModel):
     # fixed-answer-key risk: every generation and candidate in one `evolve` invocation still sees
     # the same fixed seed list, just more than one realization instead of exactly one.
     stage3_injection_seeds: int = 2
+    # Stage3's control (no-injection) case is evaluated against this many realizations per star:
+    # realization 0 is the real, unscrambled curve (identity -- continuity with every
+    # pre-existing control row), realizations 1..n-1 are block-scrambled variants (see
+    # evaluation/controls.py). This exists because the F(q) matched-FPR threshold is a quantile
+    # of the candidate's own control-score distribution, and a plain seed fan-out would produce
+    # byte-identical scores (control input never varied with seed) -- k copies of the same 27
+    # numbers, not k times the information. Injected cases are unaffected by this dial.
+    stage3_control_seeds: int = 8
 
 
 def load_funnel_config(path: Path) -> FunnelConfig:
@@ -142,6 +151,7 @@ def _run_stage(
     cases: tuple[BenchmarkCase, ...] = DEFAULT_CASES,
     max_concurrent_evaluations: int = 1,
     seeds: tuple[int, ...] | None = None,
+    control_seeds: tuple[int, ...] | None = None,
 ) -> tuple[list[dict], float, bool, bool, str | None]:
     """Returns (rows, elapsed_seconds_added, crashed, runtime_exceeded, crash_error). A star that
     can't even be downloaded/cleaned is skipped (infra failure, same isolation philosophy as
@@ -180,19 +190,35 @@ def _run_stage(
     Stage3 passes multiple seeds (Lever 2 -- see FunnelConfig.stage3_injection_seeds); each
     (star, case) pair is then evaluated once per seed against a distinct injection realization
     from `_PreparedStarCache` (already keyed on (tic_id, resolved_sector, seed), so this is
-    additive, not a cache redesign)."""
+    additive, not a cache redesign).
+
+    `control_seeds`: when given, the control (no-injection) case iterates over these seeds
+    instead of `seeds`, with the FIRST entry evaluated as the identity (real curve) and every
+    later entry as a block-scrambled realization (evaluation/controls.py) -- the F(q) threshold's
+    control-score sample. Cleaning is seed-independent, so control evaluations always prepare the
+    star under the ambient `seed` rather than paying a redundant clean per control seed."""
     stage_seeds = seeds if seeds is not None else (seed,)
-    work_items = [(entry, case, sd) for entry in star_entries for case in cases for sd in stage_seeds]
+    work_items = [
+        (entry, case, sd)
+        for entry in star_entries
+        for case in cases
+        for sd in ((control_seeds if control_seeds is not None else stage_seeds) if case.rp_rs is None else stage_seeds)
+    ]
 
     def _eval_one(item: tuple) -> tuple | None:
         entry, case, sd = item
+        is_control = case.rp_rs is None
+        prepare_seed = seed if is_control else sd
         try:
-            time_arr, flux_arr, flux_err, base_params = star_cache.get_or_prepare(entry, cache_dir, sd)
+            time_arr, flux_arr, flux_err, base_params = star_cache.get_or_prepare(entry, cache_dir, prepare_seed)
         except Exception:  # noqa: BLE001 -- infra failure, skip this star
             return None
 
-        if case.rp_rs is None:
-            case_flux = flux_arr
+        if is_control:
+            if control_seeds is not None and sd != control_seeds[0]:
+                case_flux = scramble_control_flux(time_arr, flux_arr, sd, entry.tic_id)
+            else:
+                case_flux = flux_arr
             true_period = None
         else:
             params = replace(base_params, rp_rs=case.rp_rs)
@@ -334,6 +360,7 @@ def run_funnel(
         tuple(c for c in DEFAULT_CASES if c.rp_rs is not None) if funnel_config.skip_control_before_stage3 else DEFAULT_CASES
     )
     stage3_seeds = tuple(seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds)))
+    stage3_control_seeds = control_realization_seeds(seed, funnel_config.stage3_control_seeds)
 
     dev_stars = manifest.stars_in_split(SplitName.DEV)
     stage1_stars = dev_stars[: funnel_config.stage1_n_dev_stars]
@@ -376,6 +403,7 @@ def run_funnel(
     stage3_rows, added, crashed, exceeded, crash_error = _run_stage(
         candidate_source, validation_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
         star_cache, crash_tolerant=True, max_concurrent_evaluations=max_concurrent_evaluations, seeds=stage3_seeds,
+        control_seeds=stage3_control_seeds,
     )
     cumulative_seconds += added
     stage_runtimes["stage3"] = added

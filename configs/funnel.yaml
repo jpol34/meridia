@@ -27,6 +27,15 @@ max_crash_fraction: 0.5
 skip_control_before_stage3: true
 # Stage3 evaluates each validation star/case against this many distinct injection realizations
 # (seeds [seed, seed+1000, ...]) instead of just the one ambient --seed, so the promotion decision
-# isn't scored against a single fixed answer key. Roughly doubles stage3 cost vs. single-seed.
-# Reduces, but does not eliminate, the fixed-answer-key risk -- see funnel.py's field docstring.
-stage3_injection_seeds: 2
+# isn't scored against a single fixed answer key. Raised 2 -> 4 with the F(q)/archive redesign:
+# more seeds is the only statistical-power lever that costs zero LLM budget, though returns
+# diminish past ~4 because the star-level variance floor is fixed at n=27 validation stars.
+# NOTE: changing this invalidates the baseline cache and champion resume via funnel_config_hash
+# (by design -- results under different seed counts are not comparable).
+stage3_injection_seeds: 4
+# Stage3 control-case realizations per star for the F(q) matched-FPR threshold: realization 0 is
+# the real unscrambled curve, 1..n-1 are block-scrambled variants (evaluation/controls.py). A
+# plain seed fan-out would be a no-op (control input never varied with seed) -- this dial only
+# helps because scrambling actually changes the flux. 27 stars x 8 realizations = 216 control
+# scores; the mid-run q floor is 0.10 regardless (the sample is still star-limited).
+stage3_control_seeds: 8

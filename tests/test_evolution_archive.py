@@ -1,0 +1,235 @@
+"""Tests for the behavioral-signature archive (evolution/archive.py) and the end-to-end
+determinism contract: two runs replaying identical LLM responses must produce identical archive
+states (keyed by signature), promotion decisions, and parent samples -- the executable form of
+the plan's "deterministic methodology" guarantee. Timestamps and autoincrement ids are excluded
+from comparison by construction (compared keys never include them)."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+
+import pytest
+
+from transitforge.evolution import loop as loop_module
+from transitforge.evolution.archive import Archive, SelectionConfig
+from transitforge.evolution.budgets import Budgets
+from transitforge.evolution.fitness import item_universe_from_rows
+from transitforge.evolution.funnel import FunnelConfig
+from transitforge.evolution.loop import run_evolution
+from transitforge.evolution.store import EvolutionStore
+from transitforge.llm.provider import LLMResponse
+
+from tests.test_evolution_loop import (
+    _PRICING,
+    _manifest,
+    _passing_funnel_result,
+    _patch_baseline,
+)
+
+
+def _rows(recovered: set[int], control_score: float = 5.0, signal_score: float = 50.0) -> list[dict]:
+    """8 injected items over 2 stars x 2 seeds x 2 cases, plus controls for both stars."""
+    items = [
+        (tic, sd, case)
+        for sd in (1, 1001)
+        for case in ("weak", "moderate")
+        for tic in ("v0", "v1")
+    ]
+    rows = [
+        {
+            "tic_id": tic, "seed": sd, "case": case,
+            "status": "exact" if i in recovered else "not_recovered",
+            "top_score": signal_score if i in recovered else signal_score * 0.1,
+        }
+        for i, (tic, sd, case) in enumerate(items)
+    ]
+    rows += [
+        {"tic_id": tic, "seed": 1 + 500_000 * i, "case": "control", "status": None, "top_score": control_score}
+        for tic in ("v0", "v1")
+        for i in range(4)
+    ]
+    return rows
+
+
+@pytest.fixture
+def archive_env(tmp_path):
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+    baseline_rows = _rows(set())
+    universe = item_universe_from_rows([baseline_rows])
+    archive = Archive(store, "scope-a", universe, SelectionConfig(), run_seed=42)
+    archive.seed_baseline(baseline_rows, "run-1")
+    yield store, archive, universe
+    store.close()
+
+
+def _insert_candidate(store, source: str) -> int:
+    return store.insert_candidate(1, None, "h", source, "stage3", run_id="run-1")
+
+
+def test_new_behavior_is_new_cluster(archive_env):
+    store, archive, _ = archive_env
+    cid = _insert_candidate(store, "x" * 100)
+    outcome = archive.insert(cid, archive.score(_rows({0, 1})), "x" * 100, "h", 1, "run-1")
+    assert outcome == "new_cluster"
+    assert len(archive.sampleable()) == 2
+
+
+def test_same_behavior_shorter_source_replaces_representative(archive_env):
+    store, archive, _ = archive_env
+    long_id = _insert_candidate(store, "y" * 200)
+    archive.insert(long_id, archive.score(_rows({0, 1})), "y" * 200, "h", 1, "run-1")
+
+    short_id = _insert_candidate(store, "z" * 50)
+    outcome = archive.insert(short_id, archive.score(_rows({0, 1}, signal_score=99.0)), "z" * 50, "h2", 1, "run-1")
+    assert outcome == "replaced_representative"
+
+    entry = next(e for e in archive.entries if e.candidate_id == short_id)
+    assert entry.source_len == 50
+
+    longer_id = _insert_candidate(store, "w" * 500)
+    assert archive.insert(longer_id, archive.score(_rows({0, 1})), "w" * 500, "h3", 1, "run-1") == "cluster_member"
+
+
+def test_baseline_cluster_representative_is_never_undercut(archive_env):
+    store, archive, _ = archive_env
+    cid = _insert_candidate(store, "q" * 10)
+    # Same behavior as baseline (nothing recovered) -> baseline's cluster; source_len=0 sentinel
+    # means no candidate can replace the baseline as representative.
+    outcome = archive.insert(cid, archive.score(_rows(set())), "q" * 10, "h", 1, "run-1")
+    assert outcome == "cluster_member"
+    baseline_entry = next(e for e in archive.entries if e.is_baseline)
+    assert baseline_entry.candidate_id is None
+
+
+def test_eviction_removes_lowest_fitness_never_baseline(tmp_path):
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+    baseline_rows = _rows(set())
+    universe = item_universe_from_rows([baseline_rows])
+    archive = Archive(store, "s", universe, SelectionConfig(archive_capacity=3), run_seed=1)
+    archive.seed_baseline(baseline_rows, "r")
+
+    ids = []
+    for recovered in ({0}, {0, 1}, {0, 1, 2}):
+        cid = store.insert_candidate(1, None, "h", "s" * len(recovered), "stage3", run_id="r")
+        ids.append(cid)
+        archive.insert(cid, archive.score(_rows(recovered)), "s" * len(recovered), "h", 1, "r")
+
+    # Capacity 3 = baseline + two actives; the {0} cluster (lowest F) must have been evicted.
+    active_ids = {e.candidate_id for e in archive.sampleable()}
+    assert None in active_ids  # baseline survives
+    assert ids[0] not in active_ids
+    assert ids[1] in active_ids and ids[2] in active_ids
+
+    evicted = store._conn.execute("SELECT status FROM archive WHERE candidate_id = ?", (ids[0],)).fetchone()
+    assert evicted["status"] == "evicted"
+    store.close()
+
+
+def test_temperature_anneals_to_floor(archive_env):
+    _, archive, _ = archive_env
+    t1 = archive.temperature(1)
+    t_mid = archive.temperature(7)
+    t_late = archive.temperature(100)
+    assert t1 == pytest.approx(archive.config.temperature_initial)
+    assert t1 > t_mid > archive.config.temperature_min - 1e-9
+    assert t_late == pytest.approx(archive.config.temperature_min)
+
+
+def test_sampling_is_deterministic_and_pressure_favors_fitness(archive_env):
+    store, archive, _ = archive_env
+    for recovered, src in (({0, 1, 2, 3, 4, 5}, "a" * 10), ({0}, "b" * 10)):
+        cid = _insert_candidate(store, src)
+        archive.insert(cid, archive.score(_rows(recovered)), src, "h", 1, "run-1")
+
+    first = archive.sample_parents(1, 0)
+    second = archive.sample_parents(1, 0)
+    assert (first[0].signature, first[1].signature if first[1] else None) == (
+        second[0].signature, second[1].signature if second[1] else None
+    )
+
+    best_sig = archive.best().signature
+    hits = sum(archive.sample_parents(1, slot)[0].signature == best_sig for slot in range(200))
+    assert hits > 120  # softmax at T=0.1 must clearly favor the best cluster over 3 clusters
+
+
+def test_reference_entries_are_never_sampled(archive_env):
+    store, archive, _ = archive_env
+    cid = _insert_candidate(store, "tls" * 20)
+    archive.insert(cid, archive.score(_rows(set(range(8)))), "tls" * 20, "TLS-like", 1, "run-1",
+                   status="reference")
+    assert all(e.status != "reference" for e in archive.sampleable())
+    # And it must not be the "best" entry the prompts are steered by.
+    assert archive.best().candidate_id != cid
+
+
+class _ScriptedLLMProvider:
+    """Returns a fixed sequence of distinct valid responses -- the replay stand-in. Thread-safe
+    but intended for max_concurrent_candidates=1, where call order is deterministic."""
+
+    model = "fake-model"
+
+    def __init__(self):
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    def generate(self, system, prompt):
+        with self._lock:
+            self.calls += 1
+            n = self.calls
+        text = (
+            f"<hypothesis>\nScripted idea {n}.\n</hypothesis>\n\n"
+            f"```python\n# scripted candidate {n}\nDETECTOR = None\n```"
+        )
+        return LLMResponse(text=text, input_tokens=10, output_tokens=10, model=self.model)
+
+
+def _run_once(tmp_path, name, monkeypatch):
+    store = EvolutionStore(tmp_path / f"{name}.db")
+    store.init_schema()
+
+    scores = iter([0.25, 0.5, 0.75, 1.0])
+
+    def fake_run_funnel(*a, **kw):
+        return _passing_funnel_result(next(scores))
+
+    monkeypatch.setattr(loop_module, "run_funnel", fake_run_funnel)
+
+    run_evolution(
+        generations=2, population=2, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=_ScriptedLLMProvider(), store=store,
+        budgets=Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0,
+                        max_concurrent_candidates=1),
+        funnel_config=FunnelConfig(), pricing=_PRICING,
+    )
+
+    archive_state = store._conn.execute(
+        "SELECT cluster_signature, fitness, source_len, status FROM archive ORDER BY cluster_signature"
+    ).fetchall()
+    promotions = store._conn.execute(
+        "SELECT generation, margin, significant, promoted, test_kind FROM promotion_attempts "
+        "ORDER BY generation, candidate_id"
+    ).fetchall()
+    samples = store._conn.execute(
+        "SELECT generation, slot, temperature, rng_key FROM parent_samples ORDER BY generation, slot"
+    ).fetchall()
+    state = (
+        [tuple(r) for r in archive_state],
+        [tuple(r) for r in promotions],
+        [tuple(r) for r in samples],
+    )
+    store.close()
+    return state
+
+
+def test_end_to_end_semantic_determinism(tmp_path, monkeypatch):
+    """The plan's Phase 3 acceptance: two runs with identical scripted responses produce
+    identical archive states (keyed by signature -- no timestamps, no autoincrement ids),
+    identical promotion decisions, and identical parent samples per (generation, slot)."""
+    _patch_baseline(monkeypatch)
+    first = _run_once(tmp_path, "a", monkeypatch)
+    _patch_baseline(monkeypatch)
+    second = _run_once(tmp_path, "b", monkeypatch)
+    assert first == second
