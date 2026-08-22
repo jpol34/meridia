@@ -42,5 +42,5 @@ class DatasetManifest(BaseModel):
         path.write_text(self.model_dump_json(indent=2))
 
     @classmethod
-    def load(cls, path: Path) -> "DatasetManifest":
+    def load(cls, path: Path) -> DatasetManifest:
         return cls.model_validate(json.loads(Path(path).read_text()))

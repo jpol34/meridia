@@ -17,7 +17,9 @@ class CleaningReport:
     normalization: str
 
 
-def clean_light_curve(lc, sigma: float = 5.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, CleaningReport]:
+def clean_light_curve(
+    lc, sigma: float = 5.0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, CleaningReport]:
     """Clean and normalize a lightkurve LightCurve: drop NaNs, drop
     non-zero-quality cadences, sigma-clip outliers, normalize to unit median
     flux. Returns (time, flux, flux_err, report) as plain numpy arrays.

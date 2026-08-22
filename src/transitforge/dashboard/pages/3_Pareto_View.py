@@ -33,7 +33,9 @@ if candidates.empty or candidates["last_recall_score"].isna().all():
 
 st.altair_chart(pareto_chart(candidates), use_container_width=True)
 st.dataframe(
-    candidates[["id", "generation", "status", "last_stage", "last_recall_score", "total_runtime_seconds"]],
+    candidates[
+        ["id", "generation", "status", "last_stage", "last_recall_score", "total_runtime_seconds"]
+    ],
     use_container_width=True,
     hide_index=True,
 )

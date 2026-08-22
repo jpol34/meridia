@@ -27,7 +27,9 @@ if candidates.empty:
     st.info("No candidates recorded yet.")
     st.stop()
 
-candidate_id = st.selectbox("Candidate", options=list(candidates["id"]), format_func=lambda i: f"#{i}")
+candidate_id = st.selectbox(
+    "Candidate", options=list(candidates["id"]), format_func=lambda i: f"#{i}"
+)
 
 
 @st.cache_data(ttl=5)
@@ -37,7 +39,11 @@ def _load_detail(db_path_str: str, candidate_id: int):
 
 @st.cache_data(ttl=5)
 def _load_detail_or_none(db_path_str: str, candidate_id):
-    return queries.load_candidate_detail(db_path_str, candidate_id) if candidate_id is not None else None
+    return (
+        queries.load_candidate_detail(db_path_str, candidate_id)
+        if candidate_id is not None
+        else None
+    )
 
 
 detail = _load_detail(str(db_path), candidate_id)
@@ -50,7 +56,10 @@ st.subheader(f"Candidate #{detail['id']} — generation {detail['generation']} �
 col1, col2, col3 = st.columns(3)
 col1.metric("Total LLM cost", format_usd(detail["total_cost_usd"]))
 col2.metric("LLM calls", len(detail["llm_calls"]))
-col3.metric("Parent (champion at proposal time)", detail["parent_id"] if detail["parent_id"] is not None else "baseline")
+col3.metric(
+    "Parent (champion at proposal time)",
+    detail["parent_id"] if detail["parent_id"] is not None else "baseline",
+)
 
 st.markdown("**Hypothesis**")
 st.write(detail["hypothesis"] or "_(none -- llm_invalid_output)_")
@@ -83,11 +92,15 @@ with tab_diff:
 
 with tab_metrics:
     st.caption(
-        "FPR is relative to this stage's own weakest genuine detection score -- \"n/a\" means no "
+        'FPR is relative to this stage\'s own weakest genuine detection score -- "n/a" means no '
         "injected case was ever recovered at this stage, not that data is missing."
     )
     for m in detail["metrics"]:
-        st.markdown(f"**{m['stage']}** — recall_score={m['recall_score']:.3f}" if m["recall_score"] is not None else f"**{m['stage']}**")
+        st.markdown(
+            f"**{m['stage']}** — recall_score={m['recall_score']:.3f}"
+            if m["recall_score"] is not None
+            else f"**{m['stage']}**"
+        )
         cols = st.columns(4)
         cols[0].metric("Runtime", format_seconds(m["runtime_seconds"]))
         cols[1].metric("Evaluations", m["n_evaluations"])

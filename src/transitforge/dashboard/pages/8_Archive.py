@@ -31,11 +31,15 @@ def _load(db_path_str: str) -> pd.DataFrame:
 
 archive = _load(str(db_path))
 if archive.empty:
-    st.info("No archive yet -- populated by the first `evolve` run under the archive-selection redesign.")
+    st.info(
+        "No archive yet -- populated by the first `evolve` run under the archive-selection redesign."
+    )
     st.stop()
 
 for scope_key, scoped in archive.groupby("scope_key", sort=False):
-    st.subheader(f"Scope `{scope_key[:16]}...`" if len(str(scope_key)) > 16 else f"Scope `{scope_key}`")
+    st.subheader(
+        f"Scope `{scope_key[:16]}...`" if len(str(scope_key)) > 16 else f"Scope `{scope_key}`"
+    )
 
     active = scoped[scoped["status"] != "evicted"]
     display = active.copy()
@@ -53,8 +57,20 @@ for scope_key, scoped in archive.groupby("scope_key", sort=False):
         lambda h: (h or "").strip().splitlines()[0][:120] if isinstance(h, str) and h else ""
     )
     st.dataframe(
-        display[["representative", "status", "fitness", "recall_weak", "recall_moderate",
-                 "threshold", "q", "source_len", "inserted_generation", "idea"]],
+        display[
+            [
+                "representative",
+                "status",
+                "fitness",
+                "recall_weak",
+                "recall_moderate",
+                "threshold",
+                "q",
+                "source_len",
+                "inserted_generation",
+                "idea",
+            ]
+        ],
         use_container_width=True,
         hide_index=True,
     )

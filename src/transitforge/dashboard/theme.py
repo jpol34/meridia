@@ -11,8 +11,24 @@ COLOR_NEUTRAL = "#616161"  # gray -- rejected, not promoted
 COLOR_WARNING = "#C62828"  # red -- crashed / error / llm_invalid_output
 COLOR_ACCENT = "#1565C0"  # blue -- baseline reference lines, secondary emphasis
 
-STATUS_COLOR_DOMAIN = ["stage3", "rejected_at_stage0", "rejected_at_stage1", "rejected_at_stage2", "rejected_at_stage3", "llm_invalid_output", "skipped_duplicate"]
-STATUS_COLOR_RANGE = [COLOR_CHAMPION, COLOR_NEUTRAL, COLOR_NEUTRAL, COLOR_NEUTRAL, COLOR_NEUTRAL, COLOR_WARNING, COLOR_NEUTRAL]
+STATUS_COLOR_DOMAIN = [
+    "stage3",
+    "rejected_at_stage0",
+    "rejected_at_stage1",
+    "rejected_at_stage2",
+    "rejected_at_stage3",
+    "llm_invalid_output",
+    "skipped_duplicate",
+]
+STATUS_COLOR_RANGE = [
+    COLOR_CHAMPION,
+    COLOR_NEUTRAL,
+    COLOR_NEUTRAL,
+    COLOR_NEUTRAL,
+    COLOR_NEUTRAL,
+    COLOR_WARNING,
+    COLOR_NEUTRAL,
+]
 
 
 def register_altair_theme() -> None:
@@ -20,7 +36,12 @@ def register_altair_theme() -> None:
         return {
             "config": {
                 "background": "transparent",
-                "axis": {"labelFontSize": 11, "titleFontSize": 12, "grid": True, "gridOpacity": 0.15},
+                "axis": {
+                    "labelFontSize": 11,
+                    "titleFontSize": 12,
+                    "grid": True,
+                    "gridOpacity": 0.15,
+                },
                 "legend": {"labelFontSize": 11, "titleFontSize": 12},
                 "range": {"category": [COLOR_CHAMPION, COLOR_ACCENT, COLOR_WARNING, COLOR_NEUTRAL]},
             }

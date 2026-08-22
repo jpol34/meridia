@@ -9,16 +9,13 @@ scrambled realizations must actually reach the detector as different flux.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
-from transitforge.data.dataset_manifest import DatasetManifest
+from tests.test_funnel import _VALID_CANDIDATE_SOURCE, _manifest, _patch_data_layer
 from transitforge.detectors.base import Candidate, DetectionResult
 from transitforge.evaluation.controls import control_realization_seeds, scramble_control_flux
 from transitforge.evolution import funnel as fn_module
 from transitforge.evolution.funnel import FunnelConfig, run_funnel
 from transitforge.sandbox.runner import SandboxResult
-
-from tests.test_funnel import _VALID_CANDIDATE_SOURCE, _manifest, _patch_data_layer
 
 
 def test_scramble_preserves_values_changes_order():
@@ -64,10 +61,16 @@ def test_funnel_control_realizations_are_distinct(monkeypatch, make_synthetic_li
 
     def order_sensitive_sandbox(source, time, flux, flux_err, timeout_seconds):
         score = float(np.dot(np.asarray(flux), np.arange(len(flux))) % 1e9)
-        candidate = Candidate(period_days=3.5, epoch_btjd=0.0, duration_days=0.1, depth_ppm=100.0,
-                              score=score, rank=1)
-        result = DetectionResult(detector_name="fake", detector_version="0.1", candidates=[candidate],
-                                 runtime_seconds=0.0, metadata={})
+        candidate = Candidate(
+            period_days=3.5, epoch_btjd=0.0, duration_days=0.1, depth_ppm=100.0, score=score, rank=1
+        )
+        result = DetectionResult(
+            detector_name="fake",
+            detector_version="0.1",
+            candidates=[candidate],
+            runtime_seconds=0.0,
+            metadata={},
+        )
         return SandboxResult(result, None, False, False, 0.01)
 
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", order_sensitive_sandbox)
@@ -75,9 +78,15 @@ def test_funnel_control_realizations_are_distinct(monkeypatch, make_synthetic_li
     manifest = _manifest(dev_ids=["D1", "D2", "D3"], validation_ids=["V1", "V2"])
     config = FunnelConfig(stage1_n_dev_stars=1, stage3_injection_seeds=2, stage3_control_seeds=4)
 
-    result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, cache_dir=None, seed=42,
-                        funnel_config=config, max_candidate_runtime_seconds=1e9,
-                        champion_recall_score=None)
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        cache_dir=None,
+        seed=42,
+        funnel_config=config,
+        max_candidate_runtime_seconds=1e9,
+        champion_recall_score=None,
+    )
 
     control_rows = [r for r in result.stage3_raw_rows if r["case"] == "control"]
     by_star: dict[str, list[dict]] = {}

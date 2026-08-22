@@ -90,10 +90,17 @@ def build_program_block(
     if fitness is not None:
         per_case = ""
         if recall_by_case:
-            per_case = "  (" + ", ".join(
-                f"{case} recall {entry['recall']:.0%}" for case, entry in sorted(recall_by_case.items())
-            ) + ")"
-        lines.append(f"Fitness F(q) -- recall at matched false-positive rate: {fitness:.3f}{per_case}")
+            per_case = (
+                "  ("
+                + ", ".join(
+                    f"{case} recall {entry['recall']:.0%}"
+                    for case, entry in sorted(recall_by_case.items())
+                )
+                + ")"
+            )
+        lines.append(
+            f"Fitness F(q) -- recall at matched false-positive rate: {fitness:.3f}{per_case}"
+        )
     if unique_failures:
         items = "; ".join(f"TIC {tic} / {case} (seed {sd})" for tic, sd, case in unique_failures)
         lines.append(f"Items the best archive program recovers that this one misses: {items}")

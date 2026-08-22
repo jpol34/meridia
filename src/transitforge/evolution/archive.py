@@ -125,16 +125,31 @@ class Archive:
         if any(e.status == BASELINE_STATUS for e in self.entries):
             return scored
         archive_id = self.store.insert_archive_entry(
-            self.scope_key, scored.signature, None, scored.fitness, scored.q, scored.threshold,
+            self.scope_key,
+            scored.signature,
+            None,
+            scored.fitness,
+            scored.q,
+            scored.threshold,
             (scored.recall_by_case or {}).get("weak", {}).get("recall"),
             (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
-            source_len=0, status=BASELINE_STATUS, generation=0, run_id=run_id,
+            source_len=0,
+            status=BASELINE_STATUS,
+            generation=0,
+            run_id=run_id,
         )
         self.entries.append(
-            ArchiveEntry(archive_id, scored.signature, None, scored.fitness or 0.0, scored.threshold,
-                         (scored.recall_by_case or {}).get("weak", {}).get("recall"),
-                         (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
-                         0, BASELINE_STATUS)
+            ArchiveEntry(
+                archive_id,
+                scored.signature,
+                None,
+                scored.fitness or 0.0,
+                scored.threshold,
+                (scored.recall_by_case or {}).get("weak", {}).get("recall"),
+                (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
+                0,
+                BASELINE_STATUS,
+            )
         )
         return scored
 
@@ -168,9 +183,12 @@ class Archive:
         existing = None
         if status != REFERENCE_STATUS:
             existing = next(
-                (e for e in self.entries
-                 if e.signature == scored.signature
-                 and e.status in (ACTIVE_STATUS, BASELINE_STATUS)),
+                (
+                    e
+                    for e in self.entries
+                    if e.signature == scored.signature
+                    and e.status in (ACTIVE_STATUS, BASELINE_STATUS)
+                ),
                 None,
             )
         if existing is not None:
@@ -189,23 +207,43 @@ class Archive:
             return "cluster_member"
 
         archive_id = self.store.insert_archive_entry(
-            self.scope_key, scored.signature, candidate_id, scored.fitness, scored.q, scored.threshold,
+            self.scope_key,
+            scored.signature,
+            candidate_id,
+            scored.fitness,
+            scored.q,
+            scored.threshold,
             (scored.recall_by_case or {}).get("weak", {}).get("recall"),
             (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
-            source_len=len(source_code), status=status, generation=generation, run_id=run_id,
+            source_len=len(source_code),
+            status=status,
+            generation=generation,
+            run_id=run_id,
         )
         self.entries.append(
-            ArchiveEntry(archive_id, scored.signature, candidate_id, scored.fitness, scored.threshold,
-                         (scored.recall_by_case or {}).get("weak", {}).get("recall"),
-                         (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
-                         len(source_code), status, hypothesis, source_code)
+            ArchiveEntry(
+                archive_id,
+                scored.signature,
+                candidate_id,
+                scored.fitness,
+                scored.threshold,
+                (scored.recall_by_case or {}).get("weak", {}).get("recall"),
+                (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
+                len(source_code),
+                status,
+                hypothesis,
+                source_code,
+            )
         )
         self._evict_if_over_capacity()
         return "new_cluster"
 
     def _evict_if_over_capacity(self) -> None:
         active = [e for e in self.entries if e.status == ACTIVE_STATUS]
-        while len(active) + sum(1 for e in self.entries if e.status == BASELINE_STATUS) > self.config.archive_capacity:
+        while (
+            len(active) + sum(1 for e in self.entries if e.status == BASELINE_STATUS)
+            > self.config.archive_capacity
+        ):
             # Lowest fitness first; ties -> longer source, then higher candidate id (older/larger
             # loses). Baseline and reference entries are never candidates for eviction.
             victim = min(
@@ -222,7 +260,9 @@ class Archive:
         cfg = self.config
         n = max(1, cfg.anneal_generations)
         frac = min(1.0, max(0, generation - 1) / n)
-        return max(cfg.temperature_min, cfg.temperature_initial * (1.0 - frac) + cfg.temperature_min * frac)
+        return max(
+            cfg.temperature_min, cfg.temperature_initial * (1.0 - frac) + cfg.temperature_min * frac
+        )
 
     def sampleable(self) -> list[ArchiveEntry]:
         """Cluster representatives eligible as parents: active + baseline, never reference
@@ -232,7 +272,9 @@ class Archive:
         pool = [e for e in self.entries if e.status in (ACTIVE_STATUS, BASELINE_STATUS)]
         return sorted(pool, key=lambda e: (-e.fitness, e.signature))
 
-    def sample_parents(self, generation: int, slot: int) -> tuple[ArchiveEntry, ArchiveEntry | None, float, str]:
+    def sample_parents(
+        self, generation: int, slot: int
+    ) -> tuple[ArchiveEntry, ArchiveEntry | None, float, str]:
         """Draw (parent, inspiration) without replacement from cluster representatives with
         probability softmax(F/T). Returns (parent, inspiration_or_None, temperature, rng_key).
         With a single cluster in the archive the inspiration is None. Deterministic given

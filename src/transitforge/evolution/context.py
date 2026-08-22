@@ -8,12 +8,18 @@ from transitforge.evolution.store import EvolutionStore
 
 _DIFFICULTY_ORDER = ("easy", "moderate", "weak")
 _SIGNIFICANCE_CASES = ("weak", "moderate")  # matches what drives recall_score
-_RECOVERED_STATUSES = {"exact", "harmonic"}  # matches evaluation/baseline_benchmark.py::recall_by_case
+_RECOVERED_STATUSES = {
+    "exact",
+    "harmonic",
+}  # matches evaluation/baseline_benchmark.py::recall_by_case
 
 
-def build_champion_summary(champion_source: str, champion_recall_by_case: list[dict], champion_recall_score: float | None) -> str:
+def build_champion_summary(
+    champion_source: str, champion_recall_by_case: list[dict], champion_recall_score: float | None
+) -> str:
     recall_lines = "\n".join(
-        f"  {row['case']}: recall={row['recall']:.3f} (n={row['n']})" for row in champion_recall_by_case
+        f"  {row['case']}: recall={row['recall']:.3f} (n={row['n']})"
+        for row in champion_recall_by_case
     )
     score_str = f"{champion_recall_score:.3f}" if champion_recall_score is not None else "n/a"
     return (
@@ -31,7 +37,9 @@ def weakest_case(recall_by_case: list[dict]) -> str:
     return f"'{worst['case']}' case, recall={worst['recall']:.3f} (n={worst['n']})"
 
 
-def recall_delta_vs_baseline(candidate_recall_by_case: list[dict], baseline_recall_by_case: list[dict]) -> dict[str, float]:
+def recall_delta_vs_baseline(
+    candidate_recall_by_case: list[dict], baseline_recall_by_case: list[dict]
+) -> dict[str, float]:
     """Per-case recall delta (candidate - baseline) for cases present in both. Diagnostic only --
     never fed into promotion/scoring logic, so it can't distort the experiment or get overfit to
     any specific candidate's implementation; it just automates a comparison that was otherwise
@@ -61,9 +69,11 @@ def monotonicity_warning(recall_by_case: list[dict]) -> str | None:
     "the signal is hard"), independent of what the candidate's code actually does -- this is what
     surfaced the bug in an early live candidate (easy recall lower than moderate) without needing
     to read its source."""
-    by_case = {row["case"]: row["recall"] for row in recall_by_case if row["case"] in _DIFFICULTY_ORDER}
+    by_case = {
+        row["case"]: row["recall"] for row in recall_by_case if row["case"] in _DIFFICULTY_ORDER
+    }
     ordered = [by_case[c] for c in _DIFFICULTY_ORDER if c in by_case]
-    for earlier, later in zip(ordered, ordered[1:]):
+    for earlier, later in zip(ordered, ordered[1:], strict=False):
         if later > earlier + 1e-9:
             pairs = ", ".join(f"{c}={by_case[c]:.3f}" for c in _DIFFICULTY_ORDER if c in by_case)
             return f"non-monotonic recall by difficulty ({pairs})"
@@ -117,7 +127,9 @@ def paired_significance_test(
         return SignificanceResult(significant=False, p_value=1.0, n_discordant=0)
 
     p_value = float(binomtest(min(b, c), n_discordant, 0.5).pvalue)
-    return SignificanceResult(significant=bool(p_value < alpha), p_value=p_value, n_discordant=n_discordant)
+    return SignificanceResult(
+        significant=bool(p_value < alpha), p_value=p_value, n_discordant=n_discordant
+    )
 
 
 def false_positive_rate(stage3_raw_rows: list[dict]) -> float | None:

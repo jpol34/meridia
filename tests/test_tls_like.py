@@ -84,16 +84,23 @@ def test_tls_like_fitness_not_below_bls_on_synthetic_set():
                 status = classify_recovery(period, top.period_days)
                 rows[name].append(
                     {
-                        "tic_id": f"star{star_idx}", "seed": 1, "case": case,
-                        "status": status.value if status != RecoveryStatus.NOT_RECOVERED else "not_recovered",
+                        "tic_id": f"star{star_idx}",
+                        "seed": 1,
+                        "case": case,
+                        "status": status.value
+                        if status != RecoveryStatus.NOT_RECOVERED
+                        else "not_recovered",
                         "top_score": top.score,
                     }
                 )
             top_control = det.detect(time, flux, flux_err).candidates[0]
             rows[name].append(
                 {
-                    "tic_id": f"star{star_idx}", "seed": 1, "case": "control",
-                    "status": None, "top_score": top_control.score,
+                    "tic_id": f"star{star_idx}",
+                    "seed": 1,
+                    "case": "control",
+                    "status": None,
+                    "top_score": top_control.score,
                 }
             )
 

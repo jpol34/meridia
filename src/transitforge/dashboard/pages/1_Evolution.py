@@ -9,7 +9,9 @@ from transitforge.dashboard.theme import configure_page
 
 configure_page("Evolution")
 st.title("Evolution")
-st.caption("Best validation performance vs. generation. Dashed line = baseline (generation 0). Shaded band = 95% bootstrap CI over validation stars.")
+st.caption(
+    "Best validation performance vs. generation. Dashed line = baseline (generation 0). Shaded band = 95% bootstrap CI over validation stars."
+)
 
 db_path = resolve_db_path()
 if not db_path.exists():

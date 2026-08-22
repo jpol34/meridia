@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -74,20 +74,33 @@ class AlwaysUnparseableLLMProvider:
     def generate(self, system, prompt):
         with self._lock:
             self.calls += 1
-        return LLMResponse(text="not the expected format at all", input_tokens=10, output_tokens=10, model=self.model)
+        return LLMResponse(
+            text="not the expected format at all",
+            input_tokens=10,
+            output_tokens=10,
+            model=self.model,
+        )
 
 
 def _manifest():
     entries = [
-        DatasetStarEntry(tic_id=f"d{i}", sector=1, resolved_sector=1, split=SplitName.DEV, status="ok")
+        DatasetStarEntry(
+            tic_id=f"d{i}", sector=1, resolved_sector=1, split=SplitName.DEV, status="ok"
+        )
         for i in range(3)
     ] + [
-        DatasetStarEntry(tic_id=f"v{i}", sector=1, resolved_sector=1, split=SplitName.VALIDATION, status="ok")
+        DatasetStarEntry(
+            tic_id=f"v{i}", sector=1, resolved_sector=1, split=SplitName.VALIDATION, status="ok"
+        )
         for i in range(2)
     ]
     return DatasetManifest(
-        dataset_name="test", config_path="c.yaml", seed=1, split_ratios=SplitRatios(),
-        created_at=datetime.now(timezone.utc), entries=entries,
+        dataset_name="test",
+        config_path="c.yaml",
+        seed=1,
+        split_ratios=SplitRatios(),
+        created_at=datetime.now(UTC),
+        entries=entries,
     )
 
 
@@ -98,11 +111,20 @@ def _fake_baseline_combined_df() -> pd.DataFrame:
     rows = []
     for split in ("dev", "validation"):
         for tic in (f"{split[0]}0", f"{split[0]}1"):
-            for case, true_period in (("easy", 3.5), ("moderate", 3.5), ("weak", 3.5), ("control", None)):
+            for case, true_period in (
+                ("easy", 3.5),
+                ("moderate", 3.5),
+                ("weak", 3.5),
+                ("control", None),
+            ):
                 rows.append(
                     {
-                        "tic_id": tic, "sector": 1, "split": split, "case": case,
-                        "injected_rp_rs": 0.1, "true_period_days": true_period,
+                        "tic_id": tic,
+                        "sector": 1,
+                        "split": split,
+                        "case": case,
+                        "injected_rp_rs": 0.1,
+                        "true_period_days": true_period,
                         "recovered_period_days": None,
                         "status": "not_recovered" if true_period else None,
                         "top_score": 1.0,
@@ -118,7 +140,9 @@ def _patch_baseline(monkeypatch, call_counter: dict | None = None):
     `call_counter`, if given, is incremented once per call -- used by baseline-cache tests to
     confirm a cache hit skips this call entirely."""
 
-    def fake_run_baseline_benchmark(manifest, cache_dir, detector, seed, splits=(SplitName.DEV, SplitName.VALIDATION), **kw):
+    def fake_run_baseline_benchmark(
+        manifest, cache_dir, detector, seed, splits=(SplitName.DEV, SplitName.VALIDATION), **kw
+    ):
         if call_counter is not None:
             call_counter["n"] += 1
         df = _fake_baseline_combined_df()
@@ -131,9 +155,14 @@ def _patch_baseline(monkeypatch, call_counter: dict | None = None):
         # low enough that recovered candidate scores clear the resulting tau.
         return [
             {
-                "tic_id": tic, "seed": seed + 500_000 * i, "case": "control",
-                "injected_rp_rs": None, "true_period_days": None,
-                "recovered_period_days": None, "status": None, "top_score": 1.0 + 0.1 * i,
+                "tic_id": tic,
+                "seed": seed + 500_000 * i,
+                "case": "control",
+                "injected_rp_rs": None,
+                "true_period_days": None,
+                "recovered_period_days": None,
+                "status": None,
+                "top_score": 1.0 + 0.1 * i,
             }
             for tic in ("v0", "v1")
             for i in range(max(1, n_realizations))
@@ -151,7 +180,9 @@ def store(tmp_path):
     s.close()
 
 
-def _passing_funnel_result(score: float, all_recovered: bool | None = None, n_recovered: int | None = None) -> CandidateFunnelResult:
+def _passing_funnel_result(
+    score: float, all_recovered: bool | None = None, n_recovered: int | None = None
+) -> CandidateFunnelResult:
     """Fake stage3 result whose FITNESS tracks `score`: of the 8 (tic v0/v1, seed 1/1001, case
     weak/moderate) injected items, round(score*8) are recovered (unless `n_recovered` overrides
     the count, or `all_recovered` forces all/none) -- so under the archive's F(q) selection,
@@ -172,14 +203,13 @@ def _passing_funnel_result(score: float, all_recovered: bool | None = None, n_re
     # of two stars significant -- a recovery pattern like that would make every promotion test
     # fail for the right statistical reason and the wrong test reason.
     items = [
-        (tic, sd, case)
-        for sd in (1, 1001)
-        for case in ("weak", "moderate")
-        for tic in ("v0", "v1")
+        (tic, sd, case) for sd in (1, 1001) for case in ("weak", "moderate") for tic in ("v0", "v1")
     ]
     stage3_raw_rows = [
         {
-            "tic_id": tic, "seed": sd, "case": case,
+            "tic_id": tic,
+            "seed": sd,
+            "case": case,
             "status": "exact" if i < n_rec else "not_recovered",
             "true_period_days": 3.5,
             "top_score": 50.0 if i < n_rec else 3.0,
@@ -187,9 +217,14 @@ def _passing_funnel_result(score: float, all_recovered: bool | None = None, n_re
         for i, (tic, sd, case) in enumerate(items)
     ] + [
         {
-            "tic_id": tic, "seed": 1 + 500_000 * i, "case": "control",
-            "injected_rp_rs": None, "true_period_days": None,
-            "recovered_period_days": None, "status": None, "top_score": 1.0 + 0.1 * i,
+            "tic_id": tic,
+            "seed": 1 + 500_000 * i,
+            "case": "control",
+            "injected_rp_rs": None,
+            "true_period_days": None,
+            "recovered_period_days": None,
+            "status": None,
+            "top_score": 1.0 + 0.1 * i,
         }
         for tic in ("v0", "v1")
         for i in range(8)
@@ -209,7 +244,9 @@ def _passing_funnel_result(score: float, all_recovered: bool | None = None, n_re
     )
 
 
-def test_population_runs_concurrently_and_picks_correct_best_regardless_of_completion_order(monkeypatch, store):
+def test_population_runs_concurrently_and_picks_correct_best_regardless_of_completion_order(
+    monkeypatch, store
+):
     """Concurrency correctness test: `population` candidates run via a thread pool and can
     complete in any order. Deliberately makes the best-scoring candidate finish LAST (longest
     sleep) to confirm champion selection picks the true best by score, not by arrival order --
@@ -220,7 +257,9 @@ def test_population_runs_concurrently_and_picks_correct_best_regardless_of_compl
     call_lock = threading.Lock()
     scores = [0.1, 0.2, 0.3, 0.99, 0.4]  # index 3 (score 0.99) is the true best
 
-    def fake_run_funnel(source_code, manifest, cache_dir, seed, funnel_config, max_runtime, champion_dev_score, **kw):
+    def fake_run_funnel(
+        source_code, manifest, cache_dir, seed, funnel_config, max_runtime, champion_dev_score, **kw
+    ):
         with call_lock:
             idx = call_index["n"]
             call_index["n"] += 1
@@ -231,12 +270,22 @@ def test_population_runs_concurrently_and_picks_correct_best_regardless_of_compl
     monkeypatch.setattr(loop_module, "run_funnel", fake_run_funnel)
 
     provider = FakeLLMProvider()
-    budgets = Budgets(max_llm_calls_per_generation=100, max_external_spend_usd=1000.0, max_concurrent_candidates=5)
+    budgets = Budgets(
+        max_llm_calls_per_generation=100, max_external_spend_usd=1000.0, max_concurrent_candidates=5
+    )
     funnel_config = FunnelConfig(min_champion_margin=0.0625)
 
     summary = run_evolution(
-        generations=1, population=5, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=5,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
 
     assert summary.champion_history[1].candidates_tried == 5
@@ -252,8 +301,13 @@ def test_stage0_rejection_reason_is_persisted(monkeypatch, store):
     there are no per-case records."""
     _patch_baseline(monkeypatch)
     rejection = CandidateFunnelResult(
-        stage_reached="stage0", passed=False, recall_by_case={}, recall_score=None,
-        error="forbidden import: time", runtime_exceeded=False, static_violations=["forbidden import: time"],
+        stage_reached="stage0",
+        passed=False,
+        recall_by_case={},
+        recall_score=None,
+        error="forbidden import: time",
+        runtime_exceeded=False,
+        static_violations=["forbidden import: time"],
     )
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: rejection)
 
@@ -261,8 +315,16 @@ def test_stage0_rejection_reason_is_persisted(monkeypatch, store):
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     row = store._conn.execute(
@@ -273,7 +335,9 @@ def test_stage0_rejection_reason_is_persisted(monkeypatch, store):
     assert row["error"] == "forbidden import: time"
 
 
-def test_later_stage_crash_reason_is_persisted_even_when_earlier_stage_succeeded(monkeypatch, store):
+def test_later_stage_crash_reason_is_persisted_even_when_earlier_stage_succeeded(
+    monkeypatch, store
+):
     """Regression test: a live run had stage2 succeed (producing real records, so
     recall_by_case is non-empty) and then stage3 crash -- the earlier stage0-only fix
     (`if not funnel_result.recall_by_case`) didn't catch this, since the dict wasn't empty, just
@@ -296,8 +360,16 @@ def test_later_stage_crash_reason_is_persisted_even_when_earlier_stage_succeeded
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     rows = store._conn.execute("SELECT stage, error FROM candidate_metrics ORDER BY id").fetchall()
@@ -324,8 +396,21 @@ def test_stage3_raw_rows_persisted_even_when_stage3_crashes(monkeypatch, store):
         runtime_exceeded=False,
         static_violations=[],
         stage3_raw_rows=[
-            {"tic_id": "v0", "seed": 1, "case": "control", "true_period_days": None, "top_score": 3.2},
-            {"tic_id": "v0", "seed": 1, "case": "weak", "true_period_days": 3.0, "status": "not_recovered", "top_score": None},
+            {
+                "tic_id": "v0",
+                "seed": 1,
+                "case": "control",
+                "true_period_days": None,
+                "top_score": 3.2,
+            },
+            {
+                "tic_id": "v0",
+                "seed": 1,
+                "case": "weak",
+                "true_period_days": 3.0,
+                "status": "not_recovered",
+                "top_score": None,
+            },
         ],
     )
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: partial_failure)
@@ -334,8 +419,16 @@ def test_stage3_raw_rows_persisted_even_when_stage3_crashes(monkeypatch, store):
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     row = store._conn.execute(
@@ -345,7 +438,9 @@ def test_stage3_raw_rows_persisted_even_when_stage3_crashes(monkeypatch, store):
     import json
 
     stage3_raw_rows = json.loads(row["stage3_raw_rows"])
-    assert len(stage3_raw_rows) == 2  # full multi-case set (1 control + 1 weak), not control-filtered
+    assert (
+        len(stage3_raw_rows) == 2
+    )  # full multi-case set (1 control + 1 weak), not control-filtered
     control_row = next(r for r in stage3_raw_rows if r["case"] == "control")
     assert control_row["top_score"] == pytest.approx(3.2)
 
@@ -358,11 +453,21 @@ def test_llm_max_repair_attempts_is_a_tunable_dial(monkeypatch, store):
     never parses."""
     _patch_baseline(monkeypatch)
     provider = AlwaysUnparseableLLMProvider()
-    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, llm_max_repair_attempts=3)
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, llm_max_repair_attempts=3
+    )
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     assert provider.calls == 1 + 3
@@ -375,11 +480,21 @@ def test_unparseable_response_persists_raw_text_for_diagnosis(monkeypatch, store
     most-repaired one) must now be persisted."""
     _patch_baseline(monkeypatch)
     provider = AlwaysUnparseableLLMProvider()
-    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, llm_max_repair_attempts=1)
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, llm_max_repair_attempts=1
+    )
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     row = store._conn.execute(
@@ -395,14 +510,24 @@ def test_champion_promotes_only_on_significant_fitness_improvement(monkeypatch, 
     # both promotions must clear the Holm-corrected bootstrap.
     call_specs = iter([0.5, 0.99])
     _patch_baseline(monkeypatch)
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(next(call_specs)))
+    monkeypatch.setattr(
+        loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(next(call_specs))
+    )
 
     provider = FakeLLMProvider()
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
 
     summary = run_evolution(
-        generations=2, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=2,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     assert summary.champion_history[1].promoted is True
@@ -420,8 +545,16 @@ def test_champion_does_not_promote_within_margin(monkeypatch, store):
     funnel_config = FunnelConfig(min_champion_margin=0.5)  # effectively unreachable margin
 
     summary = run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
 
     assert summary.champion_history[1].promoted is False
@@ -441,7 +574,9 @@ class _RepeatingLLMProvider:
     def generate(self, system, prompt):
         with self._lock:
             self.calls += 1
-        return LLMResponse(text=_CANNED_RESPONSE_TEXT, input_tokens=10, output_tokens=10, model=self.model)
+        return LLMResponse(
+            text=_CANNED_RESPONSE_TEXT, input_tokens=10, output_tokens=10, model=self.model
+        )
 
 
 def test_duplicate_candidate_source_is_skipped_without_running_funnel(monkeypatch, store):
@@ -460,11 +595,21 @@ def test_duplicate_candidate_source_is_skipped_without_running_funnel(monkeypatc
     monkeypatch.setattr(loop_module, "run_funnel", fake_run_funnel)
 
     provider = _RepeatingLLMProvider()
-    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, max_concurrent_candidates=1)
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, max_concurrent_candidates=1
+    )
 
     run_evolution(
-        generations=1, population=3, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=3,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     assert funnel_calls["n"] == 1
@@ -487,19 +632,31 @@ def test_skip_duplicate_candidates_dial_disables_deduplication(monkeypatch, stor
 
     provider = _RepeatingLLMProvider()
     budgets = Budgets(
-        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0,
-        max_concurrent_candidates=1, skip_duplicate_candidates=False,
+        max_llm_calls_per_generation=10,
+        max_external_spend_usd=1000.0,
+        max_concurrent_candidates=1,
+        skip_duplicate_candidates=False,
     )
 
     run_evolution(
-        generations=1, population=3, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=3,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     assert funnel_calls["n"] == 3
 
 
-def test_second_run_sharing_a_store_does_not_inherit_first_runs_generation_budget(monkeypatch, store):
+def test_second_run_sharing_a_store_does_not_inherit_first_runs_generation_budget(
+    monkeypatch, store
+):
     """Regression test: two live `evolve` invocations sharing the same DB file (the default --
     dedup/lineage want that persistence) both restart their generation counter at 1. Before
     run_id scoping, the second invocation's max_llm_calls_per_generation check would see the
@@ -510,18 +667,36 @@ def test_second_run_sharing_a_store_does_not_inherit_first_runs_generation_budge
     _patch_baseline(monkeypatch)
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
 
-    budgets = Budgets(max_llm_calls_per_generation=3, max_external_spend_usd=1000.0, max_concurrent_candidates=1)
+    budgets = Budgets(
+        max_llm_calls_per_generation=3, max_external_spend_usd=1000.0, max_concurrent_candidates=1
+    )
 
     first = run_evolution(
-        generations=1, population=3, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=3,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
     assert first.champion_history[1].candidates_tried == 3
     assert first.stop_reason is None
 
     second = run_evolution(
-        generations=1, population=3, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=3,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
     assert second.champion_history[1].candidates_tried == 3
     assert second.stop_reason is None
@@ -535,8 +710,16 @@ def test_budget_stop_halts_before_exceeding_call_cap(monkeypatch, store):
     budgets = Budgets(max_llm_calls_per_generation=1, max_external_spend_usd=1000.0)
 
     summary = run_evolution(
-        generations=1, population=5, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=5,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     assert store.total_llm_calls_this_generation(1) <= budgets.max_llm_calls_per_generation
@@ -550,14 +733,24 @@ def test_lineage_parent_id_recorded(monkeypatch, store):
     parent_samples audit table mirrors the same lineage per (generation, slot)."""
     call_specs = iter([0.5, 0.99])
     _patch_baseline(monkeypatch)
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(next(call_specs)))
+    monkeypatch.setattr(
+        loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(next(call_specs))
+    )
 
     provider = FakeLLMProvider()
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
 
     summary = run_evolution(
-        generations=2, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=2,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     gen1_champion_id = summary.champion_history[1].champion_candidate_id
@@ -566,9 +759,7 @@ def test_lineage_parent_id_recorded(monkeypatch, store):
     assert gen2_champion_id is not None
     assert gen2_champion_id != gen1_champion_id
 
-    rows = store._conn.execute(
-        "SELECT id, parent_id FROM candidates ORDER BY id ASC"
-    ).fetchall()
+    rows = store._conn.execute("SELECT id, parent_id FROM candidates ORDER BY id ASC").fetchall()
     parent_by_id = {r["id"]: r["parent_id"] for r in rows}
     assert parent_by_id[gen1_champion_id] is None  # descended from the baseline cluster
 
@@ -586,14 +777,24 @@ def test_run_generation_and_promotion_records_persisted_on_promotion(monkeypatch
     evolve_summary.json, lost once the process exited."""
     _patch_baseline(monkeypatch)
     call_specs = iter([0.5, 0.99])
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(next(call_specs)))
+    monkeypatch.setattr(
+        loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(next(call_specs))
+    )
 
     provider = FakeLLMProvider()
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
 
     summary = run_evolution(
-        generations=2, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=2,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     run_row = store._conn.execute("SELECT * FROM runs").fetchone()
@@ -604,14 +805,23 @@ def test_run_generation_and_promotion_records_persisted_on_promotion(monkeypatch
     assert run_row["dataset_name"] == "test"
     assert run_row["finished_at"] is not None
     assert run_row["total_llm_calls"] == 2
-    assert run_row["final_champion_recall_score"] == pytest.approx(summary.final_champion_recall_score)
+    assert run_row["final_champion_recall_score"] == pytest.approx(
+        summary.final_champion_recall_score
+    )
 
-    gen_rows = store._conn.execute("SELECT generation, promoted FROM generations ORDER BY generation").fetchall()
+    gen_rows = store._conn.execute(
+        "SELECT generation, promoted FROM generations ORDER BY generation"
+    ).fetchall()
     assert [r["generation"] for r in gen_rows] == [0, 1, 2]
     assert gen_rows[0]["promoted"] == 0  # baseline
 
-    attempt_rows = store._conn.execute("SELECT generation FROM promotion_attempts ORDER BY generation").fetchall()
-    assert [r["generation"] for r in attempt_rows] == [1, 2]  # both generations had a passing candidate
+    attempt_rows = store._conn.execute(
+        "SELECT generation FROM promotion_attempts ORDER BY generation"
+    ).fetchall()
+    assert [r["generation"] for r in attempt_rows] == [
+        1,
+        2,
+    ]  # both generations had a passing candidate
 
 
 def test_promotion_attempt_records_not_significant_as_near_miss(monkeypatch, store):
@@ -621,14 +831,24 @@ def test_promotion_attempt_records_not_significant_as_near_miss(monkeypatch, sto
     dashboard. One recovered item out of 8, concentrated on one of two stars, is a real-but-tiny
     delta the 2-star bootstrap cannot call significant."""
     _patch_baseline(monkeypatch)
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.0, n_recovered=1))
+    monkeypatch.setattr(
+        loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.0, n_recovered=1)
+    )
 
     provider = FakeLLMProvider()
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=provider, store=store, budgets=budgets, funnel_config=FunnelConfig(), pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
     )
 
     row = store._conn.execute(
@@ -652,15 +872,31 @@ def test_cache_hit_skips_run_baseline_benchmark_call(monkeypatch, store):
     funnel_config = FunnelConfig()
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
     calls_after_first = call_counter["n"]
     assert calls_after_first > 0  # 1 dev call + stage3_injection_seeds validation calls
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
     assert call_counter["n"] == calls_after_first  # no new baseline calls on a cache hit
 
@@ -676,15 +912,31 @@ def test_cache_miss_still_calls_run_baseline_benchmark_on_different_seed(monkeyp
     funnel_config = FunnelConfig()
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
     calls_after_first = call_counter["n"]
     assert calls_after_first > 0
 
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=2,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=2,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
     assert call_counter["n"] > calls_after_first  # different seed -> real cache miss
 
@@ -696,14 +948,24 @@ def test_resumed_champion_equals_prior_invocations_promoted_candidate(monkeypatc
     so it cannot itself be promoted; any non-baseline gen-0 champion must therefore have come
     from resuming the first invocation's result."""
     _patch_baseline(monkeypatch)
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True))
+    monkeypatch.setattr(
+        loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True)
+    )
 
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
     funnel_config = FunnelConfig(min_champion_margin=0.0625)
 
     first = run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
     assert first.champion_history[1].promoted is True
     promoted_id = first.champion_history[1].champion_candidate_id
@@ -711,33 +973,63 @@ def test_resumed_champion_equals_prior_invocations_promoted_candidate(monkeypatc
 
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.4))
     second = run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
 
     assert second.champion_history[0].champion_candidate_id == promoted_id
-    assert second.champion_history[0].champion_recall_score == pytest.approx(first.final_champion_recall_score)
-    assert second.champion_history[1].promoted is False  # 0.4 < resumed champion's 0.5, correctly not promoted
+    assert second.champion_history[0].champion_recall_score == pytest.approx(
+        first.final_champion_recall_score
+    )
+    assert (
+        second.champion_history[1].promoted is False
+    )  # 0.4 < resumed champion's 0.5, correctly not promoted
 
 
 def test_different_seed_does_not_reuse_champion(monkeypatch, store):
     """A different seed on the second invocation must fall back to the fresh BLS baseline as
     gen-0's champion, despite a promoted champion existing for the original seed."""
     _patch_baseline(monkeypatch)
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True))
+    monkeypatch.setattr(
+        loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True)
+    )
 
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
     funnel_config = FunnelConfig(min_champion_margin=0.0625)
 
     first = run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
     assert first.champion_history[1].promoted is True
 
     second = run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=2,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=2,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
     assert second.champion_history[0].champion_candidate_id is None
 
@@ -747,24 +1039,44 @@ def test_fresh_start_flag_forces_baseline_recompute_and_ignores_champion(monkeyp
     matching prior invocation (same manifest/seed/funnel_config) exists."""
     call_counter = {"n": 0}
     _patch_baseline(monkeypatch, call_counter)
-    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True))
+    monkeypatch.setattr(
+        loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True)
+    )
 
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
     funnel_config = FunnelConfig(min_champion_margin=0.0625)
 
     first = run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
     assert first.champion_history[1].promoted is True
     calls_after_first = call_counter["n"]
 
     second = run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
         fresh_start=True,
     )
-    assert call_counter["n"] > calls_after_first  # baseline recomputed despite a matching cache entry
+    assert (
+        call_counter["n"] > calls_after_first
+    )  # baseline recomputed despite a matching cache entry
     assert second.champion_history[0].champion_candidate_id is None  # resume bypassed
 
 
@@ -778,14 +1090,22 @@ def test_run_funnel_called_with_on_evaluation_and_it_writes_to_store(monkeypatch
     _patch_baseline(monkeypatch)
     captured_kwargs = {}
 
-    def fake_run_funnel(source_code, manifest, cache_dir, seed, funnel_config, max_runtime, champion_dev_score, **kw):
+    def fake_run_funnel(
+        source_code, manifest, cache_dir, seed, funnel_config, max_runtime, champion_dev_score, **kw
+    ):
         captured_kwargs.update(kw)
         on_evaluation = kw.get("on_evaluation")
         assert on_evaluation is not None
         on_evaluation(
             EvaluationEvent(
-                tic_id="v0", case="weak", seed=1, stage="stage3", status="exact",
-                score=0.9, elapsed_seconds=0.1, timestamp="2026-01-01T00:00:00",
+                tic_id="v0",
+                case="weak",
+                seed=1,
+                stage="stage3",
+                status="exact",
+                score=0.9,
+                elapsed_seconds=0.1,
+                timestamp="2026-01-01T00:00:00",
             )
         )
         return _passing_funnel_result(0.5, all_recovered=True)
@@ -795,8 +1115,16 @@ def test_run_funnel_called_with_on_evaluation_and_it_writes_to_store(monkeypatch
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
     funnel_config = FunnelConfig(min_champion_margin=0.0625)
     run_evolution(
-        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
-        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
     )
 
     assert captured_kwargs.get("on_evaluation") is not None

@@ -96,9 +96,13 @@ def test_concurrent_writes_from_multiple_threads_are_not_lost(store):
 def test_insert_metrics_stage3_raw_rows_round_trip(store):
     candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
     stage3_raw_rows = [{"tic_id": "v0", "seed": 1, "case": "control", "top_score": None}]
-    store.insert_metrics(candidate_id, "stage3", {"case": "weak"}, 0.5, 8.0, 8, stage3_raw_rows=stage3_raw_rows)
+    store.insert_metrics(
+        candidate_id, "stage3", {"case": "weak"}, 0.5, 8.0, 8, stage3_raw_rows=stage3_raw_rows
+    )
 
-    row = store._conn.execute("SELECT stage3_raw_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    row = store._conn.execute(
+        "SELECT stage3_raw_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)
+    ).fetchone()
     assert json.loads(row["stage3_raw_rows"]) == stage3_raw_rows
 
 
@@ -106,17 +110,29 @@ def test_insert_metrics_stage3_raw_rows_defaults_to_null(store):
     candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
     store.insert_metrics(candidate_id, "stage2", {"case": "weak"}, 0.4, 12.0, 9)
 
-    row = store._conn.execute("SELECT stage3_raw_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    row = store._conn.execute(
+        "SELECT stage3_raw_rows FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)
+    ).fetchone()
     assert row["stage3_raw_rows"] is None
 
 
 def test_insert_metrics_stdout_stderr_round_trip(store):
     candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
     store.insert_metrics(
-        candidate_id, "stage1", None, None, 1.0, 3, error="boom", stdout="captured stdout", stderr="captured stderr"
+        candidate_id,
+        "stage1",
+        None,
+        None,
+        1.0,
+        3,
+        error="boom",
+        stdout="captured stdout",
+        stderr="captured stderr",
     )
 
-    row = store._conn.execute("SELECT stdout, stderr FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    row = store._conn.execute(
+        "SELECT stdout, stderr FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)
+    ).fetchone()
     assert row["stdout"] == "captured stdout"
     assert row["stderr"] == "captured stderr"
 
@@ -125,7 +141,9 @@ def test_insert_metrics_stdout_stderr_default_to_null(store):
     candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
     store.insert_metrics(candidate_id, "stage2", {"case": "weak"}, 0.4, 12.0, 9)
 
-    row = store._conn.execute("SELECT stdout, stderr FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    row = store._conn.execute(
+        "SELECT stdout, stderr FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)
+    ).fetchone()
     assert row["stdout"] is None
     assert row["stderr"] is None
 
@@ -178,7 +196,9 @@ def test_insert_evaluation_event_concurrent_writes_are_not_lost(store):
 
 def test_prune_evaluation_events_none_is_a_noop(store):
     candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
-    store.insert_evaluation_event("run-1", 1, candidate_id, "tic1", "weak", 1, "stage3", "exact", 0.9, 1.0)
+    store.insert_evaluation_event(
+        "run-1", 1, candidate_id, "tic1", "weak", 1, "stage3", "exact", 0.9, 1.0
+    )
 
     store.prune_evaluation_events(None)
 
@@ -243,9 +263,13 @@ def test_get_cached_baseline_miss_returns_none(store):
 
 
 def test_insert_baseline_cache_ignores_duplicate_key(store):
-    store.insert_baseline_cache("key1", "manifest-hash-a", 42, "funnel-hash-a", 0.4, 0.5, [{"a": 1}])
+    store.insert_baseline_cache(
+        "key1", "manifest-hash-a", 42, "funnel-hash-a", 0.4, 0.5, [{"a": 1}]
+    )
     # Second insert under the same key must be silently ignored, not raise or overwrite.
-    store.insert_baseline_cache("key1", "manifest-hash-a", 42, "funnel-hash-a", 0.9, 0.9, [{"a": 2}])
+    store.insert_baseline_cache(
+        "key1", "manifest-hash-a", 42, "funnel-hash-a", 0.9, 0.9, [{"a": 2}]
+    )
 
     cached = store.get_cached_baseline("key1")
     assert cached["dev_score"] == pytest.approx(0.4)  # first write wins
@@ -253,24 +277,62 @@ def test_insert_baseline_cache_ignores_duplicate_key(store):
 
 
 def test_get_resumable_champion_returns_none_when_never_promoted(store):
-    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "fake-model",
+        "smoke",
+        42,
+        "manifest-hash-a",
+        "funnel-hash-a",
+    )
     store.insert_generation(
-        "run1", 0, None, 0.5, 0.1, False, 0, [{"tic_id": "v0"}], champion_dev_score=0.3,
+        "run1",
+        0,
+        None,
+        0.5,
+        0.1,
+        False,
+        0,
+        [{"tic_id": "v0"}],
+        champion_dev_score=0.3,
     )
 
     assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a") is None
 
 
 def test_get_resumable_champion_returns_latest_promoted_candidate(store):
-    store.insert_run("run1", "2026-01-01T00:00:00", 2, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        2,
+        1,
+        "fake-model",
+        "smoke",
+        42,
+        "manifest-hash-a",
+        "funnel-hash-a",
+    )
     candidate_a = store.insert_candidate(1, None, "hyp-a", "code-a", "stage3")
 
     # gen0: baseline. gen1: candidate A promoted, raw rows written. gen2: still champion A, but
     # this generation's row has NO raw_rows/dev_score (not promoted this generation) -- resume
     # must forward-fill from gen1's row, not read gen2's NULLs.
-    store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, [{"tic_id": "v0", "gen": 0}], champion_dev_score=0.3)
     store.insert_generation(
-        "run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0", "gen": 1}], champion_dev_score=0.4,
+        "run1", 0, None, 0.5, 0.1, False, 0, [{"tic_id": "v0", "gen": 0}], champion_dev_score=0.3
+    )
+    store.insert_generation(
+        "run1",
+        1,
+        candidate_a,
+        0.6,
+        0.05,
+        True,
+        1,
+        [{"tic_id": "v0", "gen": 1}],
+        champion_dev_score=0.4,
     )
     store.insert_generation("run1", 2, candidate_a, 0.6, 0.05, False, 1, None)
 
@@ -284,10 +346,22 @@ def test_get_resumable_champion_returns_latest_promoted_candidate(store):
 
 
 def test_get_resumable_champion_scoped_by_manifest_hash(store):
-    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "fake-model",
+        "smoke",
+        42,
+        "manifest-hash-a",
+        "funnel-hash-a",
+    )
     candidate_a = store.insert_candidate(1, None, "hyp-a", "code-a", "stage3")
     store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, None, champion_dev_score=0.3)
-    store.insert_generation("run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0"}], champion_dev_score=0.4)
+    store.insert_generation(
+        "run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0"}], champion_dev_score=0.4
+    )
 
     # Same seed/funnel_config_hash, DIFFERENT manifest_hash -- must not see run1's champion.
     assert store.get_resumable_champion("manifest-hash-b", 42, "funnel-hash-a") is None
@@ -295,20 +369,44 @@ def test_get_resumable_champion_scoped_by_manifest_hash(store):
 
 
 def test_get_resumable_champion_scoped_by_seed(store):
-    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "fake-model",
+        "smoke",
+        42,
+        "manifest-hash-a",
+        "funnel-hash-a",
+    )
     candidate_a = store.insert_candidate(1, None, "hyp-a", "code-a", "stage3")
     store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, None, champion_dev_score=0.3)
-    store.insert_generation("run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0"}], champion_dev_score=0.4)
+    store.insert_generation(
+        "run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0"}], champion_dev_score=0.4
+    )
 
     assert store.get_resumable_champion("manifest-hash-a", 43, "funnel-hash-a") is None
     assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a") is not None
 
 
 def test_get_resumable_champion_scoped_by_funnel_config_hash(store):
-    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "fake-model", "smoke", 42, "manifest-hash-a", "funnel-hash-a")
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "fake-model",
+        "smoke",
+        42,
+        "manifest-hash-a",
+        "funnel-hash-a",
+    )
     candidate_a = store.insert_candidate(1, None, "hyp-a", "code-a", "stage3")
     store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, None, champion_dev_score=0.3)
-    store.insert_generation("run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0"}], champion_dev_score=0.4)
+    store.insert_generation(
+        "run1", 1, candidate_a, 0.6, 0.05, True, 1, [{"tic_id": "v0"}], champion_dev_score=0.4
+    )
 
     assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-b") is None
     assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a") is not None
@@ -317,11 +415,17 @@ def test_get_resumable_champion_scoped_by_funnel_config_hash(store):
 def test_insert_promotion_attempt_round_trip_including_near_miss(store):
     store.insert_run("run1", "2026-01-01T00:00:00", 2, 3, "claude-sonnet-5", "smoke", 42)
     # near-miss: margin not even met
-    store.insert_promotion_attempt("run1", 1, 5, None, 0.45, 0.5, -0.05, 0.0179, False, None, None, None, False)
+    store.insert_promotion_attempt(
+        "run1", 1, 5, None, 0.45, 0.5, -0.05, 0.0179, False, None, None, None, False
+    )
     # margin met but not significant
-    store.insert_promotion_attempt("run1", 2, 8, None, 0.55, 0.5, 0.05, 0.0179, True, False, 0.4, 2, False)
+    store.insert_promotion_attempt(
+        "run1", 2, 8, None, 0.55, 0.5, 0.05, 0.0179, True, False, 0.4, 2, False
+    )
     # promoted
-    store.insert_promotion_attempt("run1", 3, 12, 8, 0.6, 0.5, 0.1, 0.0179, True, True, 0.01, 10, True)
+    store.insert_promotion_attempt(
+        "run1", 3, 12, 8, 0.6, 0.5, 0.1, 0.0179, True, True, 0.01, 10, True
+    )
 
     rows = store._conn.execute(
         "SELECT generation, margin_met, significant, promoted FROM promotion_attempts WHERE run_id = ? ORDER BY generation",

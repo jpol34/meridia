@@ -73,7 +73,9 @@ class BudgetTracker:
     and its cost is recorded via `store.insert_llm_call`, so the reservation doesn't double-count
     against the now-committed spend."""
 
-    def __init__(self, budgets: Budgets, store: EvolutionStore, pricing: dict, run_id: str | None = None) -> None:
+    def __init__(
+        self, budgets: Budgets, store: EvolutionStore, pricing: dict, run_id: str | None = None
+    ) -> None:
         self.budgets = budgets
         self.store = store
         self.pricing = pricing
@@ -84,9 +86,13 @@ class BudgetTracker:
 
     def _worst_case_cost(self, model: str, prompt: str) -> float:
         worst_case_input_tokens = max(len(prompt) // _CHARS_PER_TOKEN_ESTIMATE, 1)
-        return estimate_cost_usd(model, worst_case_input_tokens, self.budgets.llm_max_output_tokens, self.pricing)
+        return estimate_cost_usd(
+            model, worst_case_input_tokens, self.budgets.llm_max_output_tokens, self.pricing
+        )
 
-    def check_before_llm_call(self, generation: int, model: str, prompt: str) -> BudgetViolation | None:
+    def check_before_llm_call(
+        self, generation: int, model: str, prompt: str
+    ) -> BudgetViolation | None:
         with self._lock:
             calls_so_far = self.store.total_llm_calls_this_generation(
                 generation, self.run_id
@@ -107,7 +113,9 @@ class BudgetTracker:
                 )
 
             self._reserved_cost += worst_case_cost
-            self._reserved_calls_by_generation[generation] = self._reserved_calls_by_generation.get(generation, 0) + 1
+            self._reserved_calls_by_generation[generation] = (
+                self._reserved_calls_by_generation.get(generation, 0) + 1
+            )
             return None
 
     def release_reservation(self, generation: int, model: str, prompt: str) -> None:

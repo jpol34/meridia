@@ -67,7 +67,9 @@ def run_baseline_benchmark(
             base_params = sample_base_params(entry.tic_id, time, seed)
 
             tracking_detector = _RuntimeTrackingDetector(detector)
-            bench_df = run_benchmark(time, flux, flux_err, base_params, tracking_detector, cases=cases)
+            bench_df = run_benchmark(
+                time, flux, flux_err, base_params, tracking_detector, cases=cases
+            )
             bench_df = bench_df.copy()
             bench_df.insert(0, "tic_id", entry.tic_id)
             bench_df.insert(1, "sector", entry.resolved_sector)
@@ -107,8 +109,17 @@ def run_baseline_benchmark(
         pd.concat(combined_rows, ignore_index=True)
         if combined_rows
         else pd.DataFrame(
-            columns=["tic_id", "sector", "split", "case", "injected_rp_rs", "true_period_days",
-                     "recovered_period_days", "status", "top_score"]
+            columns=[
+                "tic_id",
+                "sector",
+                "split",
+                "case",
+                "injected_rp_rs",
+                "true_period_days",
+                "recovered_period_days",
+                "status",
+                "top_score",
+            ]
         )
     )
     return combined_df, outcomes
@@ -155,6 +166,10 @@ def compute_throughput(
         "evaluations": evaluations,
         "wall_seconds": wall_seconds,
         "detector_seconds": detector_seconds,
-        "end_to_end_evals_per_hour": (evaluations / wall_seconds * 3600.0) if wall_seconds > 0 else 0.0,
-        "detector_only_evals_per_hour": (evaluations / detector_seconds * 3600.0) if detector_seconds > 0 else 0.0,
+        "end_to_end_evals_per_hour": (evaluations / wall_seconds * 3600.0)
+        if wall_seconds > 0
+        else 0.0,
+        "detector_only_evals_per_hour": (evaluations / detector_seconds * 3600.0)
+        if detector_seconds > 0
+        else 0.0,
     }

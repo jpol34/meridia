@@ -60,7 +60,9 @@ def test_bootstrap_ci_widens_with_fewer_stars():
     genuinely changes the aggregate recall -- unlike a per-star 50/50 mix, where every resample
     scores identically regardless of composition and the CI trivially collapses to a point."""
     small = _rows({"v0": ["exact"] * 4, "v1": ["not_recovered"] * 4})
-    large = _rows({f"v{i}": (["exact"] * 4 if i % 2 == 0 else ["not_recovered"] * 4) for i in range(20)})
+    large = _rows(
+        {f"v{i}": (["exact"] * 4 if i % 2 == 0 else ["not_recovered"] * 4) for i in range(20)}
+    )
 
     small_ci = bootstrap_recall_ci(small, n_resamples=2000, seed=7)
     large_ci = bootstrap_recall_ci(large, n_resamples=2000, seed=7)

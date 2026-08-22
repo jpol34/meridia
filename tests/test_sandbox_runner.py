@@ -228,7 +228,9 @@ def test_scipy_submodule_first_import_does_not_trigger_spurious_violation(small_
     SandboxViolation on that submodule's first-ever import happening after neutering. Fixed by
     pre-importing whatever the candidate source itself references, at its exact dotted path."""
     time, flux, flux_err = small_curve
-    result = run_candidate_in_sandbox(_SCIPY_SUBMODULE_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+    result = run_candidate_in_sandbox(
+        _SCIPY_SUBMODULE_SOURCE, time, flux, flux_err, timeout_seconds=30.0
+    )
 
     assert result.error is None
     assert result.detection_result is not None
@@ -236,7 +238,9 @@ def test_scipy_submodule_first_import_does_not_trigger_spurious_violation(small_
 
 def test_infinite_loop_is_killed_by_timeout(small_curve):
     time, flux, flux_err = small_curve
-    result = run_candidate_in_sandbox(_INFINITE_LOOP_SOURCE, time, flux, flux_err, timeout_seconds=3.0)
+    result = run_candidate_in_sandbox(
+        _INFINITE_LOOP_SOURCE, time, flux, flux_err, timeout_seconds=3.0
+    )
 
     assert result.timed_out is True
     assert result.detection_result is None
@@ -249,7 +253,9 @@ def test_infinite_loop_is_killed_by_timeout(small_curve):
 
 def test_import_time_crash_reported_as_error_not_process_crash(small_curve):
     time, flux, flux_err = small_curve
-    result = run_candidate_in_sandbox(_IMPORT_CRASH_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+    result = run_candidate_in_sandbox(
+        _IMPORT_CRASH_SOURCE, time, flux, flux_err, timeout_seconds=30.0
+    )
 
     assert result.error is not None
     assert result.timed_out is False
@@ -263,7 +269,9 @@ def test_import_time_crash_reported_as_error_not_process_crash(small_curve):
 
 def test_attribute_chain_os_access_is_blocked(small_curve):
     time, flux, flux_err = small_curve
-    result = run_candidate_in_sandbox(_SYS_MODULES_OS_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+    result = run_candidate_in_sandbox(
+        _SYS_MODULES_OS_SOURCE, time, flux, flux_err, timeout_seconds=30.0
+    )
 
     assert result.detection_result is None
     assert result.error is not None
@@ -289,7 +297,9 @@ def test_file_read_is_allowed(small_curve, tmp_path):
 
 def test_file_write_is_still_blocked(small_curve):
     time, flux, flux_err = small_curve
-    result = run_candidate_in_sandbox(_FILE_WRITE_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+    result = run_candidate_in_sandbox(
+        _FILE_WRITE_SOURCE, time, flux, flux_err, timeout_seconds=30.0
+    )
 
     assert result.detection_result is None
     assert result.error is not None
@@ -298,7 +308,9 @@ def test_file_write_is_still_blocked(small_curve):
 
 def test_non_primitive_metadata_is_stripped_not_passed_through(small_curve):
     time, flux, flux_err = small_curve
-    result = run_candidate_in_sandbox(_BAD_METADATA_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+    result = run_candidate_in_sandbox(
+        _BAD_METADATA_SOURCE, time, flux, flux_err, timeout_seconds=30.0
+    )
 
     assert result.error is None
     assert result.metadata_rejected is True
@@ -310,7 +322,9 @@ def test_non_primitive_metadata_is_stripped_not_passed_through(small_curve):
 
 def test_large_stdout_is_captured_and_capped(small_curve):
     time, flux, flux_err = small_curve
-    result = run_candidate_in_sandbox(_LARGE_STDOUT_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+    result = run_candidate_in_sandbox(
+        _LARGE_STDOUT_SOURCE, time, flux, flux_err, timeout_seconds=30.0
+    )
 
     assert result.error is None
     assert len(result.stdout) <= 4096
@@ -319,7 +333,9 @@ def test_large_stdout_is_captured_and_capped(small_curve):
 
 def test_small_stdout_is_captured_in_full_not_truncated(small_curve):
     time, flux, flux_err = small_curve
-    result = run_candidate_in_sandbox(_SMALL_STDOUT_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+    result = run_candidate_in_sandbox(
+        _SMALL_STDOUT_SOURCE, time, flux, flux_err, timeout_seconds=30.0
+    )
 
     assert result.error is None
     assert "hello from candidate" in result.stdout
@@ -328,7 +344,9 @@ def test_small_stdout_is_captured_in_full_not_truncated(small_curve):
 
 def test_stderr_is_captured(small_curve):
     time, flux, flux_err = small_curve
-    result = run_candidate_in_sandbox(_STDERR_WARNING_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+    result = run_candidate_in_sandbox(
+        _STDERR_WARNING_SOURCE, time, flux, flux_err, timeout_seconds=30.0
+    )
 
     assert result.error is None
     assert "a specific warning message" in result.stderr

@@ -9,7 +9,9 @@ from transitforge.dashboard.theme import COLOR_ACCENT, COLOR_CHAMPION
 def evolution_chart(gen_history: pd.DataFrame) -> alt.Chart:
     """Best validation performance vs. generation, with a shaded bootstrap-CI band and the
     baseline (generation 0) as a horizontal reference line -- per the spec's "Evolution" view."""
-    baseline_score = float(gen_history.iloc[0]["champion_recall_score"]) if not gen_history.empty else 0.0
+    baseline_score = (
+        float(gen_history.iloc[0]["champion_recall_score"]) if not gen_history.empty else 0.0
+    )
 
     has_ci = gen_history["ci_lower"].notna().any()
     band = (
@@ -25,7 +27,13 @@ def evolution_chart(gen_history: pd.DataFrame) -> alt.Chart:
         .encode(
             x=alt.X("generation:Q", axis=alt.Axis(tickMinStep=1), title="Generation"),
             y=alt.Y("champion_recall_score:Q", title="Champion recall_score"),
-            tooltip=["generation", "champion_recall_score", "champion_fpr", "promoted", "candidates_tried"],
+            tooltip=[
+                "generation",
+                "champion_recall_score",
+                "champion_fpr",
+                "promoted",
+                "candidates_tried",
+            ],
         )
     )
     baseline = (
@@ -59,7 +67,9 @@ def pareto_chart(candidates: pd.DataFrame) -> alt.Chart:
         alt.Chart(df)
         .mark_circle(size=90, opacity=0.75)
         .encode(
-            x=alt.X("total_runtime_seconds:Q", title="Total runtime (s)", scale=alt.Scale(type="log")),
+            x=alt.X(
+                "total_runtime_seconds:Q", title="Total runtime (s)", scale=alt.Scale(type="log")
+            ),
             y=alt.Y("last_recall_score:Q", title="recall_score"),
             color=alt.Color("last_stage:N", title="Stage reached"),
             tooltip=["id", "last_stage", "last_recall_score", "total_runtime_seconds"],

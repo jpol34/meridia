@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
-import pytest
+from datetime import UTC, datetime
 
 from transitforge.data import prepare as prepare_module
 from transitforge.data.cache import CacheManifestEntry
@@ -18,7 +16,7 @@ def _fake_cache_entry(tic_id: str, sector: int) -> CacheManifestEntry:
         cadence="120",
         pipeline="SPOC",
         file_id=tic_id,
-        downloaded_at=datetime.now(timezone.utc),
+        downloaded_at=datetime.now(UTC),
         local_path=f"/tmp/{tic_id}.fits",
         source_hash="",
     )

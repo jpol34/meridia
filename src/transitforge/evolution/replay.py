@@ -90,7 +90,7 @@ def replay_history(store: EvolutionStore, q: float = 0.10) -> list[ScopeReport]:
         universe = item_universe_from_rows(row_sets)
         report = ScopeReport(scope_key=key, n_items=len(universe))
 
-        for (entry, is_baseline), rows in zip(members, row_sets):
+        for (entry, is_baseline), rows in zip(members, row_sets, strict=False):
             scored = score_rows(rows, q, universe)
             report.entries.append(
                 ReplayEntry(
@@ -150,10 +150,12 @@ def format_report(reports: list[ScopeReport], q: float) -> str:
             per_case = ""
             if rep.recall_by_case:
                 per_case = "  " + "  ".join(
-                    f"{case}={entry['recall']:.3f}" for case, entry in sorted(rep.recall_by_case.items())
+                    f"{case}={entry['recall']:.3f}"
+                    for case, entry in sorted(rep.recall_by_case.items())
                 )
             members = ", ".join(
-                BASELINE_LABEL if member is None else str(member) for member in cluster.member_candidate_ids
+                BASELINE_LABEL if member is None else str(member)
+                for member in cluster.member_candidate_ids
             )
             fitness_text = f"{rep.fitness:.4f}" if rep.fitness is not None else "n/a"
             lines.append(f"  #{rank} F={fitness_text}{per_case}  rep={label}  members=[{members}]")

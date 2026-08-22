@@ -332,15 +332,26 @@ class EvolutionStore:
                 "INSERT INTO candidates (generation, parent_id, hypothesis, source_code, status, created_at, raw_response_text, run_id, "
                 " inspiration_ids) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (generation, parent_id, hypothesis, source_code, status, datetime.now().isoformat(), raw_response_text, run_id,
-                 json.dumps(inspiration_ids) if inspiration_ids else None),
+                (
+                    generation,
+                    parent_id,
+                    hypothesis,
+                    source_code,
+                    status,
+                    datetime.now().isoformat(),
+                    raw_response_text,
+                    run_id,
+                    json.dumps(inspiration_ids) if inspiration_ids else None,
+                ),
             )
             self._conn.commit()
             return int(cur.lastrowid)
 
     def update_candidate_status(self, candidate_id: int, status: str) -> None:
         with self._lock:
-            self._conn.execute("UPDATE candidates SET status = ? WHERE id = ?", (status, candidate_id))
+            self._conn.execute(
+                "UPDATE candidates SET status = ? WHERE id = ?", (status, candidate_id)
+            )
             self._conn.commit()
 
     def insert_metrics(
@@ -424,8 +435,17 @@ class EvolutionStore:
                 "(run_id, started_at, generations_requested, population, model, dataset_name, seed, "
                 " manifest_hash, funnel_config_hash) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (run_id, started_at, generations_requested, population, model, dataset_name, seed,
-                 manifest_hash, funnel_config_hash),
+                (
+                    run_id,
+                    started_at,
+                    generations_requested,
+                    population,
+                    model,
+                    dataset_name,
+                    seed,
+                    manifest_hash,
+                    funnel_config_hash,
+                ),
             )
             self._conn.commit()
 
@@ -443,7 +463,15 @@ class EvolutionStore:
             self._conn.execute(
                 "UPDATE runs SET finished_at = ?, generations_run = ?, total_cost_usd = ?, total_llm_calls = ?, "
                 "stop_reason = ?, final_champion_recall_score = ? WHERE run_id = ?",
-                (finished_at, generations_run, total_cost_usd, total_llm_calls, stop_reason, final_champion_recall_score, run_id),
+                (
+                    finished_at,
+                    generations_run,
+                    total_cost_usd,
+                    total_llm_calls,
+                    stop_reason,
+                    final_champion_recall_score,
+                    run_id,
+                ),
             )
             self._conn.commit()
 
@@ -545,8 +573,19 @@ class EvolutionStore:
                 "(run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score, "
                 " elapsed_seconds, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score,
-                 elapsed_seconds, datetime.now().isoformat()),
+                (
+                    run_id,
+                    generation,
+                    candidate_id,
+                    tic_id,
+                    case_label,
+                    seed,
+                    stage,
+                    status,
+                    score,
+                    elapsed_seconds,
+                    datetime.now().isoformat(),
+                ),
             )
             self._conn.commit()
 
@@ -578,7 +617,9 @@ class EvolutionStore:
 
     def total_cost_usd(self) -> float:
         with self._lock:
-            row = self._conn.execute("SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls").fetchone()
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls"
+            ).fetchone()
             return float(row["total"])
 
     def total_llm_calls_this_generation(self, generation: int, run_id: str | None = None) -> int:
@@ -595,7 +636,8 @@ class EvolutionStore:
                 ).fetchone()
             else:
                 row = self._conn.execute(
-                    "SELECT COUNT(*) AS n FROM llm_calls WHERE generation = ? AND run_id = ?", (generation, run_id)
+                    "SELECT COUNT(*) AS n FROM llm_calls WHERE generation = ? AND run_id = ?",
+                    (generation, run_id),
                 ).fetchone()
             return int(row["n"])
 
@@ -609,7 +651,9 @@ class EvolutionStore:
         used to seed duplicate-candidate detection so it also catches a repeat proposal against a
         prior run's history, not just the current process's in-memory state."""
         with self._lock:
-            rows = self._conn.execute("SELECT source_code FROM candidates WHERE source_code IS NOT NULL").fetchall()
+            rows = self._conn.execute(
+                "SELECT source_code FROM candidates WHERE source_code IS NOT NULL"
+            ).fetchall()
             return [row["source_code"] for row in rows]
 
     def insert_archive_entry(
@@ -632,13 +676,28 @@ class EvolutionStore:
                 "INSERT INTO archive (scope_key, cluster_signature, candidate_id, fitness, q, threshold, "
                 " recall_weak, recall_moderate, source_len, status, inserted_generation, run_id, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (scope_key, cluster_signature, candidate_id, fitness, q, threshold, recall_weak,
-                 recall_moderate, source_len, status, generation, run_id, datetime.now().isoformat()),
+                (
+                    scope_key,
+                    cluster_signature,
+                    candidate_id,
+                    fitness,
+                    q,
+                    threshold,
+                    recall_weak,
+                    recall_moderate,
+                    source_len,
+                    status,
+                    generation,
+                    run_id,
+                    datetime.now().isoformat(),
+                ),
             )
             self._conn.commit()
             return int(cur.lastrowid)
 
-    def update_archive_representative(self, archive_id: int, candidate_id: int, source_len: int) -> None:
+    def update_archive_representative(
+        self, archive_id: int, candidate_id: int, source_len: int
+    ) -> None:
         """Same behavior, shorter program -- fitness/signature are identical by construction, so
         only the representative pointer and its length change."""
         with self._lock:
@@ -686,8 +745,16 @@ class EvolutionStore:
                 "INSERT INTO parent_samples "
                 "(run_id, generation, slot, parent_candidate_id, inspiration_candidate_id, temperature, rng_key, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (run_id, generation, slot, parent_candidate_id, inspiration_candidate_id,
-                 temperature, rng_key, datetime.now().isoformat()),
+                (
+                    run_id,
+                    generation,
+                    slot,
+                    parent_candidate_id,
+                    inspiration_candidate_id,
+                    temperature,
+                    rng_key,
+                    datetime.now().isoformat(),
+                ),
             )
             self._conn.commit()
 
@@ -799,8 +866,16 @@ class EvolutionStore:
                 "INSERT OR IGNORE INTO baseline_cache "
                 "(cache_key, manifest_hash, seed, funnel_config_hash, dev_score, val_score, val_raw_rows, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (cache_key, manifest_hash, seed, funnel_config_hash, dev_score, val_score,
-                 json.dumps(val_raw_rows), datetime.now().isoformat()),
+                (
+                    cache_key,
+                    manifest_hash,
+                    seed,
+                    funnel_config_hash,
+                    dev_score,
+                    val_score,
+                    json.dumps(val_raw_rows),
+                    datetime.now().isoformat(),
+                ),
             )
             self._conn.commit()
 
@@ -829,12 +904,21 @@ class EvolutionStore:
                 "INSERT OR IGNORE INTO reference_cache "
                 "(cache_key, manifest_hash, seed, funnel_config_hash, detector_name, val_raw_rows, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (cache_key, manifest_hash, seed, funnel_config_hash, detector_name,
-                 json.dumps(val_raw_rows), datetime.now().isoformat()),
+                (
+                    cache_key,
+                    manifest_hash,
+                    seed,
+                    funnel_config_hash,
+                    detector_name,
+                    json.dumps(val_raw_rows),
+                    datetime.now().isoformat(),
+                ),
             )
             self._conn.commit()
 
-    def get_resumable_champion(self, manifest_hash: str, seed: int, funnel_config_hash: str) -> dict | None:
+    def get_resumable_champion(
+        self, manifest_hash: str, seed: int, funnel_config_hash: str
+    ) -> dict | None:
         """Look up the most recent PROMOTED champion from a prior `evolve` invocation whose
         (manifest_hash, seed, funnel_config_hash) identity matches exactly -- so switching
         --dataset-manifest, --seed, or the funnel/baseline-detector config never silently

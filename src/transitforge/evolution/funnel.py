@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
 
 import pandas as pd
 import yaml
@@ -15,8 +15,8 @@ from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from transitforge.data.download import download_light_curve
 from transitforge.data.splits import SplitName
 from transitforge.evaluation.baseline_benchmark import recall_by_case
-from transitforge.evaluation.controls import control_realization_seeds, scramble_control_flux
 from transitforge.evaluation.benchmark import DEFAULT_CASES, BenchmarkCase
+from transitforge.evaluation.controls import control_realization_seeds, scramble_control_flux
 from transitforge.evaluation.recovery import RecoveryStatus, classify_recovery
 from transitforge.injection.inject import inject_transit
 from transitforge.injection.sampling import sample_base_params
@@ -33,6 +33,11 @@ class _PreparedStarCache:
     already cached to disk separately (`data/cache.py`'s CacheManifest); this only saves the
     CPU-bound cleaning/sampling on top of that.
 
+    Also caches the per-(star, case, seed) injected/scrambled flux array itself (see
+    `get_or_prepare_case_flux`) -- `inject_transit`/`scramble_control_flux` are pure functions of
+    those same inputs and independent of `candidate_source`, so without this every candidate in
+    every generation was redoing that work from scratch for identical (star, case, seed) triples.
+
     Deliberately NOT persisted to disk and NOT shared across separate `evolve` invocations (unlike
     the SQLite store, which intentionally IS shared for dedup/lineage) -- one instance lives for
     the lifetime of a single `run_evolution()` call. Implemented inline here (not a separate
@@ -47,6 +52,8 @@ class _PreparedStarCache:
     def __init__(self) -> None:
         self._entries: dict[tuple[str, int | None, int], tuple] = {}
         self._lock = threading.Lock()
+        self._case_flux_entries: dict[tuple[str, int | None, str, int], tuple] = {}
+        self._case_flux_lock = threading.Lock()
 
     def get_or_prepare(self, entry: DatasetStarEntry, cache_dir: Path, seed: int) -> tuple:
         key = (entry.tic_id, entry.resolved_sector, seed)
@@ -59,6 +66,49 @@ class _PreparedStarCache:
             prepared = (time_arr, flux_arr, flux_err, base_params)
             self._entries[key] = prepared
             return prepared
+
+    def get_or_prepare_case_flux(
+        self,
+        entry: DatasetStarEntry,
+        case: BenchmarkCase,
+        sd: int,
+        seed: int,
+        cache_dir: Path,
+        control_seeds: tuple[int, ...] | None,
+    ) -> tuple:
+        """Returns `(time_arr, case_flux, flux_err, true_period)` for one (star, case, seed) work
+        item. Keyed by `(tic_id, resolved_sector, case.label, sd)` -- `case.label` distinguishes
+        control from each injected case (unique given `DEFAULT_CASES`), and `sd` is the
+        injection/scramble seed (equal to the ambient `seed` for control's identity realization,
+        i.e. `sd == control_seeds[0]`). Independent of `candidate_source`, so this is shared across
+        every candidate/generation that evaluates the same (star, case, seed) triple -- see the
+        class docstring."""
+        is_control = case.rp_rs is None
+        prepare_seed = seed if is_control else sd
+        time_arr, flux_arr, flux_err, base_params = self.get_or_prepare(
+            entry, cache_dir, prepare_seed
+        )
+
+        key = (entry.tic_id, entry.resolved_sector, case.label, sd)
+        with self._case_flux_lock:
+            cached = self._case_flux_entries.get(key)
+            if cached is not None:
+                case_flux, true_period = cached
+                return time_arr, case_flux, flux_err, true_period
+
+            if is_control:
+                if control_seeds is not None and sd != control_seeds[0]:
+                    case_flux = scramble_control_flux(time_arr, flux_arr, sd, entry.tic_id)
+                else:
+                    case_flux = flux_arr
+                true_period = None
+            else:
+                params = replace(base_params, rp_rs=case.rp_rs)
+                case_flux = inject_transit(time_arr, flux_arr, params)
+                true_period = params.period_days
+
+            self._case_flux_entries[key] = (case_flux, true_period)
+            return time_arr, case_flux, flux_err, true_period
 
 
 class FunnelConfig(BaseModel):
@@ -154,6 +204,7 @@ class StageOutcome:
     """Named replacement for `_run_stage`'s old 5-element positional-tuple return -- it was
     already unwieldy at 5 elements, and PR1 adds 2 more (crash_stdout/crash_stderr), so naming it
     now avoids a second churn later."""
+
     rows: list[dict]
     elapsed_seconds_added: float
     crashed: bool
@@ -180,6 +231,7 @@ class EvaluationEvent:
     `store.insert_evaluation_event(...)` directly, ignoring these placeholders -- candidate_id at
     that point is always a real int (evaluations only happen for an already-inserted candidate;
     `store.insert_candidate(...)` runs before `run_funnel(...)` in that same function)."""
+
     tic_id: str
     case: str
     seed: int
@@ -276,38 +328,39 @@ def _run_stage(
         (entry, case, sd)
         for entry in star_entries
         for case in cases
-        for sd in ((control_seeds if control_seeds is not None else stage_seeds) if case.rp_rs is None else stage_seeds)
+        for sd in (
+            (control_seeds if control_seeds is not None else stage_seeds)
+            if case.rp_rs is None
+            else stage_seeds
+        )
     ]
 
     def _eval_one(item: tuple) -> tuple | None:
         entry, case, sd = item
-        is_control = case.rp_rs is None
-        prepare_seed = seed if is_control else sd
         try:
-            time_arr, flux_arr, flux_err, base_params = star_cache.get_or_prepare(entry, cache_dir, prepare_seed)
+            time_arr, case_flux, flux_err, true_period = star_cache.get_or_prepare_case_flux(
+                entry, case, sd, seed, cache_dir, control_seeds
+            )
         except Exception:  # noqa: BLE001 -- infra failure, skip this star
             return None
 
-        if is_control:
-            if control_seeds is not None and sd != control_seeds[0]:
-                case_flux = scramble_control_flux(time_arr, flux_arr, sd, entry.tic_id)
-            else:
-                case_flux = flux_arr
-            true_period = None
-        else:
-            params = replace(base_params, rp_rs=case.rp_rs)
-            case_flux = inject_transit(time_arr, flux_arr, params)
-            true_period = params.period_days
-
         sandbox_result = run_candidate_in_sandbox(
-            candidate_source, time_arr, case_flux, flux_err, timeout_seconds=funnel_config.per_star_timeout_seconds
+            candidate_source,
+            time_arr,
+            case_flux,
+            flux_err,
+            timeout_seconds=funnel_config.per_star_timeout_seconds,
         )
 
         if on_evaluation is not None:
             if sandbox_result.error is not None:
                 event_status, event_score = "crashed", None
             else:
-                event_top = sandbox_result.detection_result.candidates[0] if sandbox_result.detection_result.candidates else None
+                event_top = (
+                    sandbox_result.detection_result.candidates[0]
+                    if sandbox_result.detection_result.candidates
+                    else None
+                )
                 if true_period is None:
                     event_status = None
                 elif event_top is None:
@@ -317,8 +370,13 @@ def _run_stage(
                 event_score = event_top.score if event_top else None
             on_evaluation(
                 EvaluationEvent(
-                    tic_id=entry.tic_id, case=case.label, seed=sd, stage=stage_name,
-                    status=event_status, score=event_score, elapsed_seconds=sandbox_result.elapsed_seconds,
+                    tic_id=entry.tic_id,
+                    case=case.label,
+                    seed=sd,
+                    stage=stage_name,
+                    status=event_status,
+                    score=event_score,
+                    elapsed_seconds=sandbox_result.elapsed_seconds,
                     timestamp=datetime.now().isoformat(),
                 )
             )
@@ -412,14 +470,23 @@ def _run_stage(
 
         if intolerant_crash_error is not None:
             return StageOutcome(
-                rows, elapsed_added, True, False, intolerant_crash_error,
-                crash_stdout=intolerant_crash_stdout, crash_stderr=intolerant_crash_stderr,
+                rows,
+                elapsed_added,
+                True,
+                False,
+                intolerant_crash_error,
+                crash_stdout=intolerant_crash_stdout,
+                crash_stderr=intolerant_crash_stderr,
             )
 
         if elapsed_added >= remaining_budget_seconds:
             return StageOutcome(rows, elapsed_added, False, True, None)
 
-    if crash_tolerant and eval_count > 0 and (crash_count / eval_count) > funnel_config.max_crash_fraction:
+    if (
+        crash_tolerant
+        and eval_count > 0
+        and (crash_count / eval_count) > funnel_config.max_crash_fraction
+    ):
         return StageOutcome(
             rows,
             elapsed_added,
@@ -442,7 +509,7 @@ def run_funnel(
     funnel_config: FunnelConfig,
     max_candidate_runtime_seconds: float,
     champion_recall_score: float | None,
-    star_cache: "_PreparedStarCache | None" = None,
+    star_cache: _PreparedStarCache | None = None,
     max_concurrent_evaluations: int = 1,
     on_evaluation: Callable[[EvaluationEvent], None] | None = None,
 ) -> CandidateFunnelResult:
@@ -461,7 +528,9 @@ def run_funnel(
     `_run_stage` call below, each supplying its own stage name."""
     violations = validate_candidate_source(candidate_source)
     if violations:
-        return CandidateFunnelResult("stage0", False, {}, None, "; ".join(violations), False, violations)
+        return CandidateFunnelResult(
+            "stage0", False, {}, None, "; ".join(violations), False, violations
+        )
 
     if star_cache is None:
         star_cache = _PreparedStarCache()
@@ -470,72 +539,165 @@ def run_funnel(
     stage_runtimes: dict[str, float] = {}
 
     pre_stage3_cases = (
-        tuple(c for c in DEFAULT_CASES if c.rp_rs is not None) if funnel_config.skip_control_before_stage3 else DEFAULT_CASES
+        tuple(c for c in DEFAULT_CASES if c.rp_rs is not None)
+        if funnel_config.skip_control_before_stage3
+        else DEFAULT_CASES
     )
-    stage3_seeds = tuple(seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds)))
+    stage3_seeds = tuple(
+        seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds))
+    )
     stage3_control_seeds = control_realization_seeds(seed, funnel_config.stage3_control_seeds)
 
     dev_stars = manifest.stars_in_split(SplitName.DEV)
     stage1_stars = dev_stars[: funnel_config.stage1_n_dev_stars]
 
     stage1_outcome = _run_stage(
-        candidate_source, stage1_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
-        star_cache, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
-        stage_name="stage1", on_evaluation=on_evaluation,
+        candidate_source,
+        stage1_stars,
+        cache_dir,
+        seed,
+        funnel_config,
+        max_candidate_runtime_seconds - cumulative_seconds,
+        star_cache,
+        cases=pre_stage3_cases,
+        max_concurrent_evaluations=max_concurrent_evaluations,
+        stage_name="stage1",
+        on_evaluation=on_evaluation,
     )
     cumulative_seconds += stage1_outcome.elapsed_seconds_added
     stage_runtimes["stage1"] = stage1_outcome.elapsed_seconds_added
     if stage1_outcome.runtime_exceeded:
-        return CandidateFunnelResult("stage1", False, {}, None, "candidate runtime budget exceeded", True, [], stage_runtimes=stage_runtimes)
+        return CandidateFunnelResult(
+            "stage1",
+            False,
+            {},
+            None,
+            "candidate runtime budget exceeded",
+            True,
+            [],
+            stage_runtimes=stage_runtimes,
+        )
     if stage1_outcome.crashed:
         return CandidateFunnelResult(
-            "stage1", False, {}, None, f"crashed on stage1 smoke test: {stage1_outcome.crash_error}", False, [],
-            stage_runtimes=stage_runtimes, error_stdout=stage1_outcome.crash_stdout, error_stderr=stage1_outcome.crash_stderr,
+            "stage1",
+            False,
+            {},
+            None,
+            f"crashed on stage1 smoke test: {stage1_outcome.crash_error}",
+            False,
+            [],
+            stage_runtimes=stage_runtimes,
+            error_stdout=stage1_outcome.crash_stdout,
+            error_stderr=stage1_outcome.crash_stderr,
         )
 
     stage2_outcome = _run_stage(
-        candidate_source, dev_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
-        star_cache, crash_tolerant=True, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
-        stage_name="stage2", on_evaluation=on_evaluation,
+        candidate_source,
+        dev_stars,
+        cache_dir,
+        seed,
+        funnel_config,
+        max_candidate_runtime_seconds - cumulative_seconds,
+        star_cache,
+        crash_tolerant=True,
+        cases=pre_stage3_cases,
+        max_concurrent_evaluations=max_concurrent_evaluations,
+        stage_name="stage2",
+        on_evaluation=on_evaluation,
     )
     stage2_rows = stage2_outcome.rows
     cumulative_seconds += stage2_outcome.elapsed_seconds_added
     stage_runtimes["stage2"] = stage2_outcome.elapsed_seconds_added
     if stage2_outcome.runtime_exceeded:
-        return CandidateFunnelResult("stage2", False, {}, None, "candidate runtime budget exceeded", True, [], stage_runtimes=stage_runtimes)
+        return CandidateFunnelResult(
+            "stage2",
+            False,
+            {},
+            None,
+            "candidate runtime budget exceeded",
+            True,
+            [],
+            stage_runtimes=stage_runtimes,
+        )
     if stage2_outcome.crashed:
         return CandidateFunnelResult(
-            "stage2", False, {}, None, f"crashed on stage2 development benchmark: {stage2_outcome.crash_error}", False, [],
-            stage_runtimes=stage_runtimes, error_stdout=stage2_outcome.crash_stdout, error_stderr=stage2_outcome.crash_stderr,
+            "stage2",
+            False,
+            {},
+            None,
+            f"crashed on stage2 development benchmark: {stage2_outcome.crash_error}",
+            False,
+            [],
+            stage_runtimes=stage_runtimes,
+            error_stdout=stage2_outcome.crash_stdout,
+            error_stderr=stage2_outcome.crash_stderr,
         )
 
     stage2_recall_df = recall_by_case(pd.DataFrame(stage2_rows))
     stage2_score = recall_score_from_recall_by_case(stage2_recall_df)
     stage_metrics = {"stage2": stage2_recall_df.to_dict(orient="records")}
 
-    threshold = funnel_config.dev_promotion_fraction * champion_recall_score if champion_recall_score else 0.0
+    threshold = (
+        funnel_config.dev_promotion_fraction * champion_recall_score
+        if champion_recall_score
+        else 0.0
+    )
     if stage2_score < threshold:
-        return CandidateFunnelResult("stage2", False, stage_metrics, stage2_score, None, False, [], stage_runtimes=stage_runtimes)
+        return CandidateFunnelResult(
+            "stage2",
+            False,
+            stage_metrics,
+            stage2_score,
+            None,
+            False,
+            [],
+            stage_runtimes=stage_runtimes,
+        )
 
     validation_stars = manifest.stars_in_split(SplitName.VALIDATION)
     stage3_outcome = _run_stage(
-        candidate_source, validation_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
-        star_cache, crash_tolerant=True, max_concurrent_evaluations=max_concurrent_evaluations, seeds=stage3_seeds,
-        control_seeds=stage3_control_seeds, stage_name="stage3", on_evaluation=on_evaluation,
+        candidate_source,
+        validation_stars,
+        cache_dir,
+        seed,
+        funnel_config,
+        max_candidate_runtime_seconds - cumulative_seconds,
+        star_cache,
+        crash_tolerant=True,
+        max_concurrent_evaluations=max_concurrent_evaluations,
+        seeds=stage3_seeds,
+        control_seeds=stage3_control_seeds,
+        stage_name="stage3",
+        on_evaluation=on_evaluation,
     )
     stage3_rows = stage3_outcome.rows
     cumulative_seconds += stage3_outcome.elapsed_seconds_added
     stage_runtimes["stage3"] = stage3_outcome.elapsed_seconds_added
     if stage3_outcome.runtime_exceeded:
         return CandidateFunnelResult(
-            "stage3", False, stage_metrics, stage2_score, "candidate runtime budget exceeded", True, [], stage3_rows,
+            "stage3",
+            False,
+            stage_metrics,
+            stage2_score,
+            "candidate runtime budget exceeded",
+            True,
+            [],
+            stage3_rows,
             stage_runtimes=stage_runtimes,
         )
     if stage3_outcome.crashed:
         return CandidateFunnelResult(
-            "stage3", False, stage_metrics, stage2_score, f"crashed on stage3 validation benchmark: {stage3_outcome.crash_error}",
-            False, [], stage3_rows, stage_runtimes=stage_runtimes,
-            error_stdout=stage3_outcome.crash_stdout, error_stderr=stage3_outcome.crash_stderr,
+            "stage3",
+            False,
+            stage_metrics,
+            stage2_score,
+            f"crashed on stage3 validation benchmark: {stage3_outcome.crash_error}",
+            False,
+            [],
+            stage3_rows,
+            stage_runtimes=stage_runtimes,
+            error_stdout=stage3_outcome.crash_stdout,
+            error_stderr=stage3_outcome.crash_stderr,
         )
 
     stage3_recall_df = recall_by_case(pd.DataFrame(stage3_rows))
@@ -543,5 +705,13 @@ def run_funnel(
     stage_metrics["stage3"] = stage3_recall_df.to_dict(orient="records")
 
     return CandidateFunnelResult(
-        "stage3", True, stage_metrics, stage3_score, None, False, [], stage3_rows, stage_runtimes=stage_runtimes
+        "stage3",
+        True,
+        stage_metrics,
+        stage3_score,
+        None,
+        False,
+        [],
+        stage3_rows,
+        stage_runtimes=stage_runtimes,
     )
