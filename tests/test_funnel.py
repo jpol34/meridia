@@ -209,9 +209,9 @@ def _counting_sandbox_always_correct():
 
 def test_skip_control_before_stage3_reduces_eval_count_but_keeps_easy(monkeypatch, make_synthetic_light_curve):
     """With the default dial on: stage1 (2 stars) + stage2 (3 dev stars) each run only 3 cases
-    (easy/moderate/weak, dropping control), single-seed; stage3 (2 validation stars) always runs
-    the full 4-case battery, x default stage3_injection_seeds=2 -- total evals =
-    2*3 + 3*3 + 2*4*2 = 31, not the pre-change 2*4 + 3*4 + 2*4 = 28 (single-seed stage3). 'easy'
+    (easy/moderate/weak, dropping control), single-seed; stage3 (2 validation stars) runs the 3
+    injected cases x default stage3_injection_seeds=2 plus the control case x default
+    stage3_control_seeds=8 realizations -- total evals = 2*3 + 3*3 + 2*(3*2 + 8) = 43. 'easy'
     (which feeds monotonicity_warning) must still show up in stage2's recall_by_case."""
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
     fake, count = _counting_sandbox_always_correct()
@@ -220,15 +220,16 @@ def test_skip_control_before_stage3_reduces_eval_count_but_keeps_easy(monkeypatc
     manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
     result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=2), 300.0, champion_recall_score=0.5)
 
-    assert count["n"] == 31
+    assert count["n"] == 43
     stage2_cases = {row["case"] for row in result.recall_by_case["stage2"]}
     assert "easy" in stage2_cases
 
 
 def test_skip_control_before_stage3_dial_off_preserves_full_battery(monkeypatch, make_synthetic_light_curve):
-    """skip_control_before_stage3=False should run the full 4-case battery at every stage
-    (2*4 + 3*4 + 2*4*2 = 36 evals, with default stage3_injection_seeds=2 doubling stage3) --
-    confirms this is a real, reversible dial independent of the seed-count dial."""
+    """skip_control_before_stage3=False should run the full 4-case battery at every stage:
+    stage1/stage2 controls are single-realization (control realizations are a stage3-only dial),
+    so 2*4 + 3*4 + 2*(3*2 + 8) = 48 evals -- confirms this is a real, reversible dial independent
+    of the seed-count dials."""
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
     fake, count = _counting_sandbox_always_correct()
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
@@ -239,7 +240,7 @@ def test_skip_control_before_stage3_dial_off_preserves_full_battery(monkeypatch,
         FunnelConfig(stage1_n_dev_stars=2, skip_control_before_stage3=False), 300.0, champion_recall_score=0.5,
     )
 
-    assert count["n"] == 36
+    assert count["n"] == 48
 
 
 def test_stage2_promotion_passes_above_threshold(monkeypatch, make_synthetic_light_curve):
@@ -435,8 +436,9 @@ def test_concurrent_evaluations_runtime_budget_still_bounded(monkeypatch, make_s
 
 
 def test_stage3_injection_seeds_dial_controls_eval_count(monkeypatch, make_synthetic_light_curve):
-    """stage3_injection_seeds is a real, tunable dial -- 1 vs 3 seeds should scale stage3's eval
-    count linearly (2 validation stars x 4 cases x seeds), with stage1/stage2 unaffected."""
+    """stage3_injection_seeds is a real, tunable dial -- 1 vs 3 seeds should scale stage3's
+    injected-case eval count linearly (2 validation stars x 3 injected cases x seeds, plus the
+    control realizations at their own fixed dial of 8), with stage1/stage2 unaffected."""
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
     fake, count = _counting_sandbox_always_correct()
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
@@ -446,7 +448,7 @@ def test_stage3_injection_seeds_dial_controls_eval_count(monkeypatch, make_synth
         _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
         FunnelConfig(stage1_n_dev_stars=2, stage3_injection_seeds=1), 300.0, champion_recall_score=0.5,
     )
-    assert count["n"] == 6 + 9 + 8  # stage1 + stage2 + stage3(1 seed)
+    assert count["n"] == 6 + 9 + 22  # stage1 + stage2 + stage3(2*(3*1 + 8 controls))
 
     fake3, count3 = _counting_sandbox_always_correct()
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake3)
@@ -454,7 +456,7 @@ def test_stage3_injection_seeds_dial_controls_eval_count(monkeypatch, make_synth
         _VALID_CANDIDATE_SOURCE, manifest, ".", 1,
         FunnelConfig(stage1_n_dev_stars=2, stage3_injection_seeds=3), 300.0, champion_recall_score=0.5,
     )
-    assert count3["n"] == 6 + 9 + 24  # stage1 + stage2 + stage3(3 seeds)
+    assert count3["n"] == 6 + 9 + 34  # stage1 + stage2 + stage3(2*(3*3 + 8 controls))
 
 
 def test_stage3_rows_carry_tic_id_and_seed_identity(monkeypatch, make_synthetic_light_curve):
@@ -471,8 +473,13 @@ def test_stage3_rows_carry_tic_id_and_seed_identity(monkeypatch, make_synthetic_
     )
 
     assert result.stage3_raw_rows is not None
-    seen_keys = {(row["tic_id"], row["seed"]) for row in result.stage3_raw_rows}
-    assert seen_keys == {("v1", 1), ("v1", 1001), ("v2", 1), ("v2", 1001)}
+    injected_keys = {
+        (row["tic_id"], row["seed"]) for row in result.stage3_raw_rows if row["case"] != "control"
+    }
+    assert injected_keys == {("v1", 1), ("v1", 1001), ("v2", 1), ("v2", 1001)}
+    # Control rows carry their own realization seeds (identity first, then scrambled variants).
+    control_seeds_seen = {row["seed"] for row in result.stage3_raw_rows if row["case"] == "control"}
+    assert control_seeds_seen == {1 + 500_000 * i for i in range(8)}
 
 
 def test_stage3_crash_error_is_seed_diagnosable(monkeypatch, make_synthetic_light_curve):
@@ -516,5 +523,6 @@ def test_stage_runtimes_are_per_stage_not_cumulative(monkeypatch, make_synthetic
     assert result.stage_runtimes["stage1"] == pytest.approx(0.06)
     # stage2: 3 stars x 3 cases x 0.01s = 0.09s
     assert result.stage_runtimes["stage2"] == pytest.approx(0.09)
-    # stage3: 2 stars x 4 cases x 2 seeds x 0.01s = 0.16s -- NOT stage1+stage2+stage3 summed
-    assert result.stage_runtimes["stage3"] == pytest.approx(0.16)
+    # stage3: 2 stars x (3 injected cases x 2 seeds + 8 control realizations) x 0.01s = 0.28s
+    # -- NOT stage1+stage2+stage3 summed
+    assert result.stage_runtimes["stage3"] == pytest.approx(0.28)
