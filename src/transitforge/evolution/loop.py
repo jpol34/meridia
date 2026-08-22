@@ -532,10 +532,11 @@ def run_reference_benchmark(
         for e in archive.entries
     )
 
-    # Cache key carries the detector's constructor params: retuning the reference must recompute
-    # its rows, same reasoning as _hash_funnel_config embedding BLSDetector's params.
+    # Cache key carries the detector's constructor params AND version: retuning or reimplementing
+    # the reference must recompute its rows, same reasoning as _hash_funnel_config embedding
+    # BLSDetector's params (version stands in for the source, which vars() can't see).
     params_hash = hashlib.sha256(repr(sorted(vars(detector).items())).encode("utf-8")).hexdigest()
-    ref_cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}:{detector.name}:{params_hash}"
+    ref_cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}:{detector.name}:{detector.version}:{params_hash}"
     rows = store.get_cached_reference_rows(ref_cache_key)
     if rows is None:
         _log(f"Benchmarking reference detector '{detector.name}' (stage3 protocol, in-process) ...")

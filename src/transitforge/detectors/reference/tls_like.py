@@ -50,7 +50,7 @@ class TLSLikeDetector:
     """BLS-seeded, template-refit reference detector (see module docstring)."""
 
     name = "tls_like_reference"
-    version = "0.1.0"
+    version = "0.2.0"  # 0.2.0: robust per-event score (max-event-excluded delta-chi2, >=2 events)
 
     def __init__(
         self,
@@ -145,6 +145,9 @@ class TLSLikeDetector:
         p = phase[window]
         f = flux[window]
         e = weights_err[window]
+        # Orbit index of every window point -- kept unbinned for the per-event robustness term
+        # in the score (binning the fold destroys event identity).
+        event_idx = np.floor((time[window] - t0 + 0.5 * period) / period).astype(int)
 
         # Local normalization: the out-of-transit part of the window defines the continuum, so
         # slow trends the cleaner left behind don't masquerade as depth.
@@ -155,6 +158,9 @@ class TLSLikeDetector:
         f = f / continuum
         e = e / continuum
 
+        # Fit on a binned fold for bounded cost; SCORE on the unbinned points, where per-event
+        # identity survives.
+        p_full, f_full, e_full = p, f, e
         if p.size > self.max_fit_points:
             f, p, e = _bin_folded(p, f, e, self.max_fit_points)
 
@@ -176,18 +182,34 @@ class TLSLikeDetector:
         except Exception:  # noqa: BLE001 -- a failed fit is a scoreless peak, not a crash
             return None
 
-        chi2_trap = float(np.sum(fit.fun**2))
-        chi2_flat = float(np.sum(((f - 1.0) / e) ** 2))
-        delta = max(chi2_flat - chi2_trap, 0.0)
-        t0_shift, duration, depth, _ingress = fit.x
-        if depth <= 0:
-            delta = 0.0
+        t0_shift, duration, depth, ingress = fit.x
+
+        # Score on the UNBINNED window points, per orbit event. delta_e = each event's
+        # chi^2(flat) - chi^2(trapezoid) contribution; the detection statistic drops the single
+        # strongest event: a genuine N-event transit keeps (N-1)/N of its evidence, while a fit
+        # feeding off one deep artifact/variability chunk (the dominant failure mode on
+        # realization-0 control curves) keeps none. Fewer than 2 contributing events = score 0
+        # (a periodic claim needs to repeat -- the TLS-spirited consistency requirement).
+        model_full = 1.0 - depth * _transit_shape(p_full - t0_shift, duration, ingress)
+        res_trap = ((f_full - model_full) / e_full) ** 2
+        res_flat = ((f_full - 1.0) / e_full) ** 2
+        contrib = res_flat - res_trap
+        in_transit = np.abs(p_full - t0_shift) <= duration / 2.0
+        score = 0.0
+        if depth > 0 and in_transit.any():
+            events = event_idx[in_transit]
+            offset = events.min()
+            per_event = np.bincount(events - offset, weights=contrib[in_transit])
+            contributing = per_event[per_event > 0]
+            if contributing.size >= 2:
+                delta = max(float(per_event.sum() - per_event.max()), 0.0)
+                score = float(np.sqrt(delta))
         return {
             "period": period,
             "t0": t0 + float(t0_shift),
             "duration": float(duration),
             "depth": float(depth),
-            "score": float(np.sqrt(delta)),
+            "score": score,
         }
 
     # ------------------------------------------------------------------ protocol entry point
