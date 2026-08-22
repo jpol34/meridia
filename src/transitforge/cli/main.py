@@ -5,6 +5,7 @@ import matplotlib
 matplotlib.use("Agg")
 
 import json
+import os
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -382,12 +383,19 @@ def benchmark_reference(
         Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
     ),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
+    workers: int = typer.Option(
+        os.cpu_count() or 4,
+        "--workers",
+        help="Per-star process pool size for the BLS baseline + reference benchmark passes "
+        "(each star is independent; pass 1 for the original serial behavior)",
+    ),
 ) -> None:
     """Benchmark the hand-written TLS-like reference detector under the exact stage3 protocol
     the BLS baseline gets and insert it into the behavioral archive as a quarantined
     positive-control entry (status='reference': displayed on the dashboard, never sampled as a
     parent, never shown to the LLM -- see docs/ENDPOINT.md). No LLM calls; runs the detector
-    in-process over the validation split, which can take a few hours cold."""
+    in-process over the validation split, which can take a few hours cold (or minutes with
+    --workers > 1 once light curves are disk-cached)."""
     import inspect
 
     from transitforge.detectors.reference import tls_like
@@ -415,6 +423,7 @@ def benchmark_reference(
         funnel_config,
         selection_config,
         log=lambda msg: typer.echo(msg),
+        max_workers=workers,
     )
     store.close()
 

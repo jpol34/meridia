@@ -60,7 +60,9 @@ class _PreparedStarCache:
         with self._lock:
             if key in self._entries:
                 return self._entries[key]
-            lc, _cache_entry = download_light_curve(entry.tic_id, cache_dir, sector=entry.sector)
+            lc, _cache_entry = download_light_curve(
+                entry.tic_id, cache_dir, sector=entry.resolved_sector or entry.sector
+            )
             time_arr, flux_arr, flux_err, _report = clean_light_curve(lc)
             base_params = sample_base_params(entry.tic_id, time_arr, seed)
             prepared = (time_arr, flux_arr, flux_err, base_params)

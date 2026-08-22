@@ -26,11 +26,22 @@ def download_light_curve(
     recording it in the local cache manifest. Reuses an already-cached file
     if the manifest already has an entry for (tic_id, sector).
 
+    When `sector` is already resolved (the caller knows exactly which sector it wants -- e.g.
+    `DatasetStarEntry.resolved_sector` from a prior `prepare-data` run), a cache hit is returned
+    WITHOUT any MAST network call: the whole point of caching the resolved sector is to never
+    need to ask MAST "which sector is this?" again for a star we've already resolved. The MAST
+    search only runs when `sector` is None (still unresolved) or the cache misses.
+
     Raises NoDataFoundError / DownloadError with a clear message on failure
     instead of propagating a raw network traceback.
     """
     cache_dir = Path(cache_dir)
     manifest = CacheManifest(cache_dir)
+
+    if sector is not None:
+        hit = _cache_hit(manifest, tic_id, sector)
+        if hit is not None:
+            return hit
 
     try:
         search = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author="SPOC", sector=sector)
@@ -45,9 +56,9 @@ def download_light_curve(
     chosen = search[0]
     resolved_sector = int(chosen.table["sequence_number"][0])
 
-    cached = manifest.find(tic_id, resolved_sector)
-    if cached is not None and Path(cached.local_path).exists():
-        return lk.read(cached.local_path), cached
+    hit = _cache_hit(manifest, tic_id, resolved_sector)
+    if hit is not None:
+        return hit
 
     try:
         lc = chosen.download(download_dir=str(cache_dir))
@@ -73,6 +84,17 @@ def download_light_curve(
     manifest.add(entry)
 
     return lc, entry
+
+
+def _cache_hit(manifest: CacheManifest, tic_id: str, sector: int):
+    """Shared cache-hit lookup: a manifest entry for (tic_id, sector) whose file still exists
+    on disk. Used both for the pre-search fast path (sector already resolved) and the
+    post-search path (sector just resolved by the MAST search), so a future change to cache-hit
+    validation only needs to happen once."""
+    cached = manifest.find(tic_id, sector)
+    if cached is not None and Path(cached.local_path).exists():
+        return lk.read(cached.local_path), cached
+    return None
 
 
 def _hash_file(path: str, chunk_size: int = 1 << 20) -> str:

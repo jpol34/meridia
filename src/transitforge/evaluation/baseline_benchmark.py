@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import time as time_module
+from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
 from dataclasses import dataclass
 
 import pandas as pd
 
-from transitforge.data.dataset_manifest import DatasetManifest
+from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from transitforge.data.download import download_light_curve
 from transitforge.data.splits import SplitName
 from transitforge.detectors.base import TransitDetector
@@ -42,6 +44,53 @@ class StarBenchmarkOutcome:
     error: str | None = None
 
 
+def _benchmark_one_star(
+    entry: DatasetStarEntry,
+    cache_dir,
+    detector: TransitDetector,
+    seed: int,
+    cases: tuple[BenchmarkCase, ...],
+) -> StarBenchmarkOutcome:
+    """One star's worth of `run_baseline_benchmark` -- module-level (not a closure) so it stays
+    picklable for `ProcessPoolExecutor`. Identical logic to the former inline loop body; per-star
+    failures are caught and recorded rather than aborting the whole run."""
+    star_start = time_module.perf_counter()
+    try:
+        lc, _cache_entry = download_light_curve(
+            entry.tic_id, cache_dir, sector=entry.resolved_sector or entry.sector
+        )
+        time, flux, flux_err, report = clean_light_curve(lc)
+        base_params = sample_base_params(entry.tic_id, time, seed)
+
+        tracking_detector = _RuntimeTrackingDetector(detector)
+        bench_df = run_benchmark(time, flux, flux_err, base_params, tracking_detector, cases=cases)
+        bench_df = bench_df.copy()
+        bench_df.insert(0, "tic_id", entry.tic_id)
+        bench_df.insert(1, "sector", entry.resolved_sector)
+        bench_df.insert(2, "split", entry.split.value)
+
+        return StarBenchmarkOutcome(
+            tic_id=entry.tic_id,
+            sector=entry.resolved_sector,
+            split=entry.split,
+            per_case=bench_df,
+            detector_runtime_seconds=tracking_detector.total_runtime_seconds,
+            star_wall_seconds=time_module.perf_counter() - star_start,
+            preprocessing_version=report.version,
+        )
+    except Exception as exc:  # per-star isolation, same rationale as prepare_dataset
+        return StarBenchmarkOutcome(
+            tic_id=entry.tic_id,
+            sector=entry.resolved_sector,
+            split=entry.split,
+            per_case=None,
+            detector_runtime_seconds=0.0,
+            star_wall_seconds=time_module.perf_counter() - star_start,
+            preprocessing_version=None,
+            error=str(exc),
+        )
+
+
 def run_baseline_benchmark(
     manifest: DatasetManifest,
     cache_dir,
@@ -49,61 +98,61 @@ def run_baseline_benchmark(
     seed: int,
     splits: tuple[SplitName, ...] = (SplitName.DEV, SplitName.VALIDATION),
     cases: tuple[BenchmarkCase, ...] = DEFAULT_CASES,
+    max_workers: int = 1,
+    executor: ProcessPoolExecutor | None = None,
 ) -> tuple[pd.DataFrame, list[StarBenchmarkOutcome]]:
     """Run `detector` across every star in `manifest` belonging to `splits`, reusing the
     existing per-star `download_light_curve` (cache hit, no network by this point) +
     `clean_light_curve` + `sample_base_params` + `run_benchmark` (unmodified). Per-star
-    failures are caught and recorded rather than aborting the whole run."""
+    failures are caught and recorded rather than aborting the whole run.
+
+    `max_workers` (default 1, i.e. the original serial loop): each star's work is independent
+    (download is disk-cached separately, and unlike `funnel.py`'s per-candidate path this
+    function never touches the in-process `_PreparedStarCache`), so `max_workers > 1` fans stars
+    out across a `ProcessPoolExecutor` -- processes, not threads, since the detector's work here
+    is CPU-bound (BLS/TLS-like scans release no GIL). Results are collected in `star_entries`
+    order (not as-completed), so `combined_df`'s row order -- and hence anything downstream that
+    treats it positionally -- is unaffected by worker scheduling or timing.
+
+    `executor`: an already-open `ProcessPoolExecutor` to submit work to instead of opening (and
+    tearing down) a new one for this call -- lets a caller looping over multiple seeds (e.g.
+    `stage3_rows_for_trusted_detector`) reuse one pool across the whole loop rather than paying
+    process-startup cost per seed. Ignored when `max_workers <= 1`."""
     star_entries = manifest.stars_in_split(*splits)
 
-    outcomes: list[StarBenchmarkOutcome] = []
-    combined_rows: list[pd.DataFrame] = []
+    if max_workers <= 1 or len(star_entries) <= 1:
+        outcomes = [
+            _benchmark_one_star(entry, cache_dir, detector, seed, cases) for entry in star_entries
+        ]
+    else:
+        with contextlib.ExitStack() as stack:
+            pool = executor or stack.enter_context(ProcessPoolExecutor(max_workers=max_workers))
+            futures = [
+                pool.submit(_benchmark_one_star, entry, cache_dir, detector, seed, cases)
+                for entry in star_entries
+            ]
+            outcomes = []
+            for entry, future in zip(star_entries, futures, strict=False):
+                try:
+                    outcomes.append(future.result())
+                except BrokenExecutor as exc:
+                    # A worker process died outright (crash/OOM-kill) rather than raising inside
+                    # _benchmark_one_star's own try/except -- isolate it like any other per-star
+                    # failure instead of losing every remaining result in the batch.
+                    outcomes.append(
+                        StarBenchmarkOutcome(
+                            tic_id=entry.tic_id,
+                            sector=entry.resolved_sector,
+                            split=entry.split,
+                            per_case=None,
+                            detector_runtime_seconds=0.0,
+                            star_wall_seconds=0.0,
+                            preprocessing_version=None,
+                            error=f"worker process failed: {exc}",
+                        )
+                    )
 
-    for entry in star_entries:
-        star_start = time_module.perf_counter()
-        try:
-            lc, _cache_entry = download_light_curve(entry.tic_id, cache_dir, sector=entry.sector)
-            time, flux, flux_err, report = clean_light_curve(lc)
-            base_params = sample_base_params(entry.tic_id, time, seed)
-
-            tracking_detector = _RuntimeTrackingDetector(detector)
-            bench_df = run_benchmark(
-                time, flux, flux_err, base_params, tracking_detector, cases=cases
-            )
-            bench_df = bench_df.copy()
-            bench_df.insert(0, "tic_id", entry.tic_id)
-            bench_df.insert(1, "sector", entry.resolved_sector)
-            bench_df.insert(2, "split", entry.split.value)
-
-            detector_runtime_seconds = tracking_detector.total_runtime_seconds
-            star_wall_seconds = time_module.perf_counter() - star_start
-
-            outcomes.append(
-                StarBenchmarkOutcome(
-                    tic_id=entry.tic_id,
-                    sector=entry.resolved_sector,
-                    split=entry.split,
-                    per_case=bench_df,
-                    detector_runtime_seconds=detector_runtime_seconds,
-                    star_wall_seconds=star_wall_seconds,
-                    preprocessing_version=report.version,
-                )
-            )
-            combined_rows.append(bench_df)
-        except Exception as exc:  # per-star isolation, same rationale as prepare_dataset
-            star_wall_seconds = time_module.perf_counter() - star_start
-            outcomes.append(
-                StarBenchmarkOutcome(
-                    tic_id=entry.tic_id,
-                    sector=entry.resolved_sector,
-                    split=entry.split,
-                    per_case=None,
-                    detector_runtime_seconds=0.0,
-                    star_wall_seconds=star_wall_seconds,
-                    preprocessing_version=None,
-                    error=str(exc),
-                )
-            )
+    combined_rows = [o.per_case for o in outcomes if o.per_case is not None]
 
     combined_df = (
         pd.concat(combined_rows, ignore_index=True)

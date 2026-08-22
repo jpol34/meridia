@@ -95,41 +95,115 @@ def _candidate_event_progress(db_path: Path, candidate_id: int) -> tuple[str | N
         conn.close()
 
 
-def _header_panel(run_summary: dict | None) -> Panel:
+def _current_generation_display(run_summary: dict, gen_df, in_flight_df) -> str:
+    """`generations_run` is only written once the whole run finishes, so it reads `None` for the
+    entire duration of an in-progress run -- fall back to the generation actually being worked on
+    right now (from in-flight candidates), or else the highest completed generation, so the header
+    always reflects live progress instead of going blank until the run ends."""
+    if run_summary["generations_run"] is not None:
+        return str(run_summary["generations_run"])
+    if not in_flight_df.empty:
+        return f"{int(in_flight_df['generation'].max())} (running)"
+    if not gen_df.empty:
+        return str(int(gen_df["generation"].max()))
+    return "0"
+
+
+def _header_panel(run_summary: dict | None, gen_df, in_flight_df) -> Panel:
     if run_summary is None:
         body = "No `evolve` runs recorded yet in this database."
     else:
+        generations_display = _current_generation_display(run_summary, gen_df, in_flight_df)
         body = (
             f"run [bold]{run_summary['run_id'][:12]}[/bold]  "
             f"dataset='{run_summary['dataset_name']}'  model={run_summary['model']}  "
-            f"generations={run_summary['generations_run']}/{run_summary['generations_requested']}  "
+            f"generations={generations_display}/{run_summary['generations_requested']}  "
             f"population={run_summary['population']}  "
             f"cost=${run_summary['total_cost_usd'] or 0.0:.4f}"
         )
+        baseline_rows = gen_df[gen_df["generation"] == 0] if not gen_df.empty else gen_df
+        if not baseline_rows.empty:
+            baseline = baseline_rows.iloc[0]
+            recall = baseline["champion_recall_score"]
+            fpr = baseline["champion_fpr"]
+            body += (
+                f"\n[dim]baseline[/dim]  recall_score="
+                f"{f'{recall:.3f}' if recall is not None else 'n/a'}  "
+                f"fpr={f'{fpr:.3f}' if fpr is not None else 'n/a'}"
+            )
     return Panel(body, title="transitforge watch", border_style=COLOR_ACCENT)
 
 
-def _generations_table(gen_df) -> Table:
-    table = Table(title="Generations", expand=True)
-    for col in ("gen", "champion", "recall_score", "fpr", "promoted", "candidates_tried"):
+def _best_promotion_attempt_by_generation(promo_df) -> dict:
+    """The strongest challenger attempted each generation (highest candidate_score), keyed by
+    generation -- a generation with candidates that all crashed/timed out before reaching a
+    promotion attempt (e.g. sandbox-rejected or ran out of the runtime budget) has no entry."""
+    if promo_df.empty:
+        return {}
+    best = {}
+    for gen, group in promo_df.groupby("generation"):
+        scores = group["candidate_score"]
+        if scores.notna().any():
+            best[int(gen)] = group.loc[scores.idxmax()]
+    return best
+
+
+def _generations_table(gen_df, promo_df) -> Table:
+    table = Table(title="Generations (vs. baseline)", expand=True)
+    for col in ("gen", "best_candidate", "margin", "p_adj", "promoted", "candidates_tried"):
         table.add_column(col)
-    if gen_df.empty:
+    body_rows = gen_df[gen_df["generation"] > 0] if not gen_df.empty else gen_df
+    if body_rows.empty:
         table.add_row("-", "-", "-", "-", "-", "-")
         return table
-    for _, row in gen_df.iterrows():
+    best_by_gen = _best_promotion_attempt_by_generation(promo_df)
+    for _, row in body_rows.iterrows():
+        gen = int(row["generation"])
+        best = best_by_gen.get(gen)
+        if best is None:
+            best_candidate, margin_text, p_text = "-", "n/a", "n/a"
+        else:
+            best_candidate = str(int(best["candidate_id"]))
+            margin = best["margin"]
+            margin_text = f"{margin:+.3f}" if margin is not None else "n/a"
+            p_value = (
+                best["p_value_adjusted"]
+                if "p_value_adjusted" in best.index and best["p_value_adjusted"] is not None
+                else best["p_value"]
+            )
+            p_text = f"{p_value:.3f}" if p_value is not None else "n/a"
         promoted = bool(row["promoted"])
-        score = row["champion_recall_score"]
         table.add_row(
-            str(row["generation"]),
-            str(row["champion_candidate_id"])
-            if row["champion_candidate_id"] is not None
-            else "baseline",
-            f"{score:.3f}" if score is not None else "n/a",
-            f"{row['champion_fpr']:.3f}" if row["champion_fpr"] is not None else "n/a",
+            str(gen),
+            best_candidate,
+            margin_text,
+            p_text,
             "[green]yes[/green]" if promoted else "no",
             str(row["candidates_tried"]),
         )
     return table
+
+
+_REJECTED_LINES_LIMIT = 5
+
+
+def _rejected_candidates_lines(rejected_df) -> list[str]:
+    """Compact, most-recent-first summary of candidates that never reached a promotion attempt
+    (crashed, sandbox-rejected, or discarded before evaluation) -- otherwise these silently vanish
+    from the live view (they're absent from both the Generations table's best-challenger column
+    and the events feed once evaluation_events stops for that candidate)."""
+    if rejected_df.empty:
+        return []
+    rows = rejected_df.tail(_REJECTED_LINES_LIMIT).iloc[::-1]
+    lines = [f"[{COLOR_WARNING}]rejected[/{COLOR_WARNING}]"]
+    for _, row in rows.iterrows():
+        detail = f": {row['error']}" if row["error"] else ""
+        lines.append(
+            f"  gen{int(row['generation'])} cand={int(row['candidate_id'])} {row['status']}{detail}"
+        )
+    if len(rejected_df) > _REJECTED_LINES_LIMIT:
+        lines.append(f"  ...and {len(rejected_df) - _REJECTED_LINES_LIMIT} earlier")
+    return lines
 
 
 def _build_progress() -> Progress:
@@ -218,7 +292,7 @@ def _update_progress_task(
 
 def _events_feed(events_df) -> Table:
     table = Table(title="Recent evaluations", expand=True, show_lines=False)
-    for col in ("gen", "candidate", "stage", "tic_id", "case", "status", "score"):
+    for col in ("candidate", "stage", "tic_id", "case", "status", "score", "runtime"):
         table.add_column(col)
     rows = events_df.tail(_EVENTS_FEED_ROWS) if not events_df.empty else events_df
     if rows.empty:
@@ -234,13 +308,13 @@ def _events_feed(events_df) -> Table:
         }.get(status)
         status_text = f"[{status_style}]{status}[/{status_style}]" if status_style else str(status)
         table.add_row(
-            str(row["generation"]),
             str(row["candidate_id"]),
             str(row["stage"]),
             str(row["tic_id"]),
             str(row["case_label"]),
             status_text,
             f"{row['score']:.3f}" if row["score"] is not None else "n/a",
+            f"{row['elapsed_seconds']:.1f}s" if row["elapsed_seconds"] is not None else "n/a",
         )
     return table
 
@@ -259,7 +333,9 @@ def render(
     `Progress` must never be (re)constructed as its own context manager here."""
     run_summary = queries.load_run_summary(db_path)
     gen_df = queries.load_generation_history(db_path, run_id)
+    promo_df = queries.load_promotion_attempts(db_path, run_id)
     in_flight_df = queries.load_in_flight_candidates(db_path, run_id)
+    rejected_df = queries.load_rejected_candidates(db_path, run_id)
     events_df = queries.load_recent_evaluation_events(db_path, run_id, since_id=0, limit=500)
 
     totals = None
@@ -285,7 +361,12 @@ def render(
             )
         _update_progress_task(progress, slot, candidate_id, stage, completed, total)
 
-    renderables = [_header_panel(run_summary), _generations_table(gen_df), progress]
+    renderables = [
+        _header_panel(run_summary, gen_df, in_flight_df),
+        _generations_table(gen_df, promo_df),
+    ]
+    renderables.extend(_rejected_candidates_lines(rejected_df))
+    renderables.append(progress)
     for line in extra_lines:
         renderables.append(f"[{COLOR_NEUTRAL}]{line}[/{COLOR_NEUTRAL}]")
     renderables.append(_events_feed(events_df))
