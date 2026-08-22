@@ -40,7 +40,11 @@ Rules for the Python module:
 
     DETECTOR = MyDetector()
 
-- `candidates` should be ranked best-first (rank=1 is the top candidate).
+- `candidates` should be ranked best-first (rank=1 is the top candidate). `Candidate.rank` must
+  be >= 1 -- it is validated the moment you construct the object, so do not build candidates with
+  a placeholder rank (e.g. `rank=0`) and reassign it in a later pass; assign the real 1-indexed
+  rank at construction time (e.g. sort your results first, then build each `Candidate` from its
+  final position).
 - The evaluator compares your top candidate's `period_days` to hidden ground truth -- you do
   not receive ground truth, and must not try to access it.
 - `metadata` values must be plain bool/int/float/str only (no lists/dicts/arrays), and small.
@@ -56,10 +60,12 @@ Rules for the Python module:
   learned classifier or anomaly-detection step over periodogram peaks, GP-style smoothing via
   sklearn.gaussian_process) if you think a different structure would perform better than a BLS
   variant.
-- Keep runtime in the same ballpark as a standard single BLS scan on one light curve (well under
-  a few seconds). A very high-resolution search (e.g. a heavily oversampled period grid, or many
-  repeated full scans) is likely to be rejected purely for exceeding the runtime budget, even if
-  the idea itself is reasonable -- prefer a smarter/cheaper search over a more exhaustive one.
+- Runtime budget: a single `detect()` call (one star/case/seed) is killed if it exceeds ~20
+  seconds, and your candidate as a whole is rejected once its evaluations sum past ~4800 seconds
+  across the full run (hundreds of `detect()` calls). Compute itself is cheap -- a heavier search
+  (finer period grid, more expensive objective, multiple passes) is fine as long as a single call
+  comfortably clears the 20s mark with margin; it's summing past the aggregate budget across many
+  calls that gets a candidate rejected, not any one call being slow.
 - Your candidates' `score` values are compared against your scores on transit-FREE light curves:
   a detection only counts if its score clears a high quantile of your own scores on signal-free
   data. Scores must therefore be meaningful detection statistics that separate real signals from

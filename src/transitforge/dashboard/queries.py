@@ -380,11 +380,20 @@ def load_cost_efficiency(db_path: Path, run_id: str | None = None) -> pd.DataFra
 def load_recent_evaluation_events(
     db_path: Path, run_id: str | None = None, since_id: int = 0, limit: int = 500
 ) -> pd.DataFrame:
-    """Evaluation events (funnel.py::EvaluationEvent, persisted via
-    EvolutionStore.insert_evaluation_event) newer than `since_id`, for the Live Evaluations page's
-    incremental polling -- defaults to the most recent run, same convention as every other
-    `load_*` function here. Columns: id, run_id, generation, candidate_id, tic_id, case_label,
-    seed, stage, status, score, elapsed_seconds, created_at."""
+    """The most recent `limit` evaluation events newer than `since_id` (funnel.py::EvaluationEvent,
+    persisted via EvolutionStore.insert_evaluation_event), in chronological order -- defaults to
+    the most recent run, same convention as every other `load_*` function here. Columns: id,
+    run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score,
+    elapsed_seconds, created_at.
+
+    Fetches by `ORDER BY id DESC LIMIT limit` (then reverses to chronological order) rather than
+    `ASC LIMIT limit` -- with `since_id=0` (every caller today; watch.py polls this every tick with
+    no incremental cursor), an ASC-ordered LIMIT always returns the FIRST `limit` events a run ever
+    produced, not the most recent ones. A single candidate's stage3 pass alone can emit >500 events,
+    so that ordering froze the "recent" view on ancient history the moment any run got that deep,
+    never advancing again. DESC+reverse is correct for both this caller (since_id=0, wants "the
+    tail") and a future incremental poller (since_id advancing between polls, wants "what's new,
+    in order")."""
     conn = _connect(db_path)
     try:
         if run_id is None:
@@ -409,12 +418,12 @@ def load_recent_evaluation_events(
         if run_id is None:
             return pd.DataFrame(columns=columns)
         rows = conn.execute(
-            "SELECT * FROM evaluation_events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+            "SELECT * FROM evaluation_events WHERE run_id = ? AND id > ? ORDER BY id DESC LIMIT ?",
             (run_id, since_id, limit),
         ).fetchall()
         if not rows:
             return pd.DataFrame(columns=columns)
-        return pd.DataFrame([dict(r) for r in rows])
+        return pd.DataFrame([dict(r) for r in reversed(rows)])
     finally:
         conn.close()
 

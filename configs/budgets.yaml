@@ -13,12 +13,25 @@ max_storage_gb: 10.0
 # Bumped generously rather than precisely recalculated -- local-testing compute is not a
 # constrained resource right now. Recalculate properly (measure actual per-eval throughput on the
 # real dataset size) before a rented-CPU/500-star run, where compute cost becomes real again.
-max_candidate_runtime_seconds: 3600.0
-max_generation_runtime_minutes: 120.0
+# Raised 3600 -> 4800 on 2026-08-22: a live run's candidates using BoxLeastSquares'
+# objective="snr" (markedly more expensive per period than the default objective) got killed by
+# candidate_runtime_budget_exceeded at ~76% through stage3 (412/540 evaluations complete, mostly
+# `exact` recoveries -- these were working candidates starved of time, not runaway/hung ones).
+# Measured throughput extrapolated to ~4450s needed end-to-end; 4800s gives ~8% headroom.
+max_candidate_runtime_seconds: 4800.0
+# Raised 120 -> 170 on 2026-08-22, same bump as max_candidate_runtime_seconds above: at
+# 4800s (80min) per candidate under max_concurrent_candidates=4 contention, 120min left thin
+# headroom against candidates legitimately using most of their individual budget concurrently.
+max_generation_runtime_minutes: 170.0
 # Raised from 4000 after a live run: a full Python detector module + hypothesis routinely hit
 # the 4000-token cap mid-code-block, causing 5 of 9 candidates in that run to fail parsing (even
 # after the one bounded repair retry) and waste their LLM call for zero benchmark value.
-max_llm_calls_per_generation: 10
+# Raised 10 -> 30 on 2026-08-22: generation 3 hit this cap after only 9 candidates (41-49) because
+# a run of fast fails (stage1/stage2 rejects, a runtime-budget miss) each burn a full population
+# slot's call before a replacement gets dispatched -- 10 was too tight against that failure
+# pattern and stalled the generation with no path to recover except raising the cap. User call:
+# cost is not the constraint here, getting starved out by a low call ceiling is.
+max_llm_calls_per_generation: 30
 llm_max_output_tokens: 8000
 # Bumped from an implicit 1 -- even at the raised token cap, a subsequent live run still lost a
 # candidate slot to an unparseable response after a single repair attempt. Each extra attempt
