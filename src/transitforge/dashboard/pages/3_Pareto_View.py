@@ -9,7 +9,11 @@ from transitforge.dashboard.theme import configure_page
 
 configure_page("Pareto View")
 st.title("Pareto View")
-st.caption("Detection performance (recall_score) vs. total runtime/compute, per candidate.")
+st.caption(
+    "Detection performance (UNTHRESHOLDED legacy recall_score) vs. total runtime/compute, per "
+    "candidate. Selection now runs on the threshold-matched F(q) -- see the Archive page; this "
+    "view is kept for continuity with pre-redesign history."
+)
 
 db_path = resolve_db_path()
 if not db_path.exists():

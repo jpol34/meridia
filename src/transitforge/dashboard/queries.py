@@ -332,6 +332,42 @@ def load_cost_efficiency(db_path: Path, run_id: str | None = None) -> pd.DataFra
     return gen_history
 
 
+def load_archive(db_path: Path) -> pd.DataFrame:
+    """Behavioral-signature archive clusters (evolution/archive.py), newest scope first --
+    columns: scope_key, signature, candidate_id (NULL = BLS baseline), fitness F(q), q,
+    threshold, per-case thresholded recalls, source_len, status, inserted_generation, plus the
+    representative's hypothesis first line. Cluster membership beyond the representative comes
+    from candidate_metrics.signature (load_archive_members)."""
+    with _connect(db_path) as conn:
+        try:
+            rows = conn.execute(
+                "SELECT a.scope_key, a.cluster_signature AS signature, a.candidate_id, a.fitness, "
+                "       a.q, a.threshold, a.recall_weak, a.recall_moderate, a.source_len, a.status, "
+                "       a.inserted_generation, a.run_id, c.hypothesis "
+                "FROM archive a LEFT JOIN candidates c ON c.id = a.candidate_id "
+                "ORDER BY a.scope_key, a.fitness DESC",
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return pd.DataFrame()  # legacy DB without the archive table
+    return pd.DataFrame([dict(r) for r in rows])
+
+
+def load_archive_members(db_path: Path, signature: str) -> pd.DataFrame:
+    """Every candidate whose stage3 signature matches a cluster -- the full membership the
+    archive table deliberately doesn't duplicate."""
+    with _connect(db_path) as conn:
+        try:
+            rows = conn.execute(
+                "SELECT c.id, c.generation, c.status, c.run_id, m.fitness, m.recall_score "
+                "FROM candidate_metrics m JOIN candidates c ON c.id = m.candidate_id "
+                "WHERE m.signature = ? ORDER BY c.id ASC",
+                (signature,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return pd.DataFrame()
+    return pd.DataFrame([dict(r) for r in rows])
+
+
 def _cache_dir_size_bytes(cache_dir: Path) -> int:
     if not Path(cache_dir).exists():
         return 0

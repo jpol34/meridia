@@ -208,3 +208,39 @@ def test_load_overview_metrics_computes_relative_improvement_and_fpr_comparison(
     assert metrics["experiment_count"] == 2
     assert metrics["cumulative_llm_spend_usd"] == pytest.approx(0.12)
     assert metrics["cumulative_detector_runtime_seconds"] == pytest.approx(25.0)  # 20.0 + 5.0
+
+
+def test_load_archive_and_members(tmp_path):
+    db = tmp_path / "archive.db"
+    store = EvolutionStore(db)
+    store.init_schema()
+    store.insert_run("run3", "2026-08-22T00:00:00", 1, 1, "m", "smoke", 42)
+    cid = store.insert_candidate(1, None, "an idea", "code", "stage3", run_id="run3")
+    store.insert_metrics(cid, "stage3", None, 0.5, 1.0, 8, stage3_raw_rows=[])
+    store.update_stage3_fitness(cid, 0.4, 0.1, 3.0, "ab" * 8)
+    store.insert_archive_entry("scope-x", "ab" * 8, cid, 0.4, 0.1, 3.0, 0.3, 0.5, 4, "active", 1, "run3")
+    store.insert_archive_entry("scope-x", "cd" * 8, None, 0.1, 0.1, 2.0, 0.0, 0.2, 0, "baseline", 0, "run3")
+    store.close()
+
+    archive = queries.load_archive(db)
+    assert len(archive) == 2
+    assert set(archive["status"]) == {"active", "baseline"}
+    # Sorted best-first within scope.
+    assert archive.iloc[0]["fitness"] == pytest.approx(0.4)
+    assert archive.iloc[0]["hypothesis"] == "an idea"
+
+    members = queries.load_archive_members(db, "ab" * 8)
+    assert list(members["id"]) == [cid]
+
+
+def test_load_archive_on_legacy_db_without_table(tmp_path):
+    import sqlite3 as _sqlite3
+
+    legacy = tmp_path / "legacy.db"
+    conn = _sqlite3.connect(legacy)
+    conn.execute("CREATE TABLE candidates (id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    assert queries.load_archive(legacy).empty
+    assert queries.load_archive_members(legacy, "ff").empty
