@@ -244,3 +244,37 @@ def test_load_archive_on_legacy_db_without_table(tmp_path):
 
     assert queries.load_archive(legacy).empty
     assert queries.load_archive_members(legacy, "ff").empty
+
+
+def test_load_recent_evaluation_events_since_id_and_run_id_filtering(tmp_path):
+    db = tmp_path / "events.db"
+    store = EvolutionStore(db)
+    store.init_schema()
+    store.insert_run("run-a", "2026-08-22T00:00:00", 1, 1, "m", "smoke", 1)
+    store.insert_run("run-b", "2026-08-22T01:00:00", 1, 1, "m", "smoke", 2)
+    cid = store.insert_candidate(1, None, "idea", "code", "stage3", run_id="run-a")
+
+    store.insert_evaluation_event("run-a", 1, cid, "v0", "weak", 1, "stage3", "exact", 0.9, 1.0)
+    store.insert_evaluation_event("run-a", 1, cid, "v1", "weak", 1, "stage3", "not_recovered", 0.1, 1.0)
+    store.insert_evaluation_event("run-b", 1, cid, "v0", "weak", 1, "stage3", "exact", 0.9, 1.0)
+    store.close()
+
+    # Defaults to the most recently STARTED run -- run-b started later.
+    df_default = queries.load_recent_evaluation_events(db)
+    assert list(df_default["run_id"].unique()) == ["run-b"]
+
+    df_run_a = queries.load_recent_evaluation_events(db, run_id="run-a")
+    assert len(df_run_a) == 2
+    first_id = int(df_run_a.iloc[0]["id"])
+
+    df_since = queries.load_recent_evaluation_events(db, run_id="run-a", since_id=first_id)
+    assert len(df_since) == 1
+    assert df_since.iloc[0]["tic_id"] == "v1"
+
+
+def test_load_recent_evaluation_events_empty_when_no_runs(tmp_path):
+    empty_db = tmp_path / "empty.db"
+    store = EvolutionStore(empty_db)
+    store.init_schema()
+    store.close()
+    assert queries.load_recent_evaluation_events(empty_db).empty

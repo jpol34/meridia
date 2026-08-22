@@ -34,6 +34,7 @@ from transitforge.evolution.context import (
 )
 from transitforge.evolution.fitness import item_universe_from_rows, unique_failures
 from transitforge.evolution.funnel import (
+    EvaluationEvent,
     FunnelConfig,
     _PreparedStarCache,
     recall_score_from_recall_by_case,
@@ -279,6 +280,12 @@ def _evaluate_one_candidate(
         gen, parent_id, hypothesis, source_code, "pending", run_id=run_id, inspiration_ids=inspiration_ids
     )
 
+    def _on_evaluation(event: EvaluationEvent) -> None:
+        store.insert_evaluation_event(
+            run_id, gen, candidate_id, event.tic_id, event.case, event.seed,
+            event.stage, event.status, event.score, event.elapsed_seconds,
+        )
+
     # Stage2's cheap-triage gate compares against the FIXED BLS baseline dev score, not the
     # moving champion's: under F(q)-driven selection candidates no longer optimize raw recall,
     # and a moving threshold could kill abstaining-style detectors (good F(q), mediocre raw
@@ -286,6 +293,7 @@ def _evaluate_one_candidate(
     funnel_result = run_funnel(
         source_code, manifest, cache_dir, seed, funnel_config, budgets.max_candidate_runtime_seconds, baseline_dev_score,
         star_cache=star_cache, max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
+        on_evaluation=_on_evaluation,
     )
 
     for stage_name, records in funnel_result.recall_by_case.items():

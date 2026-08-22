@@ -334,6 +334,36 @@ def load_cost_efficiency(db_path: Path, run_id: str | None = None) -> pd.DataFra
     return gen_history
 
 
+def load_recent_evaluation_events(
+    db_path: Path, run_id: str | None = None, since_id: int = 0, limit: int = 500
+) -> pd.DataFrame:
+    """Evaluation events (funnel.py::EvaluationEvent, persisted via
+    EvolutionStore.insert_evaluation_event) newer than `since_id`, for the Live Evaluations page's
+    incremental polling -- defaults to the most recent run, same convention as every other
+    `load_*` function here. Columns: id, run_id, generation, candidate_id, tic_id, case_label,
+    seed, stage, status, score, elapsed_seconds, created_at."""
+    conn = _connect(db_path)
+    try:
+        if run_id is None:
+            run_id_row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            run_id = run_id_row["run_id"] if run_id_row else None
+        columns = [
+            "id", "run_id", "generation", "candidate_id", "tic_id", "case_label", "seed", "stage",
+            "status", "score", "elapsed_seconds", "created_at",
+        ]
+        if run_id is None:
+            return pd.DataFrame(columns=columns)
+        rows = conn.execute(
+            "SELECT * FROM evaluation_events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+            (run_id, since_id, limit),
+        ).fetchall()
+        if not rows:
+            return pd.DataFrame(columns=columns)
+        return pd.DataFrame([dict(r) for r in rows])
+    finally:
+        conn.close()
+
+
 def load_archive(db_path: Path) -> pd.DataFrame:
     """Behavioral-signature archive clusters (evolution/archive.py), newest scope first --
     columns: scope_key, signature, candidate_id (NULL = BLS baseline), fitness F(q), q,
