@@ -125,6 +125,14 @@ class CandidateFunnelResult:
     # that stage's own `_run_stage` call -- NOT cumulative across stages. Only keys for stages
     # that actually ran are present.
     stage_runtimes: dict[str, float] = field(default_factory=dict)
+    # Captured stdout/stderr (bounded, see sandbox/runner.py::_MAX_CAPTURED_OUTPUT_BYTES) from the
+    # ONE sandbox invocation that produced `error`, when `error` came from a crash/timeout on this
+    # stage -- never one row per evaluation (stage2/3 run dozens-200+ invocations per candidate;
+    # only the terminal failure's output is diagnostically load-bearing). None whenever `error` is
+    # None, and None for non-crash rejections (e.g. scored below the stage2 threshold) that have no
+    # single failing invocation to attribute output to.
+    error_stdout: str | None = None
+    error_stderr: str | None = None
 
 
 def recall_score_from_recall_by_case(recall_df: pd.DataFrame) -> float:
@@ -137,6 +145,23 @@ def recall_score_from_recall_by_case(recall_df: pd.DataFrame) -> float:
         if not row.empty:
             scores.append(float(row.iloc[0]["recall"]))
     return sum(scores) / len(scores) if scores else 0.0
+
+
+@dataclass
+class StageOutcome:
+    """Named replacement for `_run_stage`'s old 5-element positional-tuple return -- it was
+    already unwieldy at 5 elements, and PR1 adds 2 more (crash_stdout/crash_stderr), so naming it
+    now avoids a second churn later."""
+    rows: list[dict]
+    elapsed_seconds_added: float
+    crashed: bool
+    runtime_exceeded: bool
+    crash_error: str | None
+    # Captured stdout/stderr of the ONE sandbox invocation that produced `crash_error`, bounded
+    # per sandbox/runner.py::_MAX_CAPTURED_OUTPUT_BYTES. `_run_stage` has two distinct capture
+    # sites feeding these, with different first-vs-last semantics -- see the docstring below.
+    crash_stdout: str | None = None
+    crash_stderr: str | None = None
 
 
 def _run_stage(
@@ -152,12 +177,24 @@ def _run_stage(
     max_concurrent_evaluations: int = 1,
     seeds: tuple[int, ...] | None = None,
     control_seeds: tuple[int, ...] | None = None,
-) -> tuple[list[dict], float, bool, bool, str | None]:
-    """Returns (rows, elapsed_seconds_added, crashed, runtime_exceeded, crash_error). A star that
-    can't even be downloaded/cleaned is skipped (infra failure, same isolation philosophy as
-    evaluation/baseline_benchmark.py). `crash_error` carries the actual sandbox error/timeout
-    message (not just "crashed") so it's queryable later instead of requiring a manual re-run to
-    diagnose -- a real gap a live run hit.
+) -> StageOutcome:
+    """Returns a `StageOutcome`. A star that can't even be downloaded/cleaned is skipped (infra
+    failure, same isolation philosophy as evaluation/baseline_benchmark.py). `crash_error` carries
+    the actual sandbox error/timeout message (not just "crashed") so it's queryable later instead
+    of requiring a manual re-run to diagnose -- a real gap a live run hit.
+
+    `crash_stdout`/`crash_stderr` carry the captured output of exactly ONE failing sandbox
+    invocation, not an accumulation across every crash in the stage -- which invocation depends on
+    `crash_tolerant`:
+      - `crash_tolerant=False` (stage1): `intolerant_crash_error` (below) captures only the FIRST
+        crash in a batch, since the stage aborts on it; `crash_stdout`/`crash_stderr` come from
+        that same first-crashing invocation.
+      - `crash_tolerant=True` (stage2/3): `last_crash_error` (below) is overwritten on EVERY crash,
+        ending up holding the LAST one seen; `crash_stdout`/`crash_stderr` come from that same
+        last-crashing invocation. "Last" here means index-order-last within `ThreadPoolExecutor.
+        map`'s order-preserving batch results, reduced sequentially by this single calling thread
+        (no concurrent mutation, no data race) -- not necessarily the wall-clock-last sandbox
+        invocation to finish.
 
     When `crash_tolerant=False` (Stage 1, the smoke test -- per the spec, its job is "detect
     crashes, reject catastrophically bad detectors" cheaply), any single sandbox error/timeout
@@ -235,12 +272,14 @@ def _run_stage(
     crash_count = 0
     eval_count = 0
     last_crash_error: str | None = None
+    last_crash_stdout: str | None = None
+    last_crash_stderr: str | None = None
 
     idx = 0
     batch_size = max(1, max_concurrent_evaluations)
     while idx < len(work_items):
         if remaining_budget_seconds - elapsed_added <= 0:
-            return rows, elapsed_added, False, True, None
+            return StageOutcome(rows, elapsed_added, False, True, None)
 
         batch = work_items[idx : idx + batch_size]
         idx += len(batch)
@@ -252,6 +291,8 @@ def _run_stage(
                 batch_results = list(executor.map(_eval_one, batch))
 
         intolerant_crash_error: str | None = None
+        intolerant_crash_stdout: str | None = None
+        intolerant_crash_stderr: str | None = None
 
         for result in batch_results:
             if result is None:
@@ -264,10 +305,14 @@ def _run_stage(
                 if not crash_tolerant:
                     if intolerant_crash_error is None:
                         intolerant_crash_error = crash_error
+                        intolerant_crash_stdout = sandbox_result.stdout
+                        intolerant_crash_stderr = sandbox_result.stderr
                     continue
                 crash_count += 1
                 eval_count += 1
                 last_crash_error = crash_error
+                last_crash_stdout = sandbox_result.stdout
+                last_crash_stderr = sandbox_result.stderr
                 if true_period is not None:
                     rows.append(
                         {
@@ -308,22 +353,27 @@ def _run_stage(
             )
 
         if intolerant_crash_error is not None:
-            return rows, elapsed_added, True, False, intolerant_crash_error
+            return StageOutcome(
+                rows, elapsed_added, True, False, intolerant_crash_error,
+                crash_stdout=intolerant_crash_stdout, crash_stderr=intolerant_crash_stderr,
+            )
 
         if elapsed_added >= remaining_budget_seconds:
-            return rows, elapsed_added, False, True, None
+            return StageOutcome(rows, elapsed_added, False, True, None)
 
     if crash_tolerant and eval_count > 0 and (crash_count / eval_count) > funnel_config.max_crash_fraction:
-        return (
+        return StageOutcome(
             rows,
             elapsed_added,
             True,
             False,
             f"crash rate {crash_count}/{eval_count} exceeded max_crash_fraction "
             f"({funnel_config.max_crash_fraction}); last error: {last_crash_error}",
+            crash_stdout=last_crash_stdout,
+            crash_stderr=last_crash_stderr,
         )
 
-    return rows, elapsed_added, False, False, None
+    return StageOutcome(rows, elapsed_added, False, False, None)
 
 
 def run_funnel(
@@ -365,30 +415,33 @@ def run_funnel(
     dev_stars = manifest.stars_in_split(SplitName.DEV)
     stage1_stars = dev_stars[: funnel_config.stage1_n_dev_stars]
 
-    _rows, added, crashed, exceeded, crash_error = _run_stage(
+    stage1_outcome = _run_stage(
         candidate_source, stage1_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
         star_cache, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
     )
-    cumulative_seconds += added
-    stage_runtimes["stage1"] = added
-    if exceeded:
+    cumulative_seconds += stage1_outcome.elapsed_seconds_added
+    stage_runtimes["stage1"] = stage1_outcome.elapsed_seconds_added
+    if stage1_outcome.runtime_exceeded:
         return CandidateFunnelResult("stage1", False, {}, None, "candidate runtime budget exceeded", True, [], stage_runtimes=stage_runtimes)
-    if crashed:
+    if stage1_outcome.crashed:
         return CandidateFunnelResult(
-            "stage1", False, {}, None, f"crashed on stage1 smoke test: {crash_error}", False, [], stage_runtimes=stage_runtimes
+            "stage1", False, {}, None, f"crashed on stage1 smoke test: {stage1_outcome.crash_error}", False, [],
+            stage_runtimes=stage_runtimes, error_stdout=stage1_outcome.crash_stdout, error_stderr=stage1_outcome.crash_stderr,
         )
 
-    stage2_rows, added, crashed, exceeded, crash_error = _run_stage(
+    stage2_outcome = _run_stage(
         candidate_source, dev_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
         star_cache, crash_tolerant=True, cases=pre_stage3_cases, max_concurrent_evaluations=max_concurrent_evaluations,
     )
-    cumulative_seconds += added
-    stage_runtimes["stage2"] = added
-    if exceeded:
+    stage2_rows = stage2_outcome.rows
+    cumulative_seconds += stage2_outcome.elapsed_seconds_added
+    stage_runtimes["stage2"] = stage2_outcome.elapsed_seconds_added
+    if stage2_outcome.runtime_exceeded:
         return CandidateFunnelResult("stage2", False, {}, None, "candidate runtime budget exceeded", True, [], stage_runtimes=stage_runtimes)
-    if crashed:
+    if stage2_outcome.crashed:
         return CandidateFunnelResult(
-            "stage2", False, {}, None, f"crashed on stage2 development benchmark: {crash_error}", False, [], stage_runtimes=stage_runtimes
+            "stage2", False, {}, None, f"crashed on stage2 development benchmark: {stage2_outcome.crash_error}", False, [],
+            stage_runtimes=stage_runtimes, error_stdout=stage2_outcome.crash_stdout, error_stderr=stage2_outcome.crash_stderr,
         )
 
     stage2_recall_df = recall_by_case(pd.DataFrame(stage2_rows))
@@ -400,22 +453,24 @@ def run_funnel(
         return CandidateFunnelResult("stage2", False, stage_metrics, stage2_score, None, False, [], stage_runtimes=stage_runtimes)
 
     validation_stars = manifest.stars_in_split(SplitName.VALIDATION)
-    stage3_rows, added, crashed, exceeded, crash_error = _run_stage(
+    stage3_outcome = _run_stage(
         candidate_source, validation_stars, cache_dir, seed, funnel_config, max_candidate_runtime_seconds - cumulative_seconds,
         star_cache, crash_tolerant=True, max_concurrent_evaluations=max_concurrent_evaluations, seeds=stage3_seeds,
         control_seeds=stage3_control_seeds,
     )
-    cumulative_seconds += added
-    stage_runtimes["stage3"] = added
-    if exceeded:
+    stage3_rows = stage3_outcome.rows
+    cumulative_seconds += stage3_outcome.elapsed_seconds_added
+    stage_runtimes["stage3"] = stage3_outcome.elapsed_seconds_added
+    if stage3_outcome.runtime_exceeded:
         return CandidateFunnelResult(
             "stage3", False, stage_metrics, stage2_score, "candidate runtime budget exceeded", True, [], stage3_rows,
             stage_runtimes=stage_runtimes,
         )
-    if crashed:
+    if stage3_outcome.crashed:
         return CandidateFunnelResult(
-            "stage3", False, stage_metrics, stage2_score, f"crashed on stage3 validation benchmark: {crash_error}", False, [],
-            stage3_rows, stage_runtimes=stage_runtimes,
+            "stage3", False, stage_metrics, stage2_score, f"crashed on stage3 validation benchmark: {stage3_outcome.crash_error}",
+            False, [], stage3_rows, stage_runtimes=stage_runtimes,
+            error_stdout=stage3_outcome.crash_stdout, error_stderr=stage3_outcome.crash_stderr,
         )
 
     stage3_recall_df = recall_by_case(pd.DataFrame(stage3_rows))

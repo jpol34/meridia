@@ -181,6 +181,8 @@ def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
                 "runtime_seconds": m["runtime_seconds"],
                 "n_evaluations": m["n_evaluations"],
                 "error": m["error"],
+                "stdout": m["stdout"],
+                "stderr": m["stderr"],
                 "fpr": false_positive_rate(stage3_raw_rows) if stage3_raw_rows else None,
             }
         )
