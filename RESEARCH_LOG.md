@@ -920,3 +920,80 @@ behavior. A DB predating this change has `NULL` hashes on old rows, which can ne
 hash, so old runs are safely invisible to resume/cache rather than wrongly matched. 15 new tests
 (6 store-level, 9 loop-level covering cache hit/miss, resume/no-resume across identity changes,
 and `--fresh-start`); full suite run 3x (156/156 passing, no flakiness) after the change.
+
+## 2026-08-22 — Archive-selection methodology redesign (Phases 1-4): F(q), behavioral archive, bootstrap+Holm
+
+**Scope:** Full redesign of the selection methodology, replacing (1+1)-style single-champion
+hill-climbing with a FunSearch-style behavioral-signature archive, a threshold-matched fitness,
+and statistically corrected promotion — per the plan adversarially reviewed by `plan-critic`
+before building. Phases 1-4 (everything verifiable with ZERO LLM spend) built, tested, and
+committed; Phases 5 (TLS-like positive control + pilot) and 6 (main run + preregistered holdout
+endpoint, `docs/ENDPOINT.md`) remain.
+
+**What changed and why:**
+
+- **Fitness:** `recall_score` (unthresholded) is no longer what selection optimizes. New primary
+  fitness `F(q)` (evolution/fitness.py) = mean weak/moderate recall counting a detection only if
+  its score clears the (1-q) quantile of the candidate's OWN control-score distribution — the
+  Hippke & Heller (2019) matched-FPR protocol. This closes the documented gaming vector (recall
+  inflation via trigger-happiness; both baseline and champion measured 100% FPR). q=0.10 mid-run.
+- **Control realizations:** the adversarial plan review caught that a naive control-seed fan-out
+  is a NO-OP (the funnel fed the same cleaned flux regardless of seed → k byte-identical scores).
+  Fixed with per-seed 1-day block-scrambled control realizations (evaluation/controls.py),
+  realization 0 = the real curve; `stage3_control_seeds: 8`. The gen-0 BLS baseline's control
+  rows are produced under the SAME protocol (loop.py::_baseline_control_rows) or its τ would not
+  be comparable. A regression test pins the no-op failure mode.
+- **Archive (evolution/archive.py):** every stage3-passing candidate is clustered by EXACT
+  equality of its behavioral signature (bit-vector of thresholded outcomes over the sorted
+  (tic_id, seed, case) universe, scoped by manifest/funnel-config hashes). Shortest source
+  represents a cluster; lowest-F cluster evicted at capacity 32; baseline never evicted;
+  `reference` entries (the future TLS-like control) never sampled as parents. Novelty pressure is
+  now structural — behaviorally-identical rewrites land in the same cluster regardless of code.
+  The 5-candidate prompt window (and its unscoped-to-run bug) is gone, replaced by an archive
+  digest; exact-hash dedup kept as the cheap first layer.
+- **Parent selection:** per-slot (parent, inspiration) sampled softmax(F/T) over cluster
+  representatives, T annealed 0.10→0.02 over 12 generations (configs/selection.yaml — THE
+  selection-pressure dial). `explore_every` retired; the diverge prompt-variant fires whenever
+  the sampled parent isn't the top cluster. `candidates.parent_id` now records true genealogy
+  (was: always the incumbent champion); `parent_samples` is the determinism audit trail.
+- **Statistics:** Tier-2 promotion = paired star-level bootstrap (τ recomputed per resample,
+  (count+1)/(B+1) smoothing) for EVERY challenger with F above the champion, Holm-corrected
+  across the family; highest-F rejector promoted. Replaces argmax-McNemar (uncorrected
+  selection-of-the-maximum over item-level pairs that were never independent) and drops
+  `min_champion_margin` as a gate. `stage3_injection_seeds` 2→4.
+- **Stage2 gate** now references the FIXED baseline dev score (was: the moving champion) so
+  abstaining-style detectors that F(q) rewards can't be killed at triage.
+
+**Honest findings worth recording:**
+
+- **Type-I simulation surprise:** under a true null, old argmax-McNemar measured 0.050 family
+  error vs 0.025 for bootstrap+Holm — the old procedure's ~4x selection inflation happened to be
+  offset by McNemar's low power on high-concordance pairs, landing at nominal BY COINCIDENCE.
+  Two errors canceling is not error control (the offset depends on unmonitored concordance), but
+  the plan's original "old procedure exceeds alpha" hypothesis was NOT confirmed at these
+  settings; the test asserts the honest version (tests/test_statistics_bootstrap.py).
+- **Replay of the real evolve.db** (`transitforge replay`): baseline F(0.10)=0.13 vs 0.50
+  unthresholded — quantifying exactly how much of current "recall" was trigger-happiness. And
+  candidates 2/13 turned out behaviorally IDENTICAL (one cluster) — a duplicate invisible to
+  exact-hash dedup, live confirmation of the signature approach's premise. Legacy candidates 4
+  (weak=1.0/moderate=0.0) and 5 (moderate=0.71/weak=0.0) each hold their own cluster — the
+  opposite-trade preservation the single-champion argmax structurally discarded.
+- **The 2-star bootstrap in test fixtures refused significance for improvements concentrated on
+  one star** (p≈0.5 floor) — correct behavior that forced fixtures to spread recoveries across
+  stars, and a useful reminder that star-level power, not item count, is the binding constraint.
+
+**Determinism contract (executable):** the LLM is the only stochastic operator. Parent sampling
+is seeded per (run seed, generation, slot); reduction/archive/promotion run post-barrier in slot
+order (never as_completed); byte-identical tables are impossible (created_at, autoincrement) so
+the acceptance is SEMANTIC: two scripted-provider runs must produce identical archive states
+keyed by signature, promotion decisions, and parent samples — asserted by
+tests/test_evolution_archive.py::test_end_to_end_semantic_determinism.
+
+**Suite:** 190 tests passing (was 168 pre-redesign). All Phase 1-4 machinery verified without
+spending a single LLM call.
+
+**Next:** Phase 5 — hand-write `detectors/reference/tls_like.py` (BLS-seeded trapezoid refit,
+timeboxed ~2 days; passes = pipeline validated, fails = indicts the reference, not the metric),
+then a 6-10 generation pilot (~$5-10) with preregistered success criteria; Phase 6 — raise
+`max_external_spend_usd` to 100, main run, then the one-shot holdout endpoint per
+docs/ENDPOINT.md.
