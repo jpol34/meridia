@@ -459,6 +459,56 @@ class EvolutionStore:
             rows = self._conn.execute("SELECT source_code FROM candidates WHERE source_code IS NOT NULL").fetchall()
             return [row["source_code"] for row in rows]
 
+    def get_stage3_candidates(self) -> list[dict]:
+        """Every candidate that ever produced stage3 raw rows, joined with its run's scope hashes
+        -- the input to evolution/replay.py's counterfactual re-scoring. Includes stage3-rejected
+        candidates (their rows are real data; see loop.py's insert_metrics call on the rejection
+        path). `stage3_raw_rows` is returned parsed, not as JSON text. Rows from legacy runs whose
+        runs row predates the hash migrations carry None hashes -- replay scopes them under a
+        'legacy' key rather than mixing them with hash-identified scopes."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT c.id AS candidate_id, c.generation, c.run_id, c.status, c.hypothesis, "
+                "       c.source_code, m.stage3_raw_rows, r.manifest_hash, r.funnel_config_hash "
+                "FROM candidates c "
+                "JOIN candidate_metrics m ON m.candidate_id = c.id AND m.stage = 'stage3' "
+                "LEFT JOIN runs r ON r.run_id = c.run_id "
+                "WHERE m.stage3_raw_rows IS NOT NULL "
+                "ORDER BY c.id ASC",
+            ).fetchall()
+        return [
+            {
+                "candidate_id": row["candidate_id"],
+                "generation": row["generation"],
+                "run_id": row["run_id"],
+                "status": row["status"],
+                "hypothesis": row["hypothesis"],
+                "source_code": row["source_code"],
+                "stage3_raw_rows": json.loads(row["stage3_raw_rows"]),
+                "manifest_hash": row["manifest_hash"],
+                "funnel_config_hash": row["funnel_config_hash"],
+            }
+            for row in rows
+        ]
+
+    def get_baseline_row_sets(self) -> list[dict]:
+        """All cached baseline validation row sets with their scope hashes -- replay seeds each
+        scope's counterfactual archive with the BLS baseline's own rows, exactly as the live loop
+        seeds the archive at generation 0."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT cache_key, manifest_hash, funnel_config_hash, val_raw_rows FROM baseline_cache",
+            ).fetchall()
+        return [
+            {
+                "cache_key": row["cache_key"],
+                "manifest_hash": row["manifest_hash"],
+                "funnel_config_hash": row["funnel_config_hash"],
+                "val_raw_rows": json.loads(row["val_raw_rows"]),
+            }
+            for row in rows
+        ]
+
     def get_cached_baseline(self, cache_key: str) -> dict | None:
         """Look up a previously computed run_baseline_benchmark result by content-based
         cache_key (see loop.py::_hash_manifest/_hash_funnel_config). Returns None on a cache

@@ -344,6 +344,28 @@ def evolve(
     typer.echo(f"Wrote summary: {summary_path}")
 
 
+@app.command(name="replay")
+def replay(
+    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"),
+    q: float = typer.Option(0.10, help="Target false-positive rate for the matched-FPR threshold"),
+) -> None:
+    """Re-score every stored stage3 candidate under the threshold-matched fitness F(q) and print
+    the counterfactual behavioral-signature archive -- no LLM calls, pure recomputation from
+    evolve.db. Running this twice must produce identical output (the determinism check)."""
+    from transitforge.evolution.replay import format_report, replay_history
+
+    db_path = cache_dir / "experiments" / "evolve.db"
+    if not db_path.exists():
+        typer.echo(f"No evolve.db found at {db_path}", err=True)
+        raise typer.Exit(code=1)
+
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    reports = replay_history(store, q=q)
+    store.close()
+    typer.echo(format_report(reports, q))
+
+
 @app.command(name="dashboard")
 def dashboard(
     cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"),
