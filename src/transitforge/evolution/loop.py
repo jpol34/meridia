@@ -798,7 +798,7 @@ def run_evolution(
                 for (r, f), b, p, adj_rejected in zip(challengers, bootstrap_results, p_values, rejections)
             ]
             winner = max(
-                (entry for entry in promotable if entry[4]),
+                (entry for entry in promotable if entry[4] and entry[2] is not None),
                 key=lambda entry: (entry[1], -(entry[0].candidate_id or 0)),
                 default=None,
             )
