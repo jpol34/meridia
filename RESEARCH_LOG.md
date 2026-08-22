@@ -872,3 +872,51 @@ no new tunable threshold, reuses only data already captured in `stage3_raw_rows`
 completely unaffected by this fix -- this only corrects what the displayed number means. That
 decision should now be made against a *meaningful* FPR distribution rather than the old
 always-100% one.
+
+## Runtime-budget regression found while gathering FPR data: `max_candidate_runtime_seconds` never revisited after the 50 -> 100 star expansion
+
+While running `evolve` specifically to gather the FPR distribution called for above (5
+generations x 4 population, real live run), every single candidate that reached stage3 failed
+with `candidate runtime budget exceeded` -- and `funnel.py`'s stage3-timeout path echoes stage2's
+score back into the log line labeled `stage=stage3`, which read as a real (if unimpressive)
+validation result but wasn't one. No candidate had a genuine stage3 run in this entire session.
+
+**Root cause:** `max_candidate_runtime_seconds` is a budget shared across stages 1+2+3 for one
+candidate. It was raised 300 -> 600 when the smoke dataset went 24 -> 50 stars, with an explicit
+comment warning this dial and star count "need to move together." Lever 1 (above) then expanded
+50 -> 100 stars and never revisited it -- exactly the failure mode the comment predicted:
+stage1+stage2 alone were consuming essentially the whole 600s, leaving stage3 almost no time.
+
+**Fix:** bumped `max_candidate_runtime_seconds` (600 -> 3600) and `max_generation_runtime_minutes`
+(60 -> 120) generously rather than precisely recalculated -- explicit user decision, since local
+compute is not a constrained resource right now (recalculate properly before a rented-CPU/
+500-star run, where it is). Verified live with a 1-generation/1-population run: candidate reached
+`stage=stage3 passed=True` with a real score, confirming stage3 now actually completes.
+
+## Champion persistence + baseline benchmark caching across `evolve` invocations
+
+While re-running `evolve` to re-gather FPR data after the runtime-budget fix, noticed two related
+issues in `run_evolution` (`evolution/loop.py`): (1) generation 0's champion always reset to the
+raw BLS baseline on every invocation, even when an earlier invocation against the same `evolve.db`
+had already promoted a better candidate -- multiple invocations were independent restarts, not a
+continuing search; (2) the BLS baseline benchmark (a deterministic function of dataset manifest
+content + seed + funnel config) was fully recomputed every invocation for zero new information,
+costing several minutes each time.
+
+**Plan reviewed via `/plan-review` (plan-critic) before building**, per the project's usual
+workflow. Two real issues surfaced and fixed before implementation: `insert_run`'s new params
+needed to be appended with defaults, since it's called positionally in 8 existing test call sites
+(`test_evolution_store.py`, `test_dashboard_queries.py`) that would otherwise break; and
+`BLSDetector`'s own constructor defaults (period range, grid size, etc.) weren't part of the
+cache-bust key, a latent staleness hole in exactly the mechanism the fix was designed to prevent.
+
+**Fix:** champion state (source, recall score, dev score, raw validation rows) and the baseline
+benchmark result now both persist in `evolve.db` (`baseline_cache` table; `generations` gains
+`champion_dev_score`; `runs` gains `manifest_hash`/`funnel_config_hash`) and resume by default on
+a subsequent invocation whose dataset manifest, seed, and funnel/baseline-detector config all
+match exactly (content-hashed, not just `dataset_name` -- switching `--dataset-manifest` can't
+wrongly inherit unrelated state). `--fresh-start` opts out and forces the old always-fresh
+behavior. A DB predating this change has `NULL` hashes on old rows, which can never match a real
+hash, so old runs are safely invisible to resume/cache rather than wrongly matched. 15 new tests
+(6 store-level, 9 loop-level covering cache hit/miss, resume/no-resume across identity changes,
+and `--fresh-start`); full suite run 3x (156/156 passing, no flakiness) after the change.

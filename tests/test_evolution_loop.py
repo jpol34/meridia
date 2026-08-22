@@ -111,12 +111,16 @@ def _fake_baseline_combined_df() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _patch_baseline(monkeypatch):
+def _patch_baseline(monkeypatch, call_counter: dict | None = None):
     """loop.py now calls run_baseline_benchmark once for the dev split and once per stage3 seed
     for the validation split (see run_evolution's gen-0 baseline seeding) -- the fake must
-    actually respect `splits`, unlike before when loop.py filtered the combined_df itself."""
+    actually respect `splits`, unlike before when loop.py filtered the combined_df itself.
+    `call_counter`, if given, is incremented once per call -- used by baseline-cache tests to
+    confirm a cache hit skips this call entirely."""
 
     def fake_run_baseline_benchmark(manifest, cache_dir, detector, seed, splits=(SplitName.DEV, SplitName.VALIDATION), **kw):
+        if call_counter is not None:
+            call_counter["n"] += 1
         df = _fake_baseline_combined_df()
         split_values = {s.value for s in splits}
         return df[df["split"].isin(split_values)].reset_index(drop=True), []
@@ -142,7 +146,11 @@ def _passing_funnel_result(score: float, all_recovered: bool = True) -> Candidat
     champion_val_rows built from the (mocked) baseline benchmark."""
     status = "exact" if all_recovered else "not_recovered"
     stage3_raw_rows = [
-        {"tic_id": tic, "seed": sd, "case": case, "status": status}
+        # true_period_days included (not just tic_id/seed/case/status) so a resumed champion's
+        # raw rows can also be re-aggregated via recall_by_case(), which filters on it -- real
+        # production stage3_raw_rows always carries it (funnel.py); paired_significance_test
+        # itself only reads tic_id/seed/case/status.
+        {"tic_id": tic, "seed": sd, "case": case, "status": status, "true_period_days": 3.5}
         for tic in ("v0", "v1")
         for sd in (1, 1001)
         for case in ("weak", "moderate")
@@ -578,3 +586,130 @@ def test_promotion_attempt_records_margin_not_met_as_near_miss(monkeypatch, stor
     assert row["margin_met"] == 0
     assert row["significant"] is None
     assert row["promoted"] == 0
+
+
+def test_cache_hit_skips_run_baseline_benchmark_call(monkeypatch, store):
+    """Second invocation with an identical manifest/seed/funnel_config must not recompute the
+    BLS baseline benchmark -- it should be served from the store's baseline_cache instead."""
+    call_counter = {"n": 0}
+    _patch_baseline(monkeypatch, call_counter)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    funnel_config = FunnelConfig()
+
+    run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+    calls_after_first = call_counter["n"]
+    assert calls_after_first > 0  # 1 dev call + stage3_injection_seeds validation calls
+
+    run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+    assert call_counter["n"] == calls_after_first  # no new baseline calls on a cache hit
+
+
+def test_cache_miss_still_calls_run_baseline_benchmark_on_different_seed(monkeypatch, store):
+    """A different seed on the second invocation must be a genuine cache miss -- confirms the
+    cache key is actually scoped by seed, not just manifest/funnel_config."""
+    call_counter = {"n": 0}
+    _patch_baseline(monkeypatch, call_counter)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    funnel_config = FunnelConfig()
+
+    run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+    calls_after_first = call_counter["n"]
+    assert calls_after_first > 0
+
+    run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=2,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+    assert call_counter["n"] > calls_after_first  # different seed -> real cache miss
+
+
+def test_resumed_champion_equals_prior_invocations_promoted_candidate(monkeypatch, store):
+    """A first invocation that promotes a candidate must have that candidate resumed as the
+    SECOND invocation's gen-0 champion (same manifest/seed/funnel_config) -- not the raw BLS
+    baseline. The second invocation's candidate deliberately scores below the resumed champion,
+    so it cannot itself be promoted; any non-baseline gen-0 champion must therefore have come
+    from resuming the first invocation's result."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True))
+
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    funnel_config = FunnelConfig(min_champion_margin=0.0625)
+
+    first = run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+    assert first.champion_history[1].promoted is True
+    promoted_id = first.champion_history[1].champion_candidate_id
+    assert promoted_id is not None
+
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.4))
+    second = run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+
+    assert second.champion_history[0].champion_candidate_id == promoted_id
+    assert second.champion_history[0].champion_recall_score == pytest.approx(first.final_champion_recall_score)
+    assert second.champion_history[1].promoted is False  # 0.4 < resumed champion's 0.5, correctly not promoted
+
+
+def test_different_seed_does_not_reuse_champion(monkeypatch, store):
+    """A different seed on the second invocation must fall back to the fresh BLS baseline as
+    gen-0's champion, despite a promoted champion existing for the original seed."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True))
+
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    funnel_config = FunnelConfig(min_champion_margin=0.0625)
+
+    first = run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+    assert first.champion_history[1].promoted is True
+
+    second = run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=2,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+    assert second.champion_history[0].champion_candidate_id is None
+
+
+def test_fresh_start_flag_forces_baseline_recompute_and_ignores_champion(monkeypatch, store):
+    """`fresh_start=True` must bypass BOTH the baseline cache and champion resume, even when a
+    matching prior invocation (same manifest/seed/funnel_config) exists."""
+    call_counter = {"n": 0}
+    _patch_baseline(monkeypatch, call_counter)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True))
+
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    funnel_config = FunnelConfig(min_champion_margin=0.0625)
+
+    first = run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+    )
+    assert first.champion_history[1].promoted is True
+    calls_after_first = call_counter["n"]
+
+    second = run_evolution(
+        generations=1, population=1, manifest=_manifest(), cache_dir=Path("."), seed=1,
+        llm_provider=FakeLLMProvider(), store=store, budgets=budgets, funnel_config=funnel_config, pricing=_PRICING,
+        fresh_start=True,
+    )
+    assert call_counter["n"] > calls_after_first  # baseline recomputed despite a matching cache entry
+    assert second.champion_history[0].champion_candidate_id is None  # resume bypassed

@@ -138,7 +138,7 @@ transitforge benchmark-baseline [--dataset-manifest PATH] [--cache-dir PATH] [--
 
 transitforge evolve [--generations INT] [--population INT] [--dataset-manifest PATH]
     [--cache-dir PATH] [--model TEXT] [--budgets-config PATH] [--funnel-config PATH]
-    [--pricing-config PATH] [--seed INT] [--output-dir PATH]
+    [--pricing-config PATH] [--seed INT] [--output-dir PATH] [--fresh-start]
 ```
 
 `benchmark-baseline` refuses to include the `holdout` split unless `--allow-holdout` is passed —
@@ -175,8 +175,10 @@ aggregate throughput (evaluations/hour). Still a smoke-scale benchmark (17 stars
 by default) — the ~200-500 star "default" dataset and full FPR-controlled/bootstrap-CI metrics are
 future milestones.
 
-**Milestone 3** (`evolve`): generation 0's champion is the BLS baseline, benchmarked once via
-`run_baseline_benchmark` so there's a real number to beat. Each generation, the LLM proposes
+**Milestone 3** (`evolve`): generation 0's champion is either a resumed prior invocation's
+promoted candidate, or the BLS baseline (benchmarked via `run_baseline_benchmark`, cached across
+invocations sharing `--cache-dir` when the manifest/seed/funnel-config are unchanged) if nothing
+resumable exists — see "Champion persistence and baseline caching" below. Each generation, the LLM proposes
 `--population` detector variants (one combined hypothesis+code call each, with one bounded repair
 retry on malformed output) given a compact context (current champion's source + recall-by-case,
 its single weakest case, up to 5 recent candidates' outcomes, remaining budget) — never the full
@@ -247,6 +249,22 @@ SQLite store is intentionally shared/persistent across separate invocations that
 invocation gets its own `run_id` so its generation-1 call count doesn't inherit an unrelated
 prior invocation's already-spent budget. `max_external_spend_usd`, by contrast, is a genuine
 lifetime-cumulative ceiling across the whole DB file, by design.
+
+### Champion persistence and baseline caching
+
+Extending the same philosophy: **champion state and the BLS baseline benchmark result both
+persist and resume across invocations sharing `--cache-dir` by default.** A fresh `evolve`
+invocation no longer always starts generation 0 at the raw BLS baseline — if an earlier
+invocation already promoted a candidate under the identical dataset manifest, seed, and
+funnel/baseline-detector config, that candidate is resumed as generation 0's champion instead,
+and the BLS baseline benchmark (a deterministic multi-minute computation) is served from a cache
+rather than recomputed. Both are scoped by content hashes (`manifest_hash`, `funnel_config_hash`
+— covering `configs/funnel.yaml` plus `BLSDetector`'s own constructor defaults), not just
+`dataset_name`, so switching `--dataset-manifest`, `--seed`, or the funnel config never wrongly
+inherits an unrelated invocation's state. Pass **`--fresh-start`** to opt out and force the old
+always-fresh behavior. A `evolve.db` from before this feature has `NULL` hashes on its old `runs`
+rows, so it's correctly invisible to resume/cache lookups rather than wrongly matched — the first
+invocation against such a file simply starts fresh, as before.
 
 ### Within-generation concurrency
 

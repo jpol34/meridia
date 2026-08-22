@@ -100,6 +100,25 @@ CREATE TABLE IF NOT EXISTS promotion_attempts (
     promoted INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- Caches run_baseline_benchmark's DEV + per-seed VALIDATION output, keyed by content hashes of
+-- the exact inputs that determine its (deterministic) result: dataset manifest content, ambient
+-- seed, and funnel-config-derived state (stage3_injection_seeds + BLSDetector's own params --
+-- see loop.py::_hash_funnel_config). Same real TESS light curves + deterministic injection
+-- seeding every time for a fixed key, so re-running run_baseline_benchmark for an unchanged key
+-- is pure wasted multi-minute compute. val_raw_rows stores the raw (not aggregated) validation
+-- rows since paired_significance_test needs row-level (tic_id, seed, case) pairing, not just the
+-- aggregated recall_score.
+CREATE TABLE IF NOT EXISTS baseline_cache (
+    cache_key TEXT PRIMARY KEY,
+    manifest_hash TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    funnel_config_hash TEXT NOT NULL,
+    dev_score REAL,
+    val_score REAL,
+    val_raw_rows TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
@@ -137,6 +156,23 @@ _MIGRATIONS = [
     # but SQLite's DROP COLUMN support is version-gated and not worth the risk for a column simply
     # going quiet.
     "ALTER TABLE candidate_metrics ADD COLUMN stage3_raw_rows TEXT",
+    # champion_dev_score (the Stage-2 dev-promotion-fraction gate's comparison baseline) was
+    # previously a plain local variable in run_evolution, never persisted -- resuming a champion
+    # across invocations needs it, since Stage 2 candidates are compared against the CURRENT
+    # champion's dev score, not the raw BLS baseline's, once any candidate has been promoted.
+    "ALTER TABLE generations ADD COLUMN champion_dev_score REAL",
+    # dataset_name alone is not a safe resume/cache key -- nothing prevents pointing a DIFFERENT
+    # --dataset-manifest file (different stars, different split assignment) at an existing
+    # evolve.db under the same dataset_name string, which would otherwise let a stale/mismatched
+    # champion or baseline-cache row be silently reused. manifest_hash is a content hash of the
+    # manifest (see loop.py::_hash_manifest); pre-existing rows get NULL here, which correctly
+    # never matches any real hash, so old runs are safely invisible to resume/cache rather than
+    # wrongly matched.
+    "ALTER TABLE runs ADD COLUMN manifest_hash TEXT",
+    # funnel_config_hash guards the same failure mode for configs/funnel.yaml plus BLSDetector's
+    # own params (see loop.py::_hash_funnel_config) -- a config change must not silently reuse a
+    # champion or baseline benchmarked under different funnel/baseline-detector settings.
+    "ALTER TABLE runs ADD COLUMN funnel_config_hash TEXT",
 ]
 
 
@@ -268,13 +304,17 @@ class EvolutionStore:
         model: str,
         dataset_name: str,
         seed: int,
+        manifest_hash: str | None = None,
+        funnel_config_hash: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO runs "
-                "(run_id, started_at, generations_requested, population, model, dataset_name, seed) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (run_id, started_at, generations_requested, population, model, dataset_name, seed),
+                "(run_id, started_at, generations_requested, population, model, dataset_name, seed, "
+                " manifest_hash, funnel_config_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, started_at, generations_requested, population, model, dataset_name, seed,
+                 manifest_hash, funnel_config_hash),
             )
             self._conn.commit()
 
@@ -306,13 +346,14 @@ class EvolutionStore:
         promoted: bool,
         candidates_tried: int,
         champion_raw_rows: list[dict] | None,
+        champion_dev_score: float | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO generations "
                 "(run_id, generation, champion_candidate_id, champion_recall_score, champion_fpr, promoted, "
-                " candidates_tried, champion_raw_rows, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " candidates_tried, champion_raw_rows, champion_dev_score, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     generation,
@@ -322,6 +363,7 @@ class EvolutionStore:
                     int(promoted),
                     candidates_tried,
                     json.dumps(champion_raw_rows) if champion_raw_rows is not None else None,
+                    champion_dev_score,
                     datetime.now().isoformat(),
                 ),
             )
@@ -416,3 +458,103 @@ class EvolutionStore:
         with self._lock:
             rows = self._conn.execute("SELECT source_code FROM candidates WHERE source_code IS NOT NULL").fetchall()
             return [row["source_code"] for row in rows]
+
+    def get_cached_baseline(self, cache_key: str) -> dict | None:
+        """Look up a previously computed run_baseline_benchmark result by content-based
+        cache_key (see loop.py::_hash_manifest/_hash_funnel_config). Returns None on a cache
+        miss (key never computed, or computed against a DB that predates this table -- a legacy
+        row's manifest_hash/funnel_config_hash are NULL, which can never equal a real hash, so old
+        runs are safely invisible here rather than wrongly matched)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT dev_score, val_score, val_raw_rows FROM baseline_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "dev_score": row["dev_score"],
+            "val_score": row["val_score"],
+            "val_raw_rows": json.loads(row["val_raw_rows"]),
+        }
+
+    def insert_baseline_cache(
+        self,
+        cache_key: str,
+        manifest_hash: str,
+        seed: int,
+        funnel_config_hash: str,
+        dev_score: float | None,
+        val_score: float | None,
+        val_raw_rows: list[dict],
+    ) -> None:
+        """INSERT OR IGNORE rather than a plain INSERT: a genuine TOCTOU race is possible here
+        (two `evolve` processes sharing this DB, both computing the same cold cache_key
+        concurrently -- EvolutionStore's lock is per-call, not held across the read-then-write
+        pair spanning this method and a caller's earlier get_cached_baseline miss). The loser's
+        freshly-computed result is simply discarded, which is safe since the result is a pure
+        function of cache_key's inputs -- both writers would have computed the same value."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO baseline_cache "
+                "(cache_key, manifest_hash, seed, funnel_config_hash, dev_score, val_score, val_raw_rows, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (cache_key, manifest_hash, seed, funnel_config_hash, dev_score, val_score,
+                 json.dumps(val_raw_rows), datetime.now().isoformat()),
+            )
+            self._conn.commit()
+
+    def get_resumable_champion(self, manifest_hash: str, seed: int, funnel_config_hash: str) -> dict | None:
+        """Look up the most recent PROMOTED champion from a prior `evolve` invocation whose
+        (manifest_hash, seed, funnel_config_hash) identity matches exactly -- so switching
+        --dataset-manifest, --seed, or the funnel/baseline-detector config never silently
+        inherits an unrelated invocation's champion. Scoped via `runs` (which carries these
+        hashes) joined through `generations.run_id`. Forward-fills champion_raw_rows/
+        champion_dev_score across the whole matching history (same pattern as
+        dashboard/queries.py::_forward_fill_champion_raw_rows), since those columns are sparse --
+        only written on promotion or gen 0, not every row.
+
+        Returns None if no candidate was ever promoted under this exact identity (a run that
+        never promoted anything, or a legacy pre-migration run with NULL hashes that can never
+        match here)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT g.champion_candidate_id, g.champion_recall_score, g.champion_dev_score, "
+                "       g.champion_raw_rows "
+                "FROM generations g "
+                "JOIN runs r ON g.run_id = r.run_id "
+                "WHERE r.manifest_hash = ? AND r.seed = ? AND r.funnel_config_hash = ? "
+                "ORDER BY g.id ASC",
+                (manifest_hash, seed, funnel_config_hash),
+            ).fetchall()
+        if not rows:
+            return None
+
+        last_candidate_id = None
+        last_score = None
+        last_dev_score = None
+        last_raw_rows = None
+        for row in rows:
+            if row["champion_candidate_id"] is not None:
+                last_candidate_id = row["champion_candidate_id"]
+                last_score = row["champion_recall_score"]
+            if row["champion_raw_rows"] is not None:
+                last_raw_rows = json.loads(row["champion_raw_rows"])
+            if row["champion_dev_score"] is not None:
+                last_dev_score = row["champion_dev_score"]
+
+        if last_candidate_id is None:
+            return None  # every matching run's champion was always just the baseline
+
+        with self._lock:
+            source_row = self._conn.execute(
+                "SELECT source_code FROM candidates WHERE id = ?", (last_candidate_id,)
+            ).fetchone()
+
+        return {
+            "candidate_id": last_candidate_id,
+            "source_code": source_row["source_code"] if source_row else None,
+            "recall_score": last_score,
+            "dev_score": last_dev_score,
+            "val_raw_rows": last_raw_rows,
+        }
