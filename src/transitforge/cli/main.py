@@ -466,6 +466,37 @@ def replay(
     typer.echo(format_report(reports, q))
 
 
+@app.command(name="watch")
+def watch(
+    cache_dir: Path = typer.Option(
+        Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"
+    ),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"), "--funnel-config", help="Staged funnel config YAML"
+    ),
+    run_id: str | None = typer.Option(
+        None, help="Which run to watch (defaults to the most recently started run)"
+    ),
+    interval: float = typer.Option(1.0, help="Poll interval in seconds"),
+    max_concurrent_candidates: int = typer.Option(
+        4,
+        help="Expected candidate concurrency (must match the watched evolve run's budgets.yaml "
+        "to size the fan-out display correctly; a mismatch degrades to an overflow line, not a crash)",
+    ),
+) -> None:
+    """Live terminal view of an `evolve` invocation: candidates fanning out, per-stage progress,
+    and generations accumulating, redrawn in place. Read-only -- no LLM calls, no writes to
+    evolve.db. Ctrl-C to exit."""
+    from transitforge.cli.watch import run_watch
+
+    db_path = cache_dir / "experiments" / "evolve.db"
+    if not db_path.exists():
+        typer.echo(f"No evolve.db found at {db_path}", err=True)
+        raise typer.Exit(code=1)
+
+    run_watch(cache_dir, funnel_config_path, run_id, interval, max_concurrent_candidates)
+
+
 @app.command(name="dashboard")
 def dashboard(
     cache_dir: Path = typer.Option(
