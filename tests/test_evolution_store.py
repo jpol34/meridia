@@ -110,6 +110,26 @@ def test_insert_metrics_stage3_raw_rows_defaults_to_null(store):
     assert row["stage3_raw_rows"] is None
 
 
+def test_insert_metrics_stdout_stderr_round_trip(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_metrics(
+        candidate_id, "stage1", None, None, 1.0, 3, error="boom", stdout="captured stdout", stderr="captured stderr"
+    )
+
+    row = store._conn.execute("SELECT stdout, stderr FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    assert row["stdout"] == "captured stdout"
+    assert row["stderr"] == "captured stderr"
+
+
+def test_insert_metrics_stdout_stderr_default_to_null(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_metrics(candidate_id, "stage2", {"case": "weak"}, 0.4, 12.0, 9)
+
+    row = store._conn.execute("SELECT stdout, stderr FROM candidate_metrics WHERE candidate_id = ?", (candidate_id,)).fetchone()
+    assert row["stdout"] is None
+    assert row["stderr"] is None
+
+
 def test_insert_and_finish_run_round_trip(store):
     store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
     row = store._conn.execute("SELECT * FROM runs WHERE run_id = ?", ("run1",)).fetchone()

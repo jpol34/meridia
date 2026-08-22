@@ -17,6 +17,16 @@ from transitforge.detectors.base import DetectionResult
 
 _DEFAULT_MEMORY_LIMIT_MB = 512.0
 
+# Hard cap on captured stdout/stderr, applied unconditionally regardless of how much the
+# candidate actually printed -- same "hard cap + truncation flag" shape as
+# sandbox/worker.py's _MAX_METADATA_BYTES (2048), just roomier since this is free-text
+# (tracebacks, print debugging) rather than curated primitives. This is a disclosed
+# exfiltration/DoS mitigation, not just a size optimization: a candidate with file-read
+# access (see worker.py's file-access-policy docstring) could attempt to print() file
+# contents instead of stuffing them into DetectionResult.metadata, or try to print
+# unbounded output to exhaust memory/disk on the orchestrator -- see README Limitations.
+_MAX_CAPTURED_OUTPUT_BYTES = 4096
+
 
 @dataclass
 class SandboxResult:
@@ -26,6 +36,16 @@ class SandboxResult:
     memory_killed: bool
     elapsed_seconds: float
     metadata_rejected: bool = False
+    stdout: str = ""
+    stderr: str = ""
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+
+
+def _cap_output(data: bytes) -> tuple[str, bool]:
+    truncated = len(data) > _MAX_CAPTURED_OUTPUT_BYTES
+    text = data[:_MAX_CAPTURED_OUTPUT_BYTES].decode("utf-8", errors="replace")
+    return text, truncated
 
 
 def _minimal_env() -> dict:
@@ -111,29 +131,45 @@ def run_candidate_in_sandbox(
 
         timed_out = False
         try:
-            proc.communicate(timeout=timeout_seconds)
+            stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             timed_out = True
             proc.kill()
-            proc.communicate()
+            stdout_bytes, stderr_bytes = proc.communicate()
         finally:
             stop_event.set()
             watchdog.join(timeout=1.0)
 
         elapsed = time_module.perf_counter() - start
+        stdout, stdout_truncated = _cap_output(stdout_bytes or b"")
+        stderr, stderr_truncated = _cap_output(stderr_bytes or b"")
 
         if timed_out:
-            return SandboxResult(None, "sandbox timed out", True, memory_killed, elapsed)
+            return SandboxResult(
+                None, "sandbox timed out", True, memory_killed, elapsed,
+                stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
+            )
         if memory_killed:
-            return SandboxResult(None, "sandbox exceeded memory limit", False, True, elapsed)
+            return SandboxResult(
+                None, "sandbox exceeded memory limit", False, True, elapsed,
+                stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
+            )
         if not output_path.exists():
-            return SandboxResult(None, "sandbox produced no output (crashed)", False, False, elapsed)
+            return SandboxResult(
+                None, "sandbox produced no output (crashed)", False, False, elapsed,
+                stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
+            )
 
         payload = json.loads(output_path.read_text(encoding="utf-8"))
         if payload.get("status") != "ok":
-            return SandboxResult(None, payload.get("error", "unknown sandbox error"), False, False, elapsed)
+            return SandboxResult(
+                None, payload.get("error", "unknown sandbox error"), False, False, elapsed,
+                stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
+            )
 
         detection_result = DetectionResult.model_validate(payload["detection_result"])
         return SandboxResult(
-            detection_result, None, False, False, elapsed, metadata_rejected=bool(payload.get("metadata_rejected"))
+            detection_result, None, False, False, elapsed,
+            metadata_rejected=bool(payload.get("metadata_rejected")),
+            stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
         )

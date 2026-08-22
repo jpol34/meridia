@@ -143,6 +143,62 @@ def _make_indexed_crash_sandbox(crash_indices: set):
     return _fake
 
 
+def _make_indexed_crash_sandbox_with_output(crash_indices):
+    """Same as `_make_indexed_crash_sandbox` but each crashing call returns distinguishable
+    stdout/stderr (tagged with its own call index) so tests can assert exactly WHICH crashing
+    invocation's output survived into `CandidateFunnelResult.error_stdout`/`error_stderr`."""
+    counter = {"i": 0}
+    lock = threading.Lock()
+
+    def _fake(source, time, flux, flux_err, timeout_seconds):
+        with lock:
+            i = counter["i"]
+            counter["i"] += 1
+        if i in crash_indices:
+            return SandboxResult(None, "boom", False, False, 0.01, stdout=f"stdout-{i}", stderr=f"stderr-{i}")
+        candidate = Candidate(period_days=_FIXED_PERIOD, epoch_btjd=0.0, duration_days=0.1, depth_ppm=100.0, score=1.0, rank=1)
+        result = DetectionResult(detector_name="fake", detector_version="0.1", candidates=[candidate], runtime_seconds=0.0, metadata={})
+        return SandboxResult(result, None, False, False, 0.01)
+
+    return _fake
+
+
+def test_stage1_intolerant_crash_captures_first_crash_output(monkeypatch, make_synthetic_light_curve):
+    """Stage1 has zero crash tolerance and aborts on the FIRST crash it sees (`intolerant_crash_
+    error` in funnel.py) -- captured stdout/stderr must come from that same first-crashing
+    invocation, not a later one, even when multiple crashes are seeded."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _make_indexed_crash_sandbox_with_output({1, 4}))
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(_VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(), 300.0, champion_recall_score=None)
+
+    assert result.stage_reached == "stage1"
+    assert result.passed is False
+    assert result.error_stdout == "stdout-1"
+    assert result.error_stderr == "stderr-1"
+
+
+def test_stage2_crash_tolerant_captures_last_crash_output(monkeypatch, make_synthetic_light_curve):
+    """Stage2/3 are crash-tolerant (`last_crash_error` in funnel.py, overwritten on every crash) --
+    when the crash rate still triggers rejection, captured stdout/stderr must come from the LAST
+    crashing invocation seen (batch-order-last), not the first."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(
+        fn_module, "run_candidate_in_sandbox", _make_indexed_crash_sandbox_with_output({4, 5, 6, 7, 8, 9, 10})
+    )
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, FunnelConfig(stage1_n_dev_stars=1), 300.0, champion_recall_score=None
+    )
+
+    assert result.stage_reached == "stage2"
+    assert result.passed is False
+    assert result.error_stdout == "stdout-10"
+    assert result.error_stderr == "stderr-10"
+
+
 def test_stage2_tolerates_crash_rate_below_max_crash_fraction(monkeypatch, make_synthetic_light_curve):
     """Regression test for the crash-tolerance fix: a single star/case crash out of 12 stage2
     evaluations (well under the default 0.5 max_crash_fraction) should NOT reject the whole

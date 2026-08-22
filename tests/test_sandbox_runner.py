@@ -133,6 +133,58 @@ class FileWriter:
 DETECTOR = FileWriter()
 """
 
+_LARGE_STDOUT_SOURCE = """
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class Printer:
+    name = "printer"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        print("x" * 10000)
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = Printer()
+"""
+
+_SMALL_STDOUT_SOURCE = """
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class SmallPrinter:
+    name = "small_printer"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        print("hello from candidate")
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = SmallPrinter()
+"""
+
+_STDERR_WARNING_SOURCE = """
+import sys
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class WarnsOnStderr:
+    name = "warns"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        print("a specific warning message", file=sys.stderr)
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = WarnsOnStderr()
+"""
+
 _BAD_METADATA_SOURCE = """
 from transitforge.detectors.base import Candidate, DetectionResult
 
@@ -188,6 +240,11 @@ def test_infinite_loop_is_killed_by_timeout(small_curve):
 
     assert result.timed_out is True
     assert result.detection_result is None
+    # stdout/stderr are captured on the timeout path too (proc.communicate() is called both in
+    # the happy path and after a TimeoutExpired kill) -- an infinite-loop candidate produces no
+    # output, but the fields must still be populated strings, not None.
+    assert result.stdout == ""
+    assert result.stderr == ""
 
 
 def test_import_time_crash_reported_as_error_not_process_crash(small_curve):
@@ -197,6 +254,11 @@ def test_import_time_crash_reported_as_error_not_process_crash(small_curve):
     assert result.error is not None
     assert result.timed_out is False
     assert result.detection_result is None
+    # _run()'s try/except catches the candidate's exec() raising, so this crash is reported via
+    # the structured `error` field, not a stderr traceback -- but stdout/stderr must still be
+    # populated strings (not None) on this path, same as every other SandboxResult.
+    assert result.stdout == ""
+    assert result.stderr == ""
 
 
 def test_attribute_chain_os_access_is_blocked(small_curve):
@@ -244,3 +306,30 @@ def test_non_primitive_metadata_is_stripped_not_passed_through(small_curve):
     # oversized, in which case it's cleared entirely).
     assert "leaked" not in result.detection_result.metadata
     assert result.detection_result.metadata.get("note") == "should be stripped"
+
+
+def test_large_stdout_is_captured_and_capped(small_curve):
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_LARGE_STDOUT_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert len(result.stdout) <= 4096
+    assert result.stdout_truncated is True
+
+
+def test_small_stdout_is_captured_in_full_not_truncated(small_curve):
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_SMALL_STDOUT_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert "hello from candidate" in result.stdout
+    assert result.stdout_truncated is False
+
+
+def test_stderr_is_captured(small_curve):
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_STDERR_WARNING_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert "a specific warning message" in result.stderr
+    assert result.stderr_truncated is False

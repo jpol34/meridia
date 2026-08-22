@@ -464,6 +464,13 @@ See `RESEARCH_LOG.md` for the full entries and any anomalies observed.
   is a real residual gap, disclosed rather than silently accepted; (3) the AST static check
   (Stage 0) is necessary-but-not-sufficient by design — it exists to reject obviously bad code
   cheaply, not as the actual security boundary (that's the worker's runtime neutering).
+- Candidate stdout/stderr is captured (bounded at 4KB each, permissively UTF-8 decoded) so crash
+  diagnostics aren't discarded — but this is the same disclosed channel as `DetectionResult.
+  metadata` above: a candidate with file-read access could attempt to `print()` file contents
+  instead of stuffing them into `metadata`, bounded to the same order of magnitude of leaked bytes
+  per invocation. Only the *failing* invocation's output is ever persisted past the single sandbox
+  call (see `evolution/funnel.py::StageOutcome`) — the vast majority of invocations' stdout is
+  captured, capped, and discarded once evaluated, never touching disk.
 - Champion promotion has real statistical guardrails now (multi-seed stage3 validation + a paired
   significance test — see "Statistical resolution of the promotion decision" above) but is still
   not genuine generalization evidence: every candidate in one `evolve` invocation is judged against

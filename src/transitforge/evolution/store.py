@@ -246,6 +246,13 @@ _MIGRATIONS = [
     # change and have NULL here).
     "ALTER TABLE promotion_attempts ADD COLUMN p_value_adjusted REAL",
     "ALTER TABLE promotion_attempts ADD COLUMN test_kind TEXT",
+    # Bounded (see sandbox/runner.py::_MAX_CAPTURED_OUTPUT_BYTES) stdout/stderr from the ONE
+    # sandbox invocation that produced this row's `error`, when `error` came from a crash/timeout
+    # -- previously discarded entirely (see funnel.py::StageOutcome / CandidateFunnelResult.
+    # error_stdout/error_stderr), even though it's exactly the diagnostic a crash investigation
+    # needs. NULL for non-crash rows and for legacy rows predating this column.
+    "ALTER TABLE candidate_metrics ADD COLUMN stdout TEXT",
+    "ALTER TABLE candidate_metrics ADD COLUMN stderr TEXT",
 ]
 
 
@@ -322,13 +329,15 @@ class EvolutionStore:
         n_evaluations: int,
         error: str | None = None,
         stage3_raw_rows: list[dict] | None = None,
+        stdout: str | None = None,
+        stderr: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO candidate_metrics "
                 "(candidate_id, stage, recall_by_case, recall_score, runtime_seconds, n_evaluations, error, created_at, "
-                " stage3_raw_rows) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " stage3_raw_rows, stdout, stderr) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     candidate_id,
                     stage,
@@ -339,6 +348,8 @@ class EvolutionStore:
                     error,
                     datetime.now().isoformat(),
                     json.dumps(stage3_raw_rows) if stage3_raw_rows is not None else None,
+                    stdout,
+                    stderr,
                 ),
             )
             self._conn.commit()
