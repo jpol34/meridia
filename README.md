@@ -266,6 +266,16 @@ always-fresh behavior. A `evolve.db` from before this feature has `NULL` hashes 
 rows, so it's correctly invisible to resume/cache lookups rather than wrongly matched — the first
 invocation against such a file simply starts fresh, as before.
 
+**`--resume` is a separate, explicit mechanism from the above** — it targets continuing one
+specific crashed/interrupted run rather than seeding generation 0 from a completed prior one.
+`evolve --resume` looks up the most recent run in scope (same `manifest_hash`/seed/
+`funnel_config_hash`) that never finished (`runs.finished_at IS NULL`), reuses that run's
+`run_id`, and continues its generation counter from where it stopped, instead of starting a new
+`run_id` at generation 0. It's mutually exclusive with `--fresh-start`, and raises an error rather
+than silently falling back to a fresh run if there's no matching unfinished run in scope (e.g. the
+most recent run in scope already completed, or there is none). A per-run advisory lock file
+(`<cache_dir>/run_<run_id>.lock`) prevents two invocations from racing the same `run_id`.
+
 ### Within-generation concurrency
 
 The `population` candidates in a generation run concurrently (up to `max_concurrent_candidates`,
