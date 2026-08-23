@@ -1,14 +1,25 @@
-"""Standalone subprocess entrypoint: `python -m transitforge.sandbox.worker <candidate.py>
-<input.npz> <output.json>`.
+"""Standalone subprocess entrypoint. Two modes:
 
-Loads a candidate detector module and runs its `DETECTOR.detect(...)` once against the
-light-curve arrays in `input.npz`, writing a JSON result to `output.json`. This is the actual
-security boundary for candidate execution (not `sandbox/validate.py`'s AST check, which is
-necessary but not sufficient on its own -- see that module's docstring): before executing any
-candidate source, this process monkeypatches the real dangerous callables on the actual
-os/subprocess/socket/shutil/io module objects, so however candidate code reaches one of those
-modules (a direct `import os`, or an attribute chain through an already-imported library like
-`pandas.io.common.os`), the function it calls is already neutered.
+- One-shot (default): `python -m transitforge.sandbox.worker <candidate.py> <input.npz>
+  <output.json>`. Loads a candidate detector module and runs its `DETECTOR.detect(...)` once,
+  writing a JSON result to `output.json`, then exits. This is the original protocol and is left
+  fully untouched -- still used by `run_candidate_in_sandbox` for one-shot sandboxed evals outside
+  a funnel run.
+- Persistent (2026-08-23, pool-per-candidate work): `python -m transitforge.sandbox.worker
+  --persistent <candidate.py>`. Parses the candidate source ONCE, then loops: block for a JSON
+  request line on a dedicated protocol file descriptor, run `DETECTOR.detect(...)` against that
+  item's `input.npz`, write a JSON response line back. Amortizes the CPython-startup +
+  numpy/scipy/astropy import tax (measured as nearly all of the ~0.9s/eval cost in
+  `scripts/benchmark_eval_throughput.py`) across every (star, case, seed) evaluation of ONE
+  candidate, instead of paying it per evaluation. See `CandidateWorkerPool` (sandbox/pool.py),
+  which owns spawning/dispatching to a pool of these.
+
+This is the actual security boundary for candidate execution (not `sandbox/validate.py`'s AST
+check, which is necessary but not sufficient on its own -- see that module's docstring): before
+executing any candidate source, this process monkeypatches the real dangerous callables on the
+actual os/subprocess/socket/shutil/io module objects, so however candidate code reaches one of
+those modules (a direct `import os`, or an attribute chain through an already-imported library
+like `pandas.io.common.os`), the function it calls is already neutered.
 
 Import order matters: everything this worker itself legitimately needs (numpy/scipy/pandas/
 astropy, reading the candidate source, loading the input npz) happens BEFORE neutering, using a
@@ -28,6 +39,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time as time_module
 
 _REAL_OPEN = builtins.open
 _REAL_OS_OPEN = os.open
@@ -183,23 +195,14 @@ def _pre_import_candidate_modules(source: str) -> None:
             pass
 
 
-def _run(candidate_path: str, input_path: str) -> dict:
-    import numpy as np
-
-    import transitforge.detectors.base  # noqa: F401 -- always needed for the DETECTOR contract
-
-    with _REAL_OPEN(candidate_path, "r", encoding="utf-8") as f:
-        candidate_source = f.read()
-
-    _pre_import_candidate_modules(candidate_source)
-
-    npz = np.load(input_path, allow_pickle=False)
-    time = npz["time"]
-    flux = npz["flux"]
-    flux_err = npz["flux_err"] if "flux_err" in npz.files and npz["flux_err"].size else None
-
-    _neuter_dangerous_callables()
-
+def _run_detection(candidate_source: str, time, flux, flux_err) -> dict:
+    """Exec the candidate source into a FRESH `restricted_globals` dict and call
+    `DETECTOR.detect(...)` once. Deliberately rebuilt every call (not cached/reused) -- in
+    persistent-worker mode this is called once per (star, case, seed) item against the SAME
+    candidate, and rebuilding fresh each time is a deliberate isolation requirement, not a
+    shortcut: numpy's global RNG state, any partial monkeypatching a permissive-enough candidate
+    manages to apply, and other process-global mutation must not leak between evaluations of the
+    same candidate."""
     restricted_globals = {"__builtins__": _restricted_builtins()}
     try:
         exec(compile(candidate_source, "<candidate>", "exec"), restricted_globals)
@@ -220,7 +223,131 @@ def _run(candidate_path: str, input_path: str) -> dict:
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _load_npz(input_path: str):
+    import numpy as np
+
+    npz = np.load(input_path, allow_pickle=False)
+    time = npz["time"]
+    flux = npz["flux"]
+    flux_err = npz["flux_err"] if "flux_err" in npz.files and npz["flux_err"].size else None
+    return time, flux, flux_err
+
+
+def _run(candidate_path: str, input_path: str) -> dict:
+    """One-shot mode body: read candidate + input, neuter, run once. Untouched by the persistent-
+    mode addition below -- this is still exactly what `run_candidate_in_sandbox` invokes."""
+    import transitforge.detectors.base  # noqa: F401 -- always needed for the DETECTOR contract
+
+    with _REAL_OPEN(candidate_path, "r", encoding="utf-8") as f:
+        candidate_source = f.read()
+
+    _pre_import_candidate_modules(candidate_source)
+    time, flux, flux_err = _load_npz(input_path)
+    _neuter_dangerous_callables()
+    return _run_detection(candidate_source, time, flux, flux_err)
+
+
+# Persistent-mode wire protocol: mirrors runner.py's _MAX_CAPTURED_OUTPUT_BYTES (duplicated, not
+# imported -- worker.py is spawned standalone via `python -m`, keeping it free of a runner.py
+# import avoids any import-order surprise in that entrypoint path). See sandbox/pool.py for the
+# parent-side reader that assembles these responses into a SandboxResult.
+_MAX_CAPTURED_OUTPUT_BYTES = 4096
+
+
+def _cap_captured(data: bytes) -> tuple[str, bool]:
+    truncated = len(data) > _MAX_CAPTURED_OUTPUT_BYTES
+    text = data[:_MAX_CAPTURED_OUTPUT_BYTES].decode("utf-8", errors="replace")
+    return text, truncated
+
+
+def _run_persistent(candidate_path: str) -> None:
+    """Persistent-mode main loop (2026-08-23, pool-per-candidate work). See module docstring.
+
+    fd-level stdout/stderr redirection, not `contextlib.redirect_stdout` -- that only swaps
+    `sys.stdout`, so anything writing to the OS-level fd 1/2 directly (OpenBLAS/gfortran runtime
+    warnings, native `printf` in a C extension, or a candidate calling `os.write(1, ...)` --
+    `os.write` is NOT neutered by `_neuter_dangerous_callables`) would bypass it and corrupt the
+    JSON-lines control-protocol framing. Instead: `os.dup(1)` first to give the control protocol
+    its OWN fd independent of what fd 1 later points to, then `os.dup2(...)` real fd 1/2 onto
+    per-item capture files -- this redirects EVERY write to those fd numbers, Python-level
+    `print()` included (since `sys.stdout` was opened against fd 1 at interpreter startup and
+    keeps using that fd number after dup2 repoints it), with no per-call redirection needed.
+    """
+    import transitforge.detectors.base  # noqa: F401 -- always needed for the DETECTOR contract
+
+    with _REAL_OPEN(candidate_path, "r", encoding="utf-8") as f:
+        candidate_source = f.read()
+    _pre_import_candidate_modules(candidate_source)
+
+    import tempfile
+
+    protocol_fd = os.dup(1)
+    protocol_out = os.fdopen(protocol_fd, "w", encoding="utf-8", newline="\n")
+    capture_stdout = tempfile.TemporaryFile(mode="w+b")
+    capture_stderr = tempfile.TemporaryFile(mode="w+b")
+    os.dup2(capture_stdout.fileno(), 1)
+    os.dup2(capture_stderr.fileno(), 2)
+
+    _neuter_dangerous_callables()
+
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break  # stdin EOF -- parent closed the pipe, exit cleanly
+        line = line.strip()
+        if not line:
+            continue
+        request = json.loads(line)
+        if request.get("cmd") == "stop":
+            break
+
+        item_id = request["item_id"]
+        input_path = request["input_path"]
+
+        capture_stdout.seek(0)
+        capture_stdout.truncate(0)
+        capture_stderr.seek(0)
+        capture_stderr.truncate(0)
+
+        start = time_module.perf_counter()
+        try:
+            time_arr, flux, flux_err = _load_npz(input_path)
+            result = _run_detection(candidate_source, time_arr, flux, flux_err)
+        except Exception as exc:  # noqa: BLE001 -- e.g. a malformed/missing input.npz
+            result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+        elapsed = time_module.perf_counter() - start
+
+        sys.stdout.flush()
+        sys.stderr.flush()
+        capture_stdout.seek(0)
+        stdout_text, stdout_truncated = _cap_captured(capture_stdout.read())
+        capture_stderr.seek(0)
+        stderr_text, stderr_truncated = _cap_captured(capture_stderr.read())
+
+        response = {
+            "item_id": item_id,
+            "status": result["status"],
+            "elapsed_seconds": elapsed,
+            "stdout": stdout_text,
+            "stdout_truncated": stdout_truncated,
+            "stderr": stderr_text,
+            "stderr_truncated": stderr_truncated,
+        }
+        if result["status"] == "ok":
+            response["detection_result"] = result["detection_result"]
+            response["metadata_rejected"] = result["metadata_rejected"]
+        else:
+            response["error"] = result["error"]
+
+        protocol_out.write(json.dumps(response) + "\n")
+        protocol_out.flush()
+
+
 def main() -> None:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--persistent":
+        _run_persistent(sys.argv[2])
+        return
+
     if len(sys.argv) != 4:
         print("usage: worker.py <candidate.py> <input.npz> <output.json>", file=sys.stderr)
         sys.exit(2)

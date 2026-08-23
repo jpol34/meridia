@@ -4,8 +4,11 @@ network -- the measurement instrument for retuning `max_concurrent_candidates` /
 actual per-eval throughput" before a rented-CPU/500-star run; this script is that measurement).
 
 Runs N concurrent `run_funnel` calls (mirroring evolution/loop.py: one shared
-`_PreparedStarCache`, a ThreadPoolExecutor of width N, `max_concurrent_evaluations` per call)
-against FIXED embedded candidate sources, so results are deterministic and free:
+`_PreparedStarCache`, a ThreadPoolExecutor of width N over candidates, and -- 2026-08-23,
+persistent-worker-pool work -- a real `CandidateWorkerPool` of width `--evals` constructed per
+candidate, exactly as `evolution/loop.py` does, so this script measures the ACTUAL persistent-
+subprocess-pool path, not a stand-in) against FIXED embedded candidate sources, so results are
+deterministic and free:
 
 - `cheap`: near-instant fixed-period detector -- isolates orchestration/spawn overhead.
 - `heavy-bls`: astropy BoxLeastSquares with objective="snr" -- the real expensive workload from
@@ -36,9 +39,10 @@ Usage (repo root):
         --cache-dir .cache/transitforge --candidates 3 --evals 2 --candidate heavy-bls
     # trimmed quick pass: --max-validation-stars 5; full stage3 shape: omit it.
 
-Interpretation caveat: funnel evaluations dispatch in lock-step batches of `--evals`
-(evolution/funnel.py::_run_stage), so each batch waits on its slowest member -- an early
-plateau when raising --evals is that barrier, not CPU saturation.
+Interpretation note (updated 2026-08-23): evaluations no longer dispatch in lock-step batches --
+`--evals` now sizes a real `CandidateWorkerPool` of persistent subprocess workers per candidate,
+work-stolen via a plain queue (evolution/funnel.py::_run_stage). A plateau when raising --evals
+now reflects actual CPU/IO saturation, not an artificial batch barrier.
 """
 
 from __future__ import annotations
@@ -61,6 +65,7 @@ from transitforge.evolution.funnel import (
     load_funnel_config,
     run_funnel,
 )
+from transitforge.sandbox.pool import CandidateWorkerPool
 
 _CHEAP_SOURCE = """
 from transitforge.detectors.base import Candidate, DetectionResult
@@ -243,6 +248,38 @@ class _SystemSampler:
         self._thread.join(timeout=2.0)
 
 
+def _run_one_candidate_with_pool(
+    source: str,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config,
+    budget_seconds: float,
+    star_cache,
+    n_workers: int,
+    on_evaluation,
+):
+    """Mirrors evolution/loop.py's `_evaluate_one_candidate`: one `CandidateWorkerPool` spawned
+    per candidate, torn down when this candidate's funnel run finishes. This is what makes this
+    script measure the REAL persistent-subprocess-pool path -- `run_funnel` without an explicit
+    `pool=` would silently fall back to the thread-based `_InlineSandboxPool` and this benchmark
+    would report a number for code that isn't actually what production runs."""
+    tmp_dir_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
+    with CandidateWorkerPool(source, n_workers, tmp_dir_root=tmp_dir_root) as pool:
+        return run_funnel(
+            source,
+            manifest,
+            cache_dir,
+            seed,
+            funnel_config,
+            budget_seconds,
+            None,  # champion_recall_score: no promotion gate in a benchmark
+            star_cache=star_cache,
+            on_evaluation=on_evaluation,
+            pool=pool,
+        )
+
+
 def _run_once(
     label: str,
     source: str,
@@ -264,17 +301,16 @@ def _run_once(
         with ThreadPoolExecutor(max_workers=max(1, args.candidates)) as executor:
             futures = [
                 executor.submit(
-                    run_funnel,
+                    _run_one_candidate_with_pool,
                     source,
                     manifest,
                     args.cache_dir,
                     args.seed,
                     funnel_config,
                     args.budget_seconds,
-                    None,  # champion_recall_score: no promotion gate in a benchmark
-                    star_cache=star_cache,
-                    max_concurrent_evaluations=max(1, args.evals),
-                    on_evaluation=on_evaluation,
+                    star_cache,
+                    max(1, args.evals),
+                    on_evaluation,
                 )
                 for _ in range(max(1, args.candidates))
             ]
