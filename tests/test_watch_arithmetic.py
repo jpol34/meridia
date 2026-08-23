@@ -1,7 +1,20 @@
 from __future__ import annotations
 
-from transitforge.cli.watch import expected_stage_evaluations
+from datetime import datetime, timedelta
+
+import pandas as pd
+import pytest
+
+from transitforge.cli.watch import (
+    _anomalous_null_status_count,
+    _candidates_dispatched_this_generation,
+    _live_truncation_rate,
+    _near_budget_slot_warnings,
+    _promotion_attempts_this_generation,
+    expected_stage_evaluations,
+)
 from transitforge.evolution.funnel import FunnelConfig
+from transitforge.evolution.store import EvolutionStore
 
 
 def test_stage1_uses_min_of_configured_and_available_dev_stars():
@@ -56,3 +69,76 @@ def test_unrecognized_stage_returns_none():
         expected_stage_evaluations(config, n_dev_stars=1, n_validation_stars=1, stage="stage0")
         is None
     )
+
+
+@pytest.fixture
+def seeded_watch_db(tmp_path):
+    """PR7's scenario: 2 candidates (one anomalous-NULL row, one legitimate control row), 3
+    promotion_attempts in gen 2, 5 candidates in gen 2, llm_calls with a known truncated
+    fraction, one in-flight candidate at 90% of a 100s budget."""
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 5, "claude-sonnet-5", "smoke", 42)
+
+    store.insert_evaluation_event(
+        "run1", 2, 5, "TIC1", "weak", 0, "stage3", None, 0.4, 1.0, injected_rp_rs=0.05
+    )
+    store.insert_evaluation_event(
+        "run1", 2, 5, "TIC2", "control", 1, "stage3", None, 0.1, 1.0, injected_rp_rs=None
+    )
+
+    for i in range(5):
+        store.insert_candidate(2, None, f"hyp-{i}", f"code-{i}", "pending", run_id="run1")
+
+    for i in range(3):
+        store.insert_promotion_attempt(
+            "run1", 2, 10 + i, None, 0.5, 0.4, 0.1, 0.0179, True, False, 0.3, 5, False
+        )
+
+    store.insert_llm_call(None, 2, "claude-sonnet-5", 100, 8000, 0.05, "run1")
+    store.insert_llm_call(None, 2, "claude-sonnet-5", 100, 50, 0.01, "run1")
+
+    store.close()
+    return db_path
+
+
+def test_anomalous_null_status_count_excludes_control_rows(seeded_watch_db):
+    assert _anomalous_null_status_count(seeded_watch_db, "run1") == 1
+
+
+def test_candidates_dispatched_this_generation(seeded_watch_db):
+    assert _candidates_dispatched_this_generation(seeded_watch_db, "run1", 2) == 5
+    assert _candidates_dispatched_this_generation(seeded_watch_db, "run1", 3) == 0
+    assert _candidates_dispatched_this_generation(seeded_watch_db, "run1", None) == 0
+
+
+def test_promotion_attempts_this_generation():
+    promo_df = pd.DataFrame({"generation": [1, 2, 2, 2, 3]})
+    assert _promotion_attempts_this_generation(promo_df, 2) == 3
+    assert _promotion_attempts_this_generation(promo_df, 5) == 0
+    assert _promotion_attempts_this_generation(promo_df, None) == 0
+    assert _promotion_attempts_this_generation(pd.DataFrame(), 2) == 0
+
+
+def test_live_truncation_rate(seeded_watch_db):
+    assert _live_truncation_rate(seeded_watch_db, "run1", 8000) == pytest.approx(0.5)
+
+
+def test_near_budget_slot_warnings_fires_past_threshold():
+    now = datetime.now()
+    candidate_created_at = {
+        1: now - timedelta(seconds=90),  # 90% of a 100s budget -- past the 80% default threshold
+        2: now - timedelta(seconds=10),  # 10% -- not close
+    }
+    warnings = _near_budget_slot_warnings(candidate_created_at, max_candidate_runtime_seconds=100)
+    assert len(warnings) == 1
+    assert "candidate 1" in warnings[0]
+
+
+def test_near_budget_slot_warnings_disabled_without_budget():
+    now = datetime.now()
+    warnings = _near_budget_slot_warnings(
+        {1: now - timedelta(seconds=999)}, max_candidate_runtime_seconds=None
+    )
+    assert warnings == []

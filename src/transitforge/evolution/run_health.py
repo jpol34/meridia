@@ -68,7 +68,10 @@ def count_duplicate_evaluation_events(conn: sqlite3.Connection, run_id: str) -> 
     return int(row["n"])
 
 
-def _truncation_rate(conn: sqlite3.Connection, run_id: str, llm_max_output_tokens: int) -> float:
+def truncation_rate(conn: sqlite3.Connection, run_id: str, llm_max_output_tokens: int) -> float:
+    """Fraction of this run's llm_calls whose output_tokens hit the configured cap exactly --
+    a live/retrospective proxy for truncation-driven repair/retry calls. Public (not
+    module-private) so both `analyze-run` and the `watch` TUI call the same implementation."""
     row = conn.execute(
         "SELECT COUNT(*) AS total, "
         "SUM(CASE WHEN output_tokens >= ? THEN 1 ELSE 0 END) AS truncated "
@@ -161,7 +164,7 @@ def build_run_health_report(
 
     conn = _connect(db_path)
     try:
-        truncation_rate = _truncation_rate(conn, run_id, llm_max_output_tokens)
+        truncation_rate_value = truncation_rate(conn, run_id, llm_max_output_tokens)
         cache_hit_rate = _cache_hit_rate(conn, run_id)
         anomalous_null_status_count = count_anomalous_null_status(conn, run_id)
         duplicate_evaluation_events = count_duplicate_evaluation_events(conn, run_id)
@@ -173,9 +176,9 @@ def build_run_health_report(
     promotion_attempts = load_promotion_attempts(db_path, run_id=run_id).to_dict("records")
 
     flags = []
-    if truncation_rate > TRUNCATION_RATE_FLAG:
+    if truncation_rate_value > TRUNCATION_RATE_FLAG:
         flags.append(
-            f"truncation_rate {truncation_rate:.1%} exceeds {TRUNCATION_RATE_FLAG:.0%} -- "
+            f"truncation_rate {truncation_rate_value:.1%} exceeds {TRUNCATION_RATE_FLAG:.0%} -- "
             "many LLM calls are hitting llm_max_output_tokens"
         )
     if top2_parent_share > TOP2_PARENT_SHARE_FLAG:
@@ -202,7 +205,7 @@ def build_run_health_report(
         run_id=run_id,
         total_cost_usd=total_cost_usd,
         total_llm_calls=total_llm_calls,
-        truncation_rate=truncation_rate,
+        truncation_rate=truncation_rate_value,
         cache_hit_rate=cache_hit_rate,
         anomalous_null_status_count=anomalous_null_status_count,
         duplicate_evaluation_events=duplicate_evaluation_events,

@@ -740,6 +740,11 @@ def watch(
         help="Expected candidate concurrency (must match the watched evolve run's budgets.yaml "
         "to size the fan-out display correctly; a mismatch degrades to an overflow line, not a crash)",
     ),
+    budgets_config_path: Path = typer.Option(
+        Path("configs/budgets.yaml"),
+        "--budgets-config",
+        help="Budgets config YAML, used for the truncation-rate and near-budget displays",
+    ),
 ) -> None:
     """Live terminal view of an `evolve` invocation: candidates fanning out, per-stage progress,
     and generations accumulating, redrawn in place. Read-only -- no LLM calls, no writes to
@@ -751,7 +756,14 @@ def watch(
         typer.echo(f"No evolve.db found at {db_path}", err=True)
         raise typer.Exit(code=1)
 
-    run_watch(cache_dir, funnel_config_path, run_id, interval, max_concurrent_candidates)
+    run_watch(
+        cache_dir,
+        funnel_config_path,
+        run_id,
+        interval,
+        max_concurrent_candidates,
+        budgets_config_path,
+    )
 
 
 @app.command(name="dashboard")
