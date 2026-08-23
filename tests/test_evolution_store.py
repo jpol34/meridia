@@ -49,6 +49,22 @@ def test_llm_call_cost_aggregation(store):
     assert store.total_llm_calls() == 3
 
 
+def test_llm_call_totals_scoped_by_run_id(store):
+    """A resumed run gets a new run_id per invocation while the DB itself is shared/persistent
+    across all of them -- an unscoped total silently aggregates every past run/resume, not just
+    the one being summarized. Guards against regressing to that DB-wide aggregation bug."""
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.01, "run-a")
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.02, "run-a")
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.05, "run-b")
+
+    assert store.total_cost_usd(run_id="run-a") == pytest.approx(0.03)
+    assert store.total_llm_calls(run_id="run-a") == 2
+    assert store.total_cost_usd(run_id="run-b") == pytest.approx(0.05)
+    assert store.total_llm_calls(run_id="run-b") == 1
+    assert store.total_cost_usd() == pytest.approx(0.08)
+    assert store.total_llm_calls() == 3
+
+
 def test_parent_id_lineage_round_trips(store):
     parent_id = store.insert_candidate(1, None, "gen1", "code1", "champion")
     child_id = store.insert_candidate(2, parent_id, "gen2", "code2", "pending")

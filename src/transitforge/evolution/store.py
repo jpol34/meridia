@@ -836,11 +836,21 @@ class EvolutionStore:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def total_cost_usd(self) -> float:
+    def total_cost_usd(self, run_id: str | None = None) -> float:
+        """Scoped to `run_id` when given -- the DB is shared/persistent across every `evolve`
+        invocation, so the unscoped total silently aggregates every past run/resume sharing this
+        DB file. Omit run_id only for legacy/introspection queries across the whole DB."""
         with self._lock:
-            row = self._conn.execute(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls"
-            ).fetchone()
+            if run_id is None:
+                row = self._conn.execute(
+                    "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls"
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls "
+                    "WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
             return float(row["total"])
 
     def total_llm_calls_this_generation(self, generation: int, run_id: str | None = None) -> int:
@@ -862,9 +872,16 @@ class EvolutionStore:
                 ).fetchone()
             return int(row["n"])
 
-    def total_llm_calls(self) -> int:
+    def total_llm_calls(self, run_id: str | None = None) -> int:
+        """Scoped to `run_id` when given -- see `total_cost_usd` for why the unscoped default is
+        legacy/introspection-only, not what a per-run summary should call."""
         with self._lock:
-            row = self._conn.execute("SELECT COUNT(*) AS n FROM llm_calls").fetchone()
+            if run_id is None:
+                row = self._conn.execute("SELECT COUNT(*) AS n FROM llm_calls").fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM llm_calls WHERE run_id = ?", (run_id,)
+                ).fetchone()
             return int(row["n"])
 
     def get_all_source_code(self) -> list[str]:

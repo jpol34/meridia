@@ -1467,8 +1467,8 @@ def _run_evolution_locked(
             _log(f"Stopping: {stop_reason}")
             break
 
-    total_cost_usd = store.total_cost_usd()
-    total_llm_calls = store.total_llm_calls()
+    total_cost_usd = store.total_cost_usd(run_id=run_id)
+    total_llm_calls = store.total_llm_calls(run_id=run_id)
     generations_run = start_generation + len(history) - 1
     store.finish_run(
         run_id,
