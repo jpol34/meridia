@@ -57,6 +57,7 @@ from transitforge.llm.prompts import (
     extract_hypothesis_and_code,
 )
 from transitforge.llm.provider import LLMProvider, estimate_cost_usd
+from transitforge.sandbox.pool import CandidateWorkerPool
 
 BASELINE_SOURCE_DESCRIPTION = (
     "BLS baseline (astropy.timeseries.BoxLeastSquares) -- see "
@@ -462,18 +463,30 @@ def _evaluate_one_candidate(
     # moving champion's: under F(q)-driven selection candidates no longer optimize raw recall,
     # and a moving threshold could kill abstaining-style detectors (good F(q), mediocre raw
     # recall) before stage3 ever scores them.
-    funnel_result = run_funnel(
+    # One persistent worker pool per candidate (2026-08-23, pool-per-candidate work): spawned once
+    # here, torn down when this candidate's whole funnel run finishes -- amortizes the CPython-
+    # startup + numpy/scipy/astropy import tax across every (star, case, seed) evaluation of THIS
+    # candidate, while keeping process isolation at the candidate boundary (never shared with any
+    # other candidate's LLM-generated code -- see sandbox/pool.py's module docstring). This `with`
+    # block is the ONLY place a `CandidateWorkerPool` should be constructed.
+    sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
+    with CandidateWorkerPool(
         source_code,
-        manifest,
-        cache_dir,
-        seed,
-        funnel_config,
-        budgets.max_candidate_runtime_seconds,
-        baseline_dev_score,
-        star_cache=star_cache,
-        max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
-        on_evaluation=_on_evaluation,
-    )
+        budgets.max_concurrent_evaluations_per_candidate,
+        tmp_dir_root=sandbox_tmp_root,
+    ) as pool:
+        funnel_result = run_funnel(
+            source_code,
+            manifest,
+            cache_dir,
+            seed,
+            funnel_config,
+            budgets.max_candidate_runtime_seconds,
+            baseline_dev_score,
+            star_cache=star_cache,
+            on_evaluation=_on_evaluation,
+            pool=pool,
+        )
 
     return _finalize_candidate_result(
         candidate_id, source_code, hypothesis, funnel_result, store, baseline_val_recall, log
@@ -631,19 +644,25 @@ def _resume_one_candidate(
             recovered_period_days=event.recovered_period_days,
         )
 
-    funnel_result = run_funnel(
+    sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
+    with CandidateWorkerPool(
         source_code,
-        manifest,
-        cache_dir,
-        seed,
-        funnel_config,
-        budgets.max_candidate_runtime_seconds,
-        baseline_dev_score,
-        star_cache=star_cache,
-        max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
-        on_evaluation=_on_evaluation,
-        completed_by_stage=completed_by_stage,
-    )
+        budgets.max_concurrent_evaluations_per_candidate,
+        tmp_dir_root=sandbox_tmp_root,
+    ) as pool:
+        funnel_result = run_funnel(
+            source_code,
+            manifest,
+            cache_dir,
+            seed,
+            funnel_config,
+            budgets.max_candidate_runtime_seconds,
+            baseline_dev_score,
+            star_cache=star_cache,
+            on_evaluation=_on_evaluation,
+            completed_by_stage=completed_by_stage,
+            pool=pool,
+        )
 
     return _finalize_candidate_result(
         candidate_id, source_code, hypothesis, funnel_result, store, baseline_val_recall, log

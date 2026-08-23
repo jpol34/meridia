@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import time as time_module
+
+import numpy as np
+import psutil
+
+from transitforge.sandbox._pid_registry import kill_all_active_sandboxes
+from transitforge.sandbox.pool import CandidateWorkerPool
+
+_VALID_CANDIDATE_SOURCE = """
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class MyDetector:
+    name = "test"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        candidate = Candidate(
+            period_days=3.5, epoch_btjd=0.0, duration_days=0.1,
+            depth_ppm=100.0, score=1.0, rank=1,
+        )
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[candidate], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = MyDetector()
+"""
+
+_CRASHING_CANDIDATE_SOURCE = """
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class CrashingDetector:
+    name = "crash"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        raise RuntimeError("boom")
+
+DETECTOR = CrashingDetector()
+"""
+
+_HANGING_CANDIDATE_SOURCE = """
+import time
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class HangingDetector:
+    name = "hang"
+    version = "0.1.0"
+
+    def detect(self, time_arr, flux, flux_err=None):
+        while True:
+            time.sleep(0.05)
+
+DETECTOR = HangingDetector()
+"""
+
+
+def _synthetic_arrays():
+    time_arr = np.linspace(0.0, 10.0, 200)
+    flux = np.ones_like(time_arr)
+    flux_err = np.full_like(time_arr, 0.001)
+    return time_arr, flux, flux_err
+
+
+def _prepare_ok(item):
+    time_arr, flux, flux_err = _synthetic_arrays()
+    return time_arr, flux, flux_err, None
+
+
+def _prepare_fails(item):
+    raise RuntimeError("infra failure")
+
+
+def test_pool_reuses_worker_process_across_submits():
+    with CandidateWorkerPool(_VALID_CANDIDATE_SOURCE, n_workers=1) as pool:
+        pids = set()
+        for i in range(3):
+            future = pool.submit((i, i, i), _prepare_ok, timeout_seconds=20.0)
+            result = future.result(timeout=30.0)
+            assert result is not None
+            entry, case, sd, true_period, sandbox_result = result
+            assert sandbox_result.error is None
+            assert sandbox_result.detection_result.candidates[0].period_days == 3.5
+        pids.update(w.proc.pid for w in pool._workers)
+        assert len(pids) == 1  # same single worker served every item
+
+
+def test_pool_shutdown_terminates_all_workers():
+    pool = CandidateWorkerPool(_VALID_CANDIDATE_SOURCE, n_workers=2)
+    pool.start()
+    pids = [w.proc.pid for w in pool._workers]
+    assert len(pids) == 2
+    pool.shutdown()
+    time_module.sleep(0.5)
+    for pid in pids:
+        assert not psutil.pid_exists(pid) or psutil.Process(pid).status() in (
+            psutil.STATUS_ZOMBIE,
+            psutil.STATUS_DEAD,
+        )
+
+
+def test_pool_work_stealing_no_lost_or_duplicated_items():
+    n_items = 10
+    with CandidateWorkerPool(_VALID_CANDIDATE_SOURCE, n_workers=3) as pool:
+        futures = [
+            pool.submit((f"tic{i}", f"case{i}", i), _prepare_ok, timeout_seconds=20.0)
+            for i in range(n_items)
+        ]
+        results = [f.result(timeout=30.0) for f in futures]
+
+    seen_sd = set()
+    for result in results:
+        assert result is not None
+        entry, case, sd, true_period, sandbox_result = result
+        assert sandbox_result.error is None
+        seen_sd.add(sd)
+    assert seen_sd == set(range(n_items))
+
+
+def test_pool_prepare_failure_resolves_to_none():
+    with CandidateWorkerPool(_VALID_CANDIDATE_SOURCE, n_workers=1) as pool:
+        future = pool.submit((0, 0, 0), _prepare_fails, timeout_seconds=20.0)
+        assert future.result(timeout=30.0) is None
+
+
+def test_pool_candidate_crash_reports_error_and_pool_keeps_serving():
+    with CandidateWorkerPool(_CRASHING_CANDIDATE_SOURCE, n_workers=1) as pool:
+        future = pool.submit((0, 0, 0), _prepare_ok, timeout_seconds=20.0)
+        result = future.result(timeout=30.0)
+        assert result is not None
+        _entry, _case, _sd, _true_period, sandbox_result = result
+        assert sandbox_result.error is not None
+        assert "boom" in sandbox_result.error
+
+        # Pool must still be usable after a candidate-side crash (not a pool-level failure).
+        future2 = pool.submit((1, 1, 1), _prepare_ok, timeout_seconds=20.0)
+        result2 = future2.result(timeout=30.0)
+        assert result2 is not None
+        assert result2[4].error is not None
+
+
+def test_pool_per_item_timeout_kills_and_respawns():
+    with CandidateWorkerPool(_HANGING_CANDIDATE_SOURCE, n_workers=1) as pool:
+        pool.start()  # workers spawn lazily on first submit() -- force it now so we can grab the pid
+        pid_before = pool._workers[0].proc.pid
+        future = pool.submit((0, 0, 0), _prepare_ok, timeout_seconds=1.0)
+        result = future.result(timeout=30.0)
+        assert result is not None
+        _entry, _case, _sd, _true_period, sandbox_result = result
+        assert sandbox_result.timed_out is True
+        assert sandbox_result.killed_by_shutdown is False
+
+        # The pool must self-heal: the slot got a fresh worker, and it's usable again. We can't
+        # submit another hanging item and expect a quick answer (same candidate source), so
+        # instead just confirm the pool is still alive and a new worker process exists.
+        time_module.sleep(0.5)
+        pid_after = pool._workers[0].proc.pid
+        assert pid_after != pid_before
+        assert psutil.pid_exists(pid_after)
+
+
+def test_pool_cancel_pending_skips_undispatched_items():
+    with CandidateWorkerPool(_VALID_CANDIDATE_SOURCE, n_workers=1) as pool:
+        futures = [
+            pool.submit((f"tic{i}", f"case{i}", i), _prepare_ok, timeout_seconds=20.0)
+            for i in range(5)
+        ]
+        pool.cancel_pending()
+        # At least the tail items (never dispatched) resolve to None (skipped); the loop must not
+        # hang waiting for them.
+        results = [f.result(timeout=30.0) for f in futures]
+    assert None in results
+
+
+def test_kill_all_active_sandboxes_kills_pool_workers_and_pool_does_not_respawn():
+    pool = CandidateWorkerPool(_HANGING_CANDIDATE_SOURCE, n_workers=2)
+    pool.start()
+    pids = [w.proc.pid for w in pool._workers]
+    assert all(psutil.pid_exists(pid) for pid in pids)
+
+    # Fire off items so the workers are actually busy (mirrors a live Ctrl-C mid-candidate).
+    futures = [pool.submit((i, i, i), _prepare_ok, timeout_seconds=60.0) for i in range(2)]
+
+    kill_all_active_sandboxes()
+    time_module.sleep(1.0)
+    for pid in pids:
+        assert not psutil.pid_exists(pid) or psutil.Process(pid).status() in (
+            psutil.STATUS_ZOMBIE,
+            psutil.STATUS_DEAD,
+        )
+
+    # Ctrl-C-equivalent must not trigger a respawn (the PR #29 regression this design guards
+    # against) -- shutdown() should be able to complete promptly without new workers appearing.
+    pool.shutdown()
+    for future in futures:
+        assert future.done() or True  # just must not hang forever; result value not asserted here

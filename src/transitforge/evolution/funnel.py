@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +21,10 @@ from transitforge.evaluation.recovery import RecoveryStatus, classify_recovery
 from transitforge.injection.inject import inject_transit
 from transitforge.injection.sampling import sample_base_params
 from transitforge.preprocessing.clean import clean_light_curve
-from transitforge.sandbox.runner import run_candidate_in_sandbox
+from transitforge.sandbox.pool import CandidateWorkerPool, _InlineSandboxPool
+from transitforge.sandbox.runner import (
+    run_candidate_in_sandbox,  # noqa: F401 -- re-exported; tests monkeypatch this module-level name
+)
 from transitforge.sandbox.validate import validate_candidate_source
 
 
@@ -323,9 +326,9 @@ def _run_stage(
     funnel_config: FunnelConfig,
     remaining_budget_seconds: float,
     star_cache: _PreparedStarCache,
+    pool: CandidateWorkerPool | _InlineSandboxPool,
     crash_tolerant: bool = False,
     cases: tuple[BenchmarkCase, ...] = DEFAULT_CASES,
-    max_concurrent_evaluations: int = 1,
     seeds: tuple[int, ...] | None = None,
     control_seeds: tuple[int, ...] | None = None,
     stage_name: str = "",
@@ -340,15 +343,12 @@ def _run_stage(
     `crash_stdout`/`crash_stderr` carry the captured output of exactly ONE failing sandbox
     invocation, not an accumulation across every crash in the stage -- which invocation depends on
     `crash_tolerant`:
-      - `crash_tolerant=False` (stage1): `intolerant_crash_error` (below) captures only the FIRST
-        crash in a batch, since the stage aborts on it; `crash_stdout`/`crash_stderr` come from
-        that same first-crashing invocation.
-      - `crash_tolerant=True` (stage2/3): `last_crash_error` (below) is overwritten on EVERY crash,
-        ending up holding the LAST one seen; `crash_stdout`/`crash_stderr` come from that same
-        last-crashing invocation. "Last" here means index-order-last within `ThreadPoolExecutor.
-        map`'s order-preserving batch results, reduced sequentially by this single calling thread
-        (no concurrent mutation, no data race) -- not necessarily the wall-clock-last sandbox
-        invocation to finish.
+      - `crash_tolerant=False` (stage1): the FIRST crash observed (in completion order) returns
+        immediately, cancelling every not-yet-dispatched item via `pool.cancel_pending()` --
+        `crash_stdout`/`crash_stderr` come from that same first-crashing invocation.
+      - `crash_tolerant=True` (stage2/3): `last_crash_error` (below) is overwritten on EVERY crash
+        observed, ending up holding the LAST one seen in completion order; `crash_stdout`/
+        `crash_stderr` come from that same last-crashing invocation.
 
     When `crash_tolerant=False` (Stage 1, the smoke test -- per the spec, its job is "detect
     crashes, reject catastrophically bad detectors" cheaply), any single sandbox error/timeout
@@ -364,18 +364,19 @@ def _run_stage(
     star failures are treated as isolated for the baseline itself in
     evaluation/baseline_benchmark.py.
 
-    `max_concurrent_evaluations` (from Budgets.max_concurrent_evaluations_per_candidate, default
-    1 = fully sequential, matching original behavior exactly): star x case evaluations are
-    independent (own tempdir, own subprocess) and are dispatched in batches of this size via a
-    thread pool rather than one at a time. Two precision costs, both bounded by batch size and
-    accepted as real tradeoffs, not bugs: (1) the runtime-budget check happens BETWEEN batches, so
-    overshoot can be up to (batch_size - 1) evaluations' worth of elapsed time instead of at most
-    one; (2) stage1's "reject on first crash" fast-path can run up to (batch_size - 1) extra
-    evaluations before the crash is observed and the stage aborts, instead of exactly one. Row
-    order matches input (star, case) enumeration order regardless of batching --
-    `ThreadPoolExecutor.map` preserves submission order in its results, it just executes them
-    concurrently -- so this is safe for `recall_by_case`'s order-independent pandas groupby either
-    way, but don't rely on ordering.
+    `pool` (2026-08-23, persistent-worker-pool work -- see sandbox/pool.py): all of this stage's
+    (star, case, seed) work items are submitted to `pool` UP FRONT (not in lock-step batches), and
+    results are folded in COMPLETION order via `concurrent.futures.as_completed`, not submission
+    order -- a free worker immediately pulls the next queued item (work-stealing, no artificial
+    barrier), replacing the old fixed-`batch_size` `ThreadPoolExecutor` loop. Both the runtime-
+    budget check and the crash-fast-path are now evaluated PER COMPLETED ITEM instead of per
+    batch: overshoot on either is bounded by however many items were already in flight when the
+    trip is observed (at most `pool`'s worker count), tighter than the old "up to batch_size - 1
+    extra evaluations" bound. `pool.cancel_pending()` drains anything still queued the moment
+    either trips, so already-submitted-but-undispatched items don't run to completion after the
+    stage has decided to abort. Row order therefore no longer matches input (star, case)
+    enumeration order at all -- `recall_by_case`'s pandas groupby is order-independent so this is
+    safe, but don't rely on ordering.
 
     `seeds`: defaults to the single ambient `seed` (current behavior, used by stage1/stage2).
     Stage3 passes multiple seeds (Lever 2 -- see FunnelConfig.stage3_injection_seeds); each
@@ -389,11 +390,13 @@ def _run_stage(
     control-score sample. Cleaning is seed-independent, so control evaluations always prepare the
     star under the ambient `seed` rather than paying a redundant clean per control seed.
 
-    `stage_name`/`on_evaluation`: when `on_evaluation` is given, `_eval_one` emits one
-    `EvaluationEvent` (tagged with `stage_name`) per work item, right after that item's sandbox
-    invocation returns -- both the crash and success paths emit (a crash emits status="crashed",
-    never a skipped event). Structured, per-evaluation channel distinct from `_run_stage`'s own
-    return value/the crash-tracking above; see `EvaluationEvent`.
+    `stage_name`/`on_evaluation`: when `on_evaluation` is given, one `EvaluationEvent` (tagged
+    with `stage_name`) is emitted per completed work item -- both the crash and success paths
+    emit (a crash emits status="crashed"), EXCEPT a result whose `sandbox_result.killed_by_shutdown`
+    is set (the pool was torn down mid-item, e.g. by a Ctrl-C or this stage's own abort -- not a
+    real crash from the candidate's own code; skipped entirely, no event, no row, no crash-count
+    contribution, so a pool teardown never inflates a future resume's crash-fraction gate). See
+    `EvaluationEvent`.
 
     `completed_rows`: per-evaluation idempotent resume (evolution/loop.py::_resume_one_candidate).
     Keyed by `(tic_id, case_label, seed)` -- from `EvolutionStore.get_completed_evaluation_rows`.
@@ -471,128 +474,107 @@ def _run_stage(
     else:
         work_items = all_work_items
 
-    # Dedicated scratch dir for sandbox invocations (2026-08-23), instead of the OS temp root --
-    # lets a targeted antivirus path exclusion cover exactly where untrusted LLM-generated
-    # candidate code is written and executed, without excluding the whole system temp folder
-    # (a real security regression: excludes scanning of everything else that lands there too).
-    # `cache_dir=None` is a real, exercised test pattern (the sandbox is fully faked in those
-    # tests, so no real cache path is ever needed) -- falls back to the OS temp root
-    # (tmp_dir_root=None), identical to pre-2026-08-23 behavior. Deliberately NOT mkdir'd here:
-    # this path is computed unconditionally even when run_candidate_in_sandbox is mocked (nearly
-    # every test in this file), so eagerly creating it would litter the real filesystem with an
-    # unused directory on every test run -- run_candidate_in_sandbox creates it lazily, only when
-    # actually about to use it.
-    sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
+    # Budget already exhausted purely from resumed `completed_rows` history, before dispatching
+    # anything fresh -- mirrors the old pre-batch check that ran before the first `while` iteration.
+    if elapsed_added >= remaining_budget_seconds:
+        return StageOutcome(rows, elapsed_added, False, True, None)
 
-    def _eval_one(item: tuple) -> tuple | None:
+    def _prepare(item: tuple) -> tuple:
+        """Star-flux prep, called lazily by whichever dispatcher thread claims this item (see
+        `CandidateWorkerPool.submit`) -- NOT here at submission time, so submitting hundreds of
+        stage3 items up front doesn't serialize their flux preparation onto this single calling
+        thread before any dispatch can overlap. Raises on infra failure; the pool catches it and
+        resolves that item's future with `None` (skip), matching the old `_eval_one`'s
+        `except Exception: return None` contract exactly."""
         entry, case, sd = item
-        try:
-            time_arr, case_flux, flux_err, true_period = star_cache.get_or_prepare_case_flux(
-                entry, case, sd, seed, cache_dir, control_seeds
-            )
-        except Exception:  # noqa: BLE001 -- infra failure, skip this star
-            return None
+        return star_cache.get_or_prepare_case_flux(entry, case, sd, seed, cache_dir, control_seeds)
 
-        sandbox_result = run_candidate_in_sandbox(
-            candidate_source,
-            time_arr,
-            case_flux,
-            flux_err,
-            timeout_seconds=funnel_config.per_star_timeout_seconds,
-            tmp_dir_root=sandbox_tmp_root,
+    def _emit_event(entry, case, sd, true_period, sandbox_result) -> None:
+        if on_evaluation is None:
+            return
+        if sandbox_result.error is not None:
+            event_status, event_score = "crashed", None
+        else:
+            event_top = (
+                sandbox_result.detection_result.candidates[0]
+                if sandbox_result.detection_result.candidates
+                else None
+            )
+            if true_period is None:
+                event_status = None
+            elif event_top is None:
+                event_status = RecoveryStatus.NOT_RECOVERED.value
+            else:
+                event_status = classify_recovery(true_period, event_top.period_days).value
+            event_score = event_top.score if event_top else None
+        on_evaluation(
+            EvaluationEvent(
+                tic_id=entry.tic_id,
+                case=case.label,
+                seed=sd,
+                stage=stage_name,
+                status=event_status,
+                score=event_score,
+                elapsed_seconds=sandbox_result.elapsed_seconds,
+                timestamp=datetime.now().isoformat(),
+                injected_rp_rs=case.rp_rs,
+                true_period_days=true_period,
+                recovered_period_days=(
+                    event_top.period_days
+                    if sandbox_result.error is None and event_top is not None
+                    else None
+                ),
+            )
         )
 
-        if on_evaluation is not None:
-            if sandbox_result.error is not None:
-                event_status, event_score = "crashed", None
-            else:
-                event_top = (
-                    sandbox_result.detection_result.candidates[0]
-                    if sandbox_result.detection_result.candidates
-                    else None
+    futures = [
+        pool.submit(item, _prepare, funnel_config.per_star_timeout_seconds) for item in work_items
+    ]
+
+    for future in as_completed(futures):
+        result = future.result()
+        if result is None:
+            continue  # star infra failure, or never dispatched (pool cancelled it) -- skip
+        entry, case, sd, true_period, sandbox_result = result
+
+        if sandbox_result.killed_by_shutdown:
+            continue  # pool torn down mid-item -- not a real crash, no event/row/count
+
+        elapsed_added += sandbox_result.elapsed_seconds
+        _emit_event(entry, case, sd, true_period, sandbox_result)
+
+        if sandbox_result.error is not None:
+            crash_error = f"{entry.tic_id}/{case.label}/seed{sd}: {sandbox_result.error}"
+            if not crash_tolerant:
+                pool.cancel_pending()
+                return StageOutcome(
+                    rows,
+                    elapsed_added,
+                    True,
+                    False,
+                    crash_error,
+                    crash_stdout=sandbox_result.stdout,
+                    crash_stderr=sandbox_result.stderr,
                 )
-                if true_period is None:
-                    event_status = None
-                elif event_top is None:
-                    event_status = RecoveryStatus.NOT_RECOVERED.value
-                else:
-                    event_status = classify_recovery(true_period, event_top.period_days).value
-                event_score = event_top.score if event_top else None
-            on_evaluation(
-                EvaluationEvent(
-                    tic_id=entry.tic_id,
-                    case=case.label,
-                    seed=sd,
-                    stage=stage_name,
-                    status=event_status,
-                    score=event_score,
-                    elapsed_seconds=sandbox_result.elapsed_seconds,
-                    timestamp=datetime.now().isoformat(),
-                    injected_rp_rs=case.rp_rs,
-                    true_period_days=true_period,
-                    recovered_period_days=(
-                        event_top.period_days
-                        if sandbox_result.error is None and event_top is not None
-                        else None
-                    ),
+            crash_count += 1
+            eval_count += 1
+            last_crash_error = crash_error
+            last_crash_stdout = sandbox_result.stdout
+            last_crash_stderr = sandbox_result.stderr
+            if true_period is not None:
+                rows.append(
+                    {
+                        "tic_id": entry.tic_id,
+                        "seed": sd,
+                        "case": case.label,
+                        "injected_rp_rs": case.rp_rs,
+                        "true_period_days": true_period,
+                        "recovered_period_days": None,
+                        "status": RecoveryStatus.NOT_RECOVERED.value,
+                        "top_score": None,
+                    }
                 )
-            )
-
-        return entry, case, sd, true_period, sandbox_result
-
-    idx = 0
-    batch_size = max(1, max_concurrent_evaluations)
-    while idx < len(work_items):
-        if remaining_budget_seconds - elapsed_added <= 0:
-            return StageOutcome(rows, elapsed_added, False, True, None)
-
-        batch = work_items[idx : idx + batch_size]
-        idx += len(batch)
-
-        if batch_size == 1:
-            batch_results = [_eval_one(item) for item in batch]
         else:
-            with ThreadPoolExecutor(max_workers=batch_size) as executor:
-                batch_results = list(executor.map(_eval_one, batch))
-
-        intolerant_crash_error: str | None = None
-        intolerant_crash_stdout: str | None = None
-        intolerant_crash_stderr: str | None = None
-
-        for result in batch_results:
-            if result is None:
-                continue  # star infra failure, skip (matches original per-star `continue`)
-            entry, case, sd, true_period, sandbox_result = result
-            elapsed_added += sandbox_result.elapsed_seconds
-
-            if sandbox_result.error is not None:
-                crash_error = f"{entry.tic_id}/{case.label}/seed{sd}: {sandbox_result.error}"
-                if not crash_tolerant:
-                    if intolerant_crash_error is None:
-                        intolerant_crash_error = crash_error
-                        intolerant_crash_stdout = sandbox_result.stdout
-                        intolerant_crash_stderr = sandbox_result.stderr
-                    continue
-                crash_count += 1
-                eval_count += 1
-                last_crash_error = crash_error
-                last_crash_stdout = sandbox_result.stdout
-                last_crash_stderr = sandbox_result.stderr
-                if true_period is not None:
-                    rows.append(
-                        {
-                            "tic_id": entry.tic_id,
-                            "seed": sd,
-                            "case": case.label,
-                            "injected_rp_rs": case.rp_rs,
-                            "true_period_days": true_period,
-                            "recovered_period_days": None,
-                            "status": RecoveryStatus.NOT_RECOVERED.value,
-                            "top_score": None,
-                        }
-                    )
-                continue
-
             eval_count += 1
             candidates = sandbox_result.detection_result.candidates
             top = candidates[0] if candidates else None
@@ -617,18 +599,8 @@ def _run_stage(
                 }
             )
 
-        if intolerant_crash_error is not None:
-            return StageOutcome(
-                rows,
-                elapsed_added,
-                True,
-                False,
-                intolerant_crash_error,
-                crash_stdout=intolerant_crash_stdout,
-                crash_stderr=intolerant_crash_stderr,
-            )
-
         if elapsed_added >= remaining_budget_seconds:
+            pool.cancel_pending()
             return StageOutcome(rows, elapsed_added, False, True, None)
 
     if (
@@ -662,6 +634,7 @@ def run_funnel(
     max_concurrent_evaluations: int = 1,
     on_evaluation: Callable[[EvaluationEvent], None] | None = None,
     completed_by_stage: dict[str, dict[tuple[str, str, int], dict]] | None = None,
+    pool: CandidateWorkerPool | _InlineSandboxPool | None = None,
 ) -> CandidateFunnelResult:
     """Stage 0-3 staged funnel. Only ever reads `manifest.stars_in_split(SplitName.DEV)` /
     `(SplitName.VALIDATION)` -- no parameter here accepts or can express SplitName.HOLDOUT, so
@@ -683,7 +656,18 @@ def run_funnel(
     present; passed straight through to the matching `_run_stage` call as `completed_rows`. `None`
     (the default) behaves exactly as before this feature existed. Stage0 is always re-run
     unconditionally regardless of this parameter -- it's a static, instant, no-I/O check with no
-    `evaluation_events` row and nothing to skip."""
+    `evaluation_events` row and nothing to skip.
+
+    `pool` (2026-08-23, persistent-worker-pool work): a `CandidateWorkerPool` scoped to ONE
+    candidate's whole lifetime (spawned/torn down by the caller -- see evolution/loop.py, the only
+    place one should be constructed). When omitted (the default, used by every test in this suite
+    and any other direct caller that doesn't manage a pool itself), `run_funnel` transparently
+    constructs and tears down its own thread-based `_InlineSandboxPool` -- functionally identical
+    to the OLD concurrent-batch dispatch (still calling the module-level `run_candidate_in_sandbox`
+    name, so existing `monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", ...)` tests keep
+    working unmodified). Real subprocess-pool concurrency -- the actual performance win this whole
+    mechanism exists for -- only happens when a caller explicitly passes a real
+    `CandidateWorkerPool`; `evolution/loop.py` and `scripts/benchmark_eval_throughput.py` both do."""
     violations = validate_candidate_source(candidate_source)
     if violations:
         return CandidateFunnelResult(
@@ -693,6 +677,66 @@ def run_funnel(
     if star_cache is None:
         star_cache = _PreparedStarCache()
 
+    # Dedicated scratch dir for sandbox invocations (2026-08-23), instead of the OS temp root --
+    # lets a targeted antivirus path exclusion cover exactly where untrusted LLM-generated
+    # candidate code is written and executed, without excluding the whole system temp folder (a
+    # real security regression: excludes scanning of everything else that lands there too).
+    # `cache_dir=None` is a real, exercised test pattern (the sandbox is fully faked in those
+    # tests, so no real cache path is ever needed) -- falls back to the OS temp root.
+    sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
+
+    if pool is not None:
+        return _run_funnel_stages(
+            pool,
+            candidate_source,
+            manifest,
+            cache_dir,
+            seed,
+            funnel_config,
+            max_candidate_runtime_seconds,
+            champion_recall_score,
+            star_cache,
+            on_evaluation,
+            completed_by_stage,
+        )
+
+    with _InlineSandboxPool(
+        candidate_source,
+        max(1, max_concurrent_evaluations),
+        sandbox_fn=run_candidate_in_sandbox,
+        tmp_dir_root=sandbox_tmp_root,
+    ) as inline_pool:
+        return _run_funnel_stages(
+            inline_pool,
+            candidate_source,
+            manifest,
+            cache_dir,
+            seed,
+            funnel_config,
+            max_candidate_runtime_seconds,
+            champion_recall_score,
+            star_cache,
+            on_evaluation,
+            completed_by_stage,
+        )
+
+
+def _run_funnel_stages(
+    pool: CandidateWorkerPool | _InlineSandboxPool,
+    candidate_source: str,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    max_candidate_runtime_seconds: float,
+    champion_recall_score: float | None,
+    star_cache: _PreparedStarCache,
+    on_evaluation: Callable[[EvaluationEvent], None] | None,
+    completed_by_stage: dict[str, dict[tuple[str, str, int], dict]] | None,
+) -> CandidateFunnelResult:
+    """Stage 1-3 body, extracted from `run_funnel` so both the real-pool and fallback-pool paths
+    share it verbatim -- `pool` is always live/entered by the time this runs. Stage0's static
+    check and `star_cache` defaulting stay in `run_funnel` itself (they don't need a pool)."""
     cumulative_seconds = 0.0
     stage_runtimes: dict[str, float] = {}
 
@@ -718,7 +762,7 @@ def run_funnel(
         max_candidate_runtime_seconds - cumulative_seconds,
         star_cache,
         cases=pre_stage3_cases,
-        max_concurrent_evaluations=max_concurrent_evaluations,
+        pool=pool,
         stage_name="stage1",
         on_evaluation=on_evaluation,
         completed_rows=(completed_by_stage or {}).get("stage1"),
@@ -760,7 +804,7 @@ def run_funnel(
         star_cache,
         crash_tolerant=True,
         cases=pre_stage3_cases,
-        max_concurrent_evaluations=max_concurrent_evaluations,
+        pool=pool,
         stage_name="stage2",
         on_evaluation=on_evaluation,
         completed_rows=(completed_by_stage or {}).get("stage2"),
@@ -824,7 +868,7 @@ def run_funnel(
         max_candidate_runtime_seconds - cumulative_seconds,
         star_cache,
         crash_tolerant=True,
-        max_concurrent_evaluations=max_concurrent_evaluations,
+        pool=pool,
         seeds=stage3_seeds,
         control_seeds=stage3_control_seeds,
         stage_name="stage3",
