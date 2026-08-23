@@ -672,6 +672,57 @@ def replay(
     typer.echo(format_report(reports, q))
 
 
+@app.command(name="analyze-run")
+def analyze_run(
+    cache_dir: Path = typer.Option(
+        Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"
+    ),
+    run_id: str | None = typer.Option(
+        None, help="Which run to analyze (defaults to the most recently started run)"
+    ),
+    budgets_config_path: Path = typer.Option(
+        Path("configs/budgets.yaml"), "--budgets-config", help="Budgets config YAML"
+    ),
+    json_path: Path | None = typer.Option(
+        None, "--json", help="Also write the report as JSON to this path"
+    ),
+) -> None:
+    """Deterministic run-health report: cost/call totals, LLM output-truncation rate, prompt-
+    cache hit rate, anomalous-NULL-status count, duplicate-evaluation-event sanity check, archive
+    parent-sampling concentration, promotion-attempt history, and eval runtime percentiles.
+    Read-only, no LLM calls -- replaces manual SQL archaeology with one deterministic run."""
+    from transitforge.evolution.run_health import (
+        build_run_health_report,
+        format_report,
+        most_recent_run_id,
+    )
+
+    db_path = cache_dir / "experiments" / "evolve.db"
+    if not db_path.exists():
+        typer.echo(f"No evolve.db found at {db_path}", err=True)
+        raise typer.Exit(code=1)
+
+    resolved_run_id = run_id or most_recent_run_id(db_path)
+    if resolved_run_id is None:
+        typer.echo("No runs found in evolve.db", err=True)
+        raise typer.Exit(code=1)
+
+    budgets = load_budgets(budgets_config_path)
+    report = build_run_health_report(
+        db_path,
+        resolved_run_id,
+        llm_max_output_tokens=budgets.llm_max_output_tokens,
+        max_external_spend_usd=budgets.max_external_spend_usd,
+    )
+    typer.echo(format_report(report))
+
+    if json_path is not None:
+        from dataclasses import asdict
+
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(asdict(report), indent=2, default=str))
+
+
 @app.command(name="watch")
 def watch(
     cache_dir: Path = typer.Option(

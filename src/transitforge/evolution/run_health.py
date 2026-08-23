@@ -1,11 +1,25 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass, field
 from pathlib import Path
+
+import numpy as np
+
+from transitforge.dashboard.queries import load_promotion_attempts
+from transitforge.evolution.store import EvolutionStore
 
 # Read-only queries computing deterministic run-health signals from the evolution DB, shared by
 # `transitforge analyze-run` and the `watch` TUI so both report the same numbers from one
-# implementation rather than two independently-drifting reimplementations.
+# implementation rather than two independently-drifting reimplementations. Grew out of a 5-agent
+# manual SQL audit of run 7341a59e758b4522878fcc80cf9b0a9d (2026-08-23) -- see RESEARCH_LOG.md --
+# meant to make that same review a one-command, near-zero-cost operation on every future run.
+
+# Hardcoded, documented thresholds -- deliberately not config, since these are review-quality
+# tripwires, not tunable run behavior.
+TRUNCATION_RATE_FLAG = 0.15
+TOP2_PARENT_SHARE_FLAG = 0.40
+DUPLICATE_EVAL_EVENTS_FLAG = 0  # any > 0 flags -- the unique index should make this impossible
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -36,3 +50,202 @@ def count_anomalous_null_status(
         params.append(generation)
     row = conn.execute(query, params).fetchone()
     return int(row["n"])
+
+
+def count_duplicate_evaluation_events(conn: sqlite3.Connection, run_id: str) -> int:
+    """Sanity check on the (candidate_id, stage, tic_id, case_label, seed) unique index --
+    should always be 0 by construction (INSERT OR IGNORE + the unique index itself), so a
+    nonzero result means the index is missing/broken on this DB, not that duplicates are normal."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM ("
+        "  SELECT candidate_id, stage, tic_id, case_label, seed, COUNT(*) AS c"
+        "  FROM evaluation_events WHERE run_id = ?"
+        "  GROUP BY candidate_id, stage, tic_id, case_label, seed"
+        "  HAVING c > 1"
+        ")",
+        (run_id,),
+    ).fetchone()
+    return int(row["n"])
+
+
+def _truncation_rate(conn: sqlite3.Connection, run_id: str, llm_max_output_tokens: int) -> float:
+    row = conn.execute(
+        "SELECT COUNT(*) AS total, "
+        "SUM(CASE WHEN output_tokens >= ? THEN 1 ELSE 0 END) AS truncated "
+        "FROM llm_calls WHERE run_id = ?",
+        (llm_max_output_tokens, run_id),
+    ).fetchone()
+    if not row["total"]:
+        return 0.0
+    return float(row["truncated"] or 0) / float(row["total"])
+
+
+def _cache_hit_rate(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """None if PR4's cache-token columns are all-NULL for this run (pre-migration data, or a
+    provider that never populated them) -- distinguishes "no caching happened" from "caching
+    happened but hit 0% of the time", which a 0.0 default would conflate."""
+    row = conn.execute(
+        "SELECT SUM(cache_read_input_tokens) AS reads, SUM(input_tokens) AS inputs, "
+        "COUNT(cache_read_input_tokens) AS n_non_null "
+        "FROM llm_calls WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if not row["n_non_null"]:
+        return None
+    total = float(row["inputs"] or 0) + float(row["reads"] or 0)
+    if total == 0:
+        return 0.0
+    return float(row["reads"] or 0) / total
+
+
+def _top2_parent_share(conn: sqlite3.Connection, run_id: str) -> float:
+    rows = conn.execute(
+        "SELECT parent_candidate_id, COUNT(*) AS n FROM parent_samples "
+        "WHERE run_id = ? AND parent_candidate_id IS NOT NULL "
+        "GROUP BY parent_candidate_id ORDER BY n DESC",
+        (run_id,),
+    ).fetchall()
+    total = sum(r["n"] for r in rows)
+    if total == 0:
+        return 0.0
+    top2 = sum(r["n"] for r in rows[:2])
+    return top2 / total
+
+
+def _runtime_percentiles(conn: sqlite3.Connection, run_id: str) -> dict[str, float]:
+    rows = conn.execute(
+        "SELECT elapsed_seconds FROM evaluation_events "
+        "WHERE run_id = ? AND elapsed_seconds IS NOT NULL",
+        (run_id,),
+    ).fetchall()
+    if not rows:
+        return {}
+    values = np.array([r["elapsed_seconds"] for r in rows], dtype=float)
+    return {
+        "p50": float(np.percentile(values, 50)),
+        "p90": float(np.percentile(values, 90)),
+        "p99": float(np.percentile(values, 99)),
+    }
+
+
+@dataclass
+class RunHealthReport:
+    run_id: str
+    total_cost_usd: float
+    total_llm_calls: int
+    truncation_rate: float
+    cache_hit_rate: float | None
+    anomalous_null_status_count: int
+    duplicate_evaluation_events: int
+    top2_parent_share: float
+    promotion_attempts: list[dict] = field(default_factory=list)
+    runtime_percentiles: dict[str, float] = field(default_factory=dict)
+    budget_proximity_warnings: list[str] = field(default_factory=list)
+    flags: list[str] = field(default_factory=list)
+
+
+def build_run_health_report(
+    db_path: Path,
+    run_id: str,
+    llm_max_output_tokens: int,
+    max_external_spend_usd: float | None = None,
+) -> RunHealthReport:
+    """Pure read-only report -- opens its own read-only connection (never EvolutionStore's write
+    connection), safe to run against a live-writing `evolve.db` or a `snapshot_once()` copy."""
+    store = EvolutionStore(db_path)
+    try:
+        total_cost_usd = store.total_cost_usd(run_id=run_id)
+        total_llm_calls = store.total_llm_calls(run_id=run_id)
+    finally:
+        store.close()
+
+    conn = _connect(db_path)
+    try:
+        truncation_rate = _truncation_rate(conn, run_id, llm_max_output_tokens)
+        cache_hit_rate = _cache_hit_rate(conn, run_id)
+        anomalous_null_status_count = count_anomalous_null_status(conn, run_id)
+        duplicate_evaluation_events = count_duplicate_evaluation_events(conn, run_id)
+        top2_parent_share = _top2_parent_share(conn, run_id)
+        runtime_percentiles = _runtime_percentiles(conn, run_id)
+    finally:
+        conn.close()
+
+    promotion_attempts = load_promotion_attempts(db_path, run_id=run_id).to_dict("records")
+
+    flags = []
+    if truncation_rate > TRUNCATION_RATE_FLAG:
+        flags.append(
+            f"truncation_rate {truncation_rate:.1%} exceeds {TRUNCATION_RATE_FLAG:.0%} -- "
+            "many LLM calls are hitting llm_max_output_tokens"
+        )
+    if top2_parent_share > TOP2_PARENT_SHARE_FLAG:
+        flags.append(
+            f"top2_parent_share {top2_parent_share:.1%} exceeds {TOP2_PARENT_SHARE_FLAG:.0%} -- "
+            "archive parent sampling may be over-exploiting a small set of candidates"
+        )
+    if duplicate_evaluation_events > DUPLICATE_EVAL_EVENTS_FLAG:
+        flags.append(
+            f"{duplicate_evaluation_events} duplicate evaluation_events rows -- the "
+            "(candidate_id, stage, tic_id, case_label, seed) unique index may be missing"
+        )
+
+    budget_proximity_warnings = []
+    if max_external_spend_usd is not None and max_external_spend_usd > 0:
+        proximity = total_cost_usd / max_external_spend_usd
+        if proximity >= 0.8:
+            budget_proximity_warnings.append(
+                f"total_cost_usd ${total_cost_usd:.2f} is {proximity:.0%} of "
+                f"max_external_spend_usd ${max_external_spend_usd:.2f}"
+            )
+
+    return RunHealthReport(
+        run_id=run_id,
+        total_cost_usd=total_cost_usd,
+        total_llm_calls=total_llm_calls,
+        truncation_rate=truncation_rate,
+        cache_hit_rate=cache_hit_rate,
+        anomalous_null_status_count=anomalous_null_status_count,
+        duplicate_evaluation_events=duplicate_evaluation_events,
+        top2_parent_share=top2_parent_share,
+        promotion_attempts=promotion_attempts,
+        runtime_percentiles=runtime_percentiles,
+        budget_proximity_warnings=budget_proximity_warnings,
+        flags=flags,
+    )
+
+
+def most_recent_run_id(db_path: Path) -> str | None:
+    conn = _connect(db_path)
+    try:
+        row = conn.execute("SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+        return row["run_id"] if row else None
+    finally:
+        conn.close()
+
+
+def format_report(report: RunHealthReport) -> str:
+    lines = [
+        f"Run health report: {report.run_id}",
+        f"  Total cost: ${report.total_cost_usd:.4f} ({report.total_llm_calls} LLM calls)",
+        f"  Truncation rate: {report.truncation_rate:.1%}",
+        "  Cache hit rate: "
+        + (f"{report.cache_hit_rate:.1%}" if report.cache_hit_rate is not None else "n/a"),
+        f"  Anomalous NULL-status rows: {report.anomalous_null_status_count}",
+        f"  Duplicate evaluation_events: {report.duplicate_evaluation_events}",
+        f"  Top-2 parent share: {report.top2_parent_share:.1%}",
+        f"  Promotion attempts: {len(report.promotion_attempts)}",
+    ]
+    if report.runtime_percentiles:
+        p = report.runtime_percentiles
+        lines.append(
+            f"  Eval runtime (s): p50={p['p50']:.3f} p90={p['p90']:.3f} p99={p['p99']:.3f}"
+        )
+    if report.budget_proximity_warnings:
+        lines.append("  Budget warnings:")
+        lines.extend(f"    - {w}" for w in report.budget_proximity_warnings)
+    if report.flags:
+        lines.append("  Flags:")
+        lines.extend(f"    - {f}" for f in report.flags)
+    else:
+        lines.append("  Flags: none")
+    return "\n".join(lines)
