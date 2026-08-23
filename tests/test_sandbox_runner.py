@@ -5,6 +5,7 @@ import pytest
 
 from transitforge.sandbox.runner import (
     _SINGLE_THREADED_BLAS_ENV,
+    _kill_process_tree,
     _minimal_env,
     run_candidate_in_sandbox,
 )
@@ -455,3 +456,103 @@ def test_priority_call_failure_does_not_fail_the_evaluation(small_curve, monkeyp
 
     assert result.error is None
     assert result.detection_result is not None
+
+
+def _spawn_process_tree(depth: int):
+    """Real 3-level `python -c ...` process tree (grandparent -> parent -> child), each level
+    sleeping so all three are alive simultaneously. Returns the grandparent Popen handle; the
+    tree self-terminates after 30s if the test somehow fails to clean it up."""
+    import subprocess as _subprocess
+    import sys as _sys
+
+    script = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', "
+        '"import subprocess, sys, time; '
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        'time.sleep(30)"]); '
+        "time.sleep(30)"
+    )
+    return _subprocess.Popen([_sys.executable, "-c", script])
+
+
+def test_kill_process_tree_kills_grandchildren_not_just_direct_child():
+    """The exact failure mode this session traced a live `evolve` stall to: on this machine a
+    sandbox invocation can spawn as a multi-level process tree (parent-relaunch behavior plus
+    antivirus behavioral re-supervision), and `proc.kill()` alone only terminates the direct
+    child, orphaning the rest to keep running/consuming resources indefinitely. Verifies all
+    three levels of a real process tree are gone after `_kill_process_tree`, not just the one
+    whose pid was passed in."""
+    import time as _time
+
+    import psutil as _psutil
+
+    grandparent = _spawn_process_tree(depth=3)
+    try:
+        # Wait for the tree to actually materialize (each level's Popen call must run).
+        deadline = _time.monotonic() + 10.0
+        descendants = []
+        while _time.monotonic() < deadline:
+            try:
+                descendants = _psutil.Process(grandparent.pid).children(recursive=True)
+            except _psutil.NoSuchProcess:
+                descendants = []
+            if len(descendants) >= 2:  # child + grandchild both spawned
+                break
+            _time.sleep(0.2)
+        assert len(descendants) >= 2, "process tree did not fully materialize in time"
+        all_pids = [grandparent.pid] + [d.pid for d in descendants]
+
+        _kill_process_tree(grandparent.pid)
+
+        deadline = _time.monotonic() + 5.0
+        while _time.monotonic() < deadline:
+            if not any(_psutil.pid_exists(pid) for pid in all_pids):
+                break
+            _time.sleep(0.2)
+        still_alive = [pid for pid in all_pids if _psutil.pid_exists(pid)]
+        assert still_alive == [], f"process(es) survived _kill_process_tree: {still_alive}"
+    finally:
+        if grandparent.poll() is None:
+            grandparent.kill()
+        grandparent.wait(timeout=5.0)
+
+
+def test_kill_process_tree_on_already_exited_pid_does_not_raise():
+    """Race safety: a pid that's already gone by the time we try to enumerate/kill its children
+    (NoSuchProcess) must be a silent no-op, not an exception -- this runs on the sandbox's
+    timeout/memory-limit hot path and must never fail the evaluation itself."""
+    import subprocess as _subprocess
+    import sys as _sys
+
+    proc = _subprocess.Popen([_sys.executable, "-c", "pass"])
+    proc.wait(timeout=5.0)  # already exited
+    _kill_process_tree(proc.pid)  # must not raise
+
+
+def test_tmp_dir_root_places_scratch_dir_under_the_given_directory(small_curve, tmp_path):
+    """`evolution/funnel.py` passes a dedicated `<cache_dir>/sandbox_tmp` so the antivirus
+    exclusion added for this session's stall investigation can stay scoped to exactly where
+    untrusted candidate code executes, instead of covering the whole OS temp folder."""
+    import transitforge.sandbox.runner as runner_module
+
+    captured_dirs: list[str] = []
+    real_tmpdir_cls = runner_module.tempfile.TemporaryDirectory
+
+    class RecordingTemporaryDirectory(real_tmpdir_cls):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            captured_dirs.append(self.name)
+
+    monkeypatch_target = "tempfile.TemporaryDirectory"
+    import unittest.mock as _mock
+
+    with _mock.patch(monkeypatch_target, RecordingTemporaryDirectory):
+        time, flux, flux_err = small_curve
+        result = run_candidate_in_sandbox(
+            _VALID_SOURCE, time, flux, flux_err, timeout_seconds=30.0, tmp_dir_root=tmp_path
+        )
+
+    assert result.error is None
+    assert len(captured_dirs) == 1
+    assert str(tmp_path) in captured_dirs[0]

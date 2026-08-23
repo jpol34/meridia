@@ -471,6 +471,19 @@ def _run_stage(
     else:
         work_items = all_work_items
 
+    # Dedicated scratch dir for sandbox invocations (2026-08-23), instead of the OS temp root --
+    # lets a targeted antivirus path exclusion cover exactly where untrusted LLM-generated
+    # candidate code is written and executed, without excluding the whole system temp folder
+    # (a real security regression: excludes scanning of everything else that lands there too).
+    # `cache_dir=None` is a real, exercised test pattern (the sandbox is fully faked in those
+    # tests, so no real cache path is ever needed) -- falls back to the OS temp root
+    # (tmp_dir_root=None), identical to pre-2026-08-23 behavior. Deliberately NOT mkdir'd here:
+    # this path is computed unconditionally even when run_candidate_in_sandbox is mocked (nearly
+    # every test in this file), so eagerly creating it would litter the real filesystem with an
+    # unused directory on every test run -- run_candidate_in_sandbox creates it lazily, only when
+    # actually about to use it.
+    sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
+
     def _eval_one(item: tuple) -> tuple | None:
         entry, case, sd = item
         try:
@@ -486,6 +499,7 @@ def _run_stage(
             case_flux,
             flux_err,
             timeout_seconds=funnel_config.per_star_timeout_seconds,
+            tmp_dir_root=sandbox_tmp_root,
         )
 
         if on_evaluation is not None:

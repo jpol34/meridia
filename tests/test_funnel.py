@@ -104,7 +104,7 @@ def _patch_data_layer(monkeypatch, make_synthetic_light_curve, call_log=None):
     monkeypatch.setattr(fn_module, "sample_base_params", fake_sample_base_params)
 
 
-def _fake_sandbox_always_correct(source, time, flux, flux_err, timeout_seconds):
+def _fake_sandbox_always_correct(source, time, flux, flux_err, timeout_seconds, **kwargs):
     candidate = Candidate(
         period_days=_FIXED_PERIOD,
         epoch_btjd=0.0,
@@ -123,7 +123,7 @@ def _fake_sandbox_always_correct(source, time, flux, flux_err, timeout_seconds):
     return SandboxResult(result, None, False, False, 0.01)
 
 
-def _fake_sandbox_always_wrong(source, time, flux, flux_err, timeout_seconds):
+def _fake_sandbox_always_wrong(source, time, flux, flux_err, timeout_seconds, **kwargs):
     candidate = Candidate(
         period_days=_FIXED_PERIOD * 7,
         epoch_btjd=0.0,
@@ -142,7 +142,7 @@ def _fake_sandbox_always_wrong(source, time, flux, flux_err, timeout_seconds):
     return SandboxResult(result, None, False, False, 0.01)
 
 
-def _fake_sandbox_crash(source, time, flux, flux_err, timeout_seconds):
+def _fake_sandbox_crash(source, time, flux, flux_err, timeout_seconds, **kwargs):
     return SandboxResult(None, "boom", False, False, 0.01)
 
 
@@ -182,7 +182,7 @@ def _make_indexed_crash_sandbox(crash_indices: set):
     counter = {"i": 0}
     lock = threading.Lock()
 
-    def _fake(source, time, flux, flux_err, timeout_seconds):
+    def _fake(source, time, flux, flux_err, timeout_seconds, **kwargs):
         with lock:
             i = counter["i"]
             counter["i"] += 1
@@ -215,7 +215,7 @@ def _make_indexed_crash_sandbox_with_output(crash_indices):
     counter = {"i": 0}
     lock = threading.Lock()
 
-    def _fake(source, time, flux, flux_err, timeout_seconds):
+    def _fake(source, time, flux, flux_err, timeout_seconds, **kwargs):
         with lock:
             i = counter["i"]
             counter["i"] += 1
@@ -375,7 +375,7 @@ def test_max_crash_fraction_is_a_tunable_dial(monkeypatch, make_synthetic_light_
 def _counting_sandbox_always_correct():
     count = {"n": 0}
 
-    def _fake(source, time, flux, flux_err, timeout_seconds):
+    def _fake(source, time, flux, flux_err, timeout_seconds, **kwargs):
         count["n"] += 1
         return _fake_sandbox_always_correct(source, time, flux, flux_err, timeout_seconds)
 
@@ -478,7 +478,7 @@ def test_stage2_promotion_rejects_below_threshold(monkeypatch, make_synthetic_li
 def test_candidate_runtime_budget_exceeded_stops_advancing(monkeypatch, make_synthetic_light_curve):
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
 
-    def slow_sandbox(source, time, flux, flux_err, timeout_seconds):
+    def slow_sandbox(source, time, flux, flux_err, timeout_seconds, **kwargs):
         candidate = Candidate(
             period_days=_FIXED_PERIOD,
             epoch_btjd=0.0,
@@ -864,7 +864,7 @@ def test_concurrent_evaluations_runtime_budget_still_bounded(
     candidate must still stop with runtime_exceeded, not run to completion."""
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
 
-    def slow_sandbox(source, time, flux, flux_err, timeout_seconds):
+    def slow_sandbox(source, time, flux, flux_err, timeout_seconds, **kwargs):
         candidate = Candidate(
             period_days=_FIXED_PERIOD,
             epoch_btjd=0.0,
