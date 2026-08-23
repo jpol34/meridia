@@ -665,3 +665,50 @@ def test_get_next_available_slot_follows_max_recorded_slot(store):
     # A later, distinct generation/run is unaffected.
     assert store.get_next_available_slot("run1", 4) == 0
     assert store.get_next_available_slot("run2", 3) == 0
+
+
+def test_store_open_checkpoints_and_truncates_a_pre_existing_wal(tmp_path):
+    """Simulates the only way `evolve` is ever actually stopped today (a hard kill --
+    Stop-Process -Force / TerminateProcess -- which gives zero chance for any in-process cleanup
+    to run, so WAL mode never gets to checkpoint on exit): open a store, commit a write, and
+    deliberately never close it. A fresh EvolutionStore opened against the SAME db_path
+    afterward must reconcile that leftover WAL on open -- every restart converges to a clean
+    state regardless of how the previous instance died, instead of compounding whatever it left
+    behind (a stalled evolve run was traced to exactly this: a bloated, never-checkpointed WAL
+    across several ungraceful kills)."""
+    db_path = tmp_path / "evolve.db"
+
+    first = EvolutionStore(db_path)
+    first.init_schema()
+    first.insert_candidate(1, None, "hyp", "code", "pending")
+    # Deliberately no first.close() -- simulates the hard-kill scenario. Commit still writes the
+    # transaction into the WAL file itself; only checkpointing (merging WAL -> main db file) is
+    # skipped, exactly what a hard kill skips.
+    wal_path = db_path.with_suffix(".db-wal")
+    assert wal_path.exists() and wal_path.stat().st_size > 0, (
+        "test setup: WAL should be non-empty before the fix's checkpoint-on-open runs"
+    )
+
+    second = EvolutionStore(db_path)
+    try:
+        assert wal_path.stat().st_size == 0, "checkpoint-on-open should truncate the leftover WAL"
+        # Checkpointing must MERGE the prior instance's committed data, never discard it.
+        recent = second.get_recent_candidates(5)
+        assert len(recent) == 1
+        assert recent[0]["hypothesis"] == "hyp"
+    finally:
+        second.close()
+        first._conn.close()  # avoid leaking a real OS file handle past this test
+
+
+def test_store_open_sets_a_busy_timeout(tmp_path):
+    """A WAL-mode writer never blocks a reader or vice versa, but two writers (e.g. this
+    checkpoint-on-open racing another connection mid-write) can transiently contend -- confirm
+    busy_timeout is set so that surfaces as a bounded retry, not an immediate "database is
+    locked" failure."""
+    store = EvolutionStore(tmp_path / "evolve.db")
+    try:
+        (timeout_ms,) = store._conn.execute("PRAGMA busy_timeout").fetchone()
+        assert timeout_ms > 0
+    finally:
+        store.close()
