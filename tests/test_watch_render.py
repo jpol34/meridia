@@ -138,6 +138,48 @@ def test_gen_elapsed_derived_from_candidate_created_at_not_watch_session(tmp_pat
     assert "gen_elapsed=1:00:" in text
 
 
+def test_slot_time_elapsed_derived_from_candidate_created_at_not_watch_session(tmp_path):
+    """Same bug, different clock: each slot's `TimeElapsedColumn` used to start ticking from
+    whenever `add_task` first ran (rich's own default), i.e. whenever this `watch` process first
+    noticed the candidate -- not the candidate's real start. A freshly-constructed `render()` call
+    (no prior `slot_state`/`progress` history) for a candidate created an hour ago must render that
+    slot's elapsed time as ~1:00:00, not ~0:00:00."""
+    import sqlite3
+
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "watchtest", 42)
+    candidate_id = store.insert_candidate(
+        1, None, "a candidate", "print('x')", "pending", run_id="run1"
+    )
+    store.close()
+
+    an_hour_ago = (datetime.now() - timedelta(hours=1)).isoformat()
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE candidates SET created_at = ? WHERE id = ?", (an_hour_ago, candidate_id))
+    conn.commit()
+    conn.close()
+
+    progress = watch._build_progress()
+    slot_state: dict[int, int | None] = {}
+    group = watch.render(
+        db_path,
+        "run1",
+        tmp_path,
+        tmp_path / "nonexistent.yaml",
+        progress,
+        slot_state,
+        4,
+    )
+
+    console = Console(record=True, width=200)
+    console.print(group)
+    text = console.export_text()
+    slot_0_line = next(line for line in text.splitlines() if "slot 0" in line)
+    assert "1:00:0" in slot_0_line
+
+
 def test_render_handles_no_runs_yet(tmp_path):
     db_path = tmp_path / "evolve.db"
     store = EvolutionStore(db_path)

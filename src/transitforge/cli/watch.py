@@ -568,7 +568,15 @@ def _update_progress_task(
     stage: str | None,
     completed: int,
     total: int | None,
+    started_at: datetime | None = None,
 ) -> None:
+    """`started_at`, when given, is `candidates.created_at` for `candidate_id` -- a real
+    DB-persisted timestamp. Without it, a freshly `add_task`-ed task defaults its `start_time` to
+    "now" (rich's own `Progress.add_task(start=True)` behavior), so the `TimeElapsedColumn` shown
+    for each slot would read as time-since-this-`watch`-process-first-noticed-the-candidate rather
+    than the candidate's true running time -- the same session-local-timer bug fixed for
+    `gen_elapsed` in `render`, but here it also fires on losing and regaining a slot's task (e.g. a
+    slot briefly reassigned) within a single still-running `watch` process, not just on restart."""
     task = next((t for t in progress.tasks if t.fields["slot"] == slot), None)
     fields = {
         "slot": slot,
@@ -577,7 +585,12 @@ def _update_progress_task(
         "note": "",
     }
     if task is None:
-        progress.add_task("", total=total, completed=completed, **fields)
+        task_id = progress.add_task("", total=total, completed=completed, **fields)
+        if started_at is not None:
+            new_task = next(t for t in progress.tasks if t.id == task_id)
+            new_task.start_time = (
+                progress.get_time() - (datetime.now() - started_at).total_seconds()
+            )
     else:
         progress.update(task.id, total=total, completed=completed, **fields)
 
@@ -620,6 +633,11 @@ def render(
     extra_lines = _sync_progress_slots(
         progress, slot_state, in_flight_ids, max_concurrent_candidates
     )
+    candidate_created_at = (
+        pd.to_datetime(in_flight_df.set_index("id")["created_at"]).to_dict()
+        if not in_flight_df.empty
+        else {}
+    )
 
     for slot in range(max_concurrent_candidates):
         candidate_id = slot_state.get(slot)
@@ -633,7 +651,10 @@ def render(
             total = expected_stage_evaluations(
                 funnel_config, n_dev_stars, n_validation_stars, stage
             )
-        _update_progress_task(progress, slot, candidate_id, stage, completed, total)
+        started_at = candidate_created_at.get(candidate_id)
+        if started_at is not None:
+            started_at = started_at.to_pydatetime()
+        _update_progress_task(progress, slot, candidate_id, stage, completed, total, started_at)
 
     running_generation = None
     running_generation_best = None
