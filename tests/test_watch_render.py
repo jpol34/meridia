@@ -79,6 +79,7 @@ def test_render_shows_in_flight_candidate_with_exact_totals(seeded_db):
     assert "stage2" in text
     # 4 dev stars x 3 pre-stage3 cases = 12 total for stage2; 2 events already recorded.
     assert "2/12" in text
+    assert "candidates: 1 running, 0 queued" in text
 
 
 def test_render_degrades_to_indeterminate_bar_without_manifest(seeded_db):
@@ -228,7 +229,8 @@ def test_overflow_line_when_more_in_flight_than_slots(tmp_path):
     console = Console(record=True, width=200)
     console.print(group)
     text = console.export_text()
-    assert "+1 more running" in text
+    assert "+1 queued behind the visible slots" in text
+    assert "candidates: 2 running, 1 queued" in text
 
 
 def test_recovery_matrix_shows_case_type_columns_and_counts(tmp_path):
