@@ -46,18 +46,31 @@ class _PreparedStarCache:
 
     Thread-safe via get-or-compute-UNDER-lock, not just lock-protected dict access -- otherwise
     concurrent first-touches of the same star (multiple candidates racing at the start of a
-    generation) would duplicate the exact work this cache exists to avoid. Accepted cost: a cold
-    cache briefly serializes unrelated stars too; not worth per-key locking at this scale.
+    generation) would duplicate the exact work this cache exists to avoid. Locking is PER-KEY
+    (2026-08-23, ahead of the 100 -> 500 star expansion): a `_meta_lock` guards the dicts
+    themselves (including handing out one leaf Lock per key), and computation runs under the
+    key's own lock only -- so same-key racers still compute once, but unrelated stars no longer
+    serialize behind a single global lock on a cold cache. The meta lock is never held during
+    computation, and key locks are never nested (`get_or_prepare_case_flux` fully finishes its
+    `get_or_prepare` call before taking the flux key's lock), so there is no deadlock surface.
+    Side effect, accepted deliberately: different stars' first-touches can now download from
+    MAST concurrently (the old global lock accidentally serialized ALL downloads).
+    `data/cache.py`'s CacheManifest holds a cross-process file lock so the manifest is safe;
+    concurrency is bounded by the worker-thread count, and `_PREPARE_TIMEOUT_SECONDS` bounds
+    each attempt. Lock-dict growth is bounded by key count (500 stars x a handful of seeds =
+    a few thousand Lock objects -- trivial for an in-process per-run cache; no eviction).
 
     `get_or_prepare` bounds its `download_light_curve`/`clean_light_curve`/`sample_base_params`
     work with `_PREPARE_TIMEOUT_SECONDS` -- live investigation of a stuck `evolve --resume` run
     found a single star's MAST fetch hanging indefinitely (no exception, no timeout of its own;
     `lk.search_lightcurve`/`.download()` have no caller-side bound), which -- since this whole
-    block runs under `self._lock` -- permanently occupied one of the run's worker threads AND
-    blocked every other star behind the same global lock, silently starving the rest of the
-    generation. A timed-out attempt raises `DownloadError`, which `_eval_one`'s existing
-    `except Exception: return None` already treats as an ordinary per-star infra failure (skip,
-    don't record an event, don't crash the candidate) -- no new error-handling path needed.
+    block ran under a then-global lock -- permanently occupied one of the run's worker threads
+    AND blocked every other star behind the same global lock, silently starving the rest of the
+    generation. (Per-key locking now confines a hang's lock-side blast radius to that one star;
+    the timeout is still what frees the calling worker thread.) A timed-out attempt raises
+    `DownloadError`, which `_eval_one`'s existing `except Exception: return None` already treats
+    as an ordinary per-star infra failure (skip, don't record an event, don't crash the
+    candidate) -- no new error-handling path needed.
 
     The bounded wait uses a raw daemon `threading.Thread`, deliberately NOT
     `ThreadPoolExecutor`/`future.result(timeout=...)` -- `concurrent.futures`' worker threads are
@@ -71,15 +84,21 @@ class _PreparedStarCache:
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, int | None, int], tuple] = {}
-        self._lock = threading.Lock()
+        self._entry_locks: dict[tuple[str, int | None, int], threading.Lock] = {}
         self._case_flux_entries: dict[tuple[str, int | None, str, int], tuple] = {}
-        self._case_flux_lock = threading.Lock()
+        self._case_flux_locks: dict[tuple[str, int | None, str, int], threading.Lock] = {}
+        self._meta_lock = threading.Lock()
+
+    def _lock_for(self, locks: dict, key) -> threading.Lock:
+        with self._meta_lock:
+            return locks.setdefault(key, threading.Lock())
 
     def get_or_prepare(self, entry: DatasetStarEntry, cache_dir: Path, seed: int) -> tuple:
         key = (entry.tic_id, entry.resolved_sector, seed)
-        with self._lock:
-            if key in self._entries:
-                return self._entries[key]
+        with self._lock_for(self._entry_locks, key):
+            with self._meta_lock:
+                if key in self._entries:
+                    return self._entries[key]
 
             outcome: dict[str, object] = {}
 
@@ -105,7 +124,8 @@ class _PreparedStarCache:
             if "error" in outcome:
                 raise outcome["error"]
             prepared = outcome["value"]
-            self._entries[key] = prepared
+            with self._meta_lock:
+                self._entries[key] = prepared
             return prepared
 
     def get_or_prepare_case_flux(
@@ -131,8 +151,9 @@ class _PreparedStarCache:
         )
 
         key = (entry.tic_id, entry.resolved_sector, case.label, sd)
-        with self._case_flux_lock:
-            cached = self._case_flux_entries.get(key)
+        with self._lock_for(self._case_flux_locks, key):
+            with self._meta_lock:
+                cached = self._case_flux_entries.get(key)
             if cached is not None:
                 case_flux, true_period = cached
                 return time_arr, case_flux, flux_err, true_period
@@ -148,7 +169,8 @@ class _PreparedStarCache:
                 case_flux = inject_transit(time_arr, flux_arr, params)
                 true_period = params.period_days
 
-            self._case_flux_entries[key] = (case_flux, true_period)
+            with self._meta_lock:
+                self._case_flux_entries[key] = (case_flux, true_period)
             return time_arr, case_flux, flux_err, true_period
 
 
