@@ -231,6 +231,17 @@ def test_insert_and_finish_run_round_trip(store):
     assert row["final_champion_recall_score"] == pytest.approx(0.55)
 
 
+def test_insert_run_provider_round_trips_through_get_run_config(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "gpt-5.2", "smoke", 42, provider="openai")
+    assert store.get_run_config("run1") == (3, "gpt-5.2", "openai")
+
+
+def test_get_run_config_returns_none_provider_for_legacy_row_without_it(store):
+    # Omitting `provider` entirely mirrors a pre-existing DB row from before this column existed.
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
+    assert store.get_run_config("run1") == (3, "claude-sonnet-5", None)
+
+
 def test_insert_generation_round_trip_with_and_without_raw_rows(store):
     store.insert_run("run1", "2026-01-01T00:00:00", 2, 3, "claude-sonnet-5", "smoke", 42)
     store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, [{"tic_id": "v0"}])

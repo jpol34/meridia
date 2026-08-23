@@ -7,7 +7,10 @@ import yaml
 from transitforge.evolution.budgets import Budgets, BudgetTracker, load_budgets
 from transitforge.evolution.store import EvolutionStore
 
-_PRICING = {"fake-model": {"input_usd_per_1k": 1.0, "output_usd_per_1k": 1.0}}
+_PRICING = {
+    "fake-model": {"input_usd_per_1k": 1.0, "output_usd_per_1k": 1.0},
+    "gpt-5.2": {"input_usd_per_1k": 0.000875, "output_usd_per_1k": 0.007},
+}
 
 
 def _store(tmp_path):
@@ -127,6 +130,17 @@ def test_reservation_prevents_concurrent_overshoot_of_call_cap(tmp_path):
 
     assert len(allowed) == budgets.max_llm_calls_per_generation
     assert store.total_llm_calls_this_generation(1) == budgets.max_llm_calls_per_generation
+
+
+def test_tracker_allows_call_under_budget_with_gpt_5_2_pricing_key(tmp_path):
+    """Confirm the budget layer makes no Anthropic-specific assumptions about pricing keys --
+    a differently-shaped model-name string (with a dot and no vendor prefix) works identically."""
+    store = _store(tmp_path)
+    budgets = Budgets(max_external_spend_usd=10.0, max_llm_calls_per_generation=5)
+    tracker = BudgetTracker(budgets, store, _PRICING)
+
+    violation = tracker.check_before_llm_call(1, "gpt-5.2", "a short prompt")
+    assert violation is None
 
 
 def test_check_after_generation_flags_overrun():

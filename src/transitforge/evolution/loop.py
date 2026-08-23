@@ -838,6 +838,7 @@ def run_evolution(
     on_progress: Callable[[str], None] | None = None,
     fresh_start: bool = False,
     resume: bool = False,
+    provider: str = "anthropic",
 ) -> EvolutionSummary:
     """Thin wrapper around `_run_evolution_locked`: resolves the `run_id` (a fresh `uuid4()`, or
     -- under `resume=True` -- the most recent UNFINISHED prior run whose (manifest_hash, seed,
@@ -866,14 +867,24 @@ def run_evolution(
         run_id, start_generation = resume_target
         original_config = store.get_run_config(run_id)
         if original_config is not None:
-            original_population, original_model = original_config
-            if original_population != population or original_model != llm_provider.model:
+            original_population, original_model, original_provider = original_config
+            # A NULL original_provider means this run predates provider tracking, and every such
+            # run was necessarily Anthropic -- treat it as "anthropic" for comparison rather than
+            # a literal None, or every pre-existing run would spuriously fail to resume.
+            effective_original_provider = original_provider or "anthropic"
+            if (
+                original_population != population
+                or original_model != llm_provider.model
+                or effective_original_provider != provider
+            ):
                 raise ResumeConfigMismatchError(
                     f"--resume: run {run_id} was started with population={original_population} "
-                    f"model={original_model!r}, but this invocation has population={population} "
-                    f"model={llm_provider.model!r} -- resuming with a different population/model "
-                    "would silently change archive-sampling and per-generation call semantics "
-                    "mid-run. Re-run with the original --population/--model, or start fresh."
+                    f"provider={effective_original_provider!r} model={original_model!r}, but "
+                    f"this invocation has population={population} provider={provider!r} "
+                    f"model={llm_provider.model!r} -- resuming with a different "
+                    "population/provider/model would silently change archive-sampling and "
+                    "per-generation call semantics mid-run. Re-run with the original "
+                    "--population/--provider/--model, or start fresh."
                 )
         if on_progress:
             on_progress(f"Resuming run {run_id} from generation {start_generation}")
@@ -896,6 +907,7 @@ def run_evolution(
             manifest_hash,
             funnel_config_hash,
             selection_config_hash,
+            provider=provider,
         )
 
     with _run_lock(cache_dir, run_id):

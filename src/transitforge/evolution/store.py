@@ -292,6 +292,14 @@ _MIGRATIONS = [
     # ...) that would make prior fitness/threshold values not comparable. See
     # loop.py::_hash_selection_config.
     "ALTER TABLE runs ADD COLUMN selection_config_hash TEXT",
+    # Provider tracking for the multi-LLM-provider A/B path (Anthropic vs. OpenAI, etc.):
+    # previously only `model` was recorded, and while Anthropic/OpenAI model name spaces don't
+    # currently collide, that's not a structural guarantee -- and querying/aggregating "compare
+    # champion outcomes by provider" across runs needed string-matching model names against a
+    # hardcoded provider list rather than a direct column. Pre-existing rows get NULL (all were
+    # Anthropic-only runs, predating this feature). See loop.py's --resume mismatch check, which
+    # now also compares provider, not just model.
+    "ALTER TABLE runs ADD COLUMN provider TEXT",
 ]
 
 
@@ -444,13 +452,14 @@ class EvolutionStore:
         manifest_hash: str | None = None,
         funnel_config_hash: str | None = None,
         selection_config_hash: str | None = None,
+        provider: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO runs "
                 "(run_id, started_at, generations_requested, population, model, dataset_name, seed, "
-                " manifest_hash, funnel_config_hash, selection_config_hash) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " manifest_hash, funnel_config_hash, selection_config_hash, provider) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     started_at,
@@ -462,6 +471,7 @@ class EvolutionStore:
                     manifest_hash,
                     funnel_config_hash,
                     selection_config_hash,
+                    provider,
                 ),
             )
             self._conn.commit()
@@ -996,18 +1006,22 @@ class EvolutionStore:
             "val_raw_rows": last_raw_rows,
         }
 
-    def get_run_config(self, run_id: str) -> tuple[int, str] | None:
-        """(population, model) as recorded for `run_id` at `insert_run` time -- used by
+    def get_run_config(self, run_id: str) -> tuple[int, str, str | None] | None:
+        """(population, model, provider) as recorded for `run_id` at `insert_run` time -- used by
         `run_evolution`'s resume path to reject a `--resume` invocation whose `population`/
-        `model` don't match the original run (silently proceeding would shift archive-sampling
-        and per-generation LLM-call semantics mid-run while this row keeps reporting the
-        ORIGINAL config, since resume never re-calls `insert_run`). Returns `None` if `run_id`
-        doesn't exist."""
+        `model`/`provider` don't match the original run (silently proceeding would shift
+        archive-sampling and per-generation LLM-call semantics mid-run while this row keeps
+        reporting the ORIGINAL config, since resume never re-calls `insert_run`). `provider` is
+        `None` for runs recorded before provider tracking existed -- every such run predates
+        multi-provider support and was necessarily Anthropic, so callers should treat a `None`
+        here as `'anthropic'` for comparison purposes rather than as an automatic mismatch (a
+        literal `None`-vs-`'anthropic'` comparison would otherwise wrongly block `--resume` on
+        every run that predates this feature). Returns `None` if `run_id` doesn't exist."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT population, model FROM runs WHERE run_id = ?", (run_id,)
+                "SELECT population, model, provider FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
-            return (row["population"], row["model"]) if row else None
+            return (row["population"], row["model"], row["provider"]) if row else None
 
     def get_last_completed_generation(
         self, manifest_hash: str, seed: int, funnel_config_hash: str
