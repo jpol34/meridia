@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -410,6 +411,13 @@ class CandidateWorkerPool:
         self._monitor_stop.set()
         if self._monitor_thread is not None:
             self._monitor_thread.join(timeout=1.0)
+
+        # Remove this candidate's scratch dir (candidate.py + any leftover per-item npz files) --
+        # `tempfile.mkdtemp` in `start()` is NOT a context manager, so nothing else cleans this up.
+        # Best-effort: a still-open file handle on Windows (a worker slow to actually exit despite
+        # being killed above) must never fail teardown itself.
+        if self._scratch_dir is not None:
+            shutil.rmtree(self._scratch_dir, ignore_errors=True)
 
 
 class _InlineSandboxPool:
