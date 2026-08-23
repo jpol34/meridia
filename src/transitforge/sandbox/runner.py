@@ -17,6 +17,26 @@ from transitforge.detectors.base import DetectionResult
 
 _DEFAULT_MEMORY_LIMIT_MB = 512.0
 
+# Registry of currently in-flight sandbox subprocess PIDs (2026-08-23, Ctrl-C investigation).
+# Python delivers SIGINT/KeyboardInterrupt to the main thread only; a worker thread blocked in
+# `proc.communicate()` below is otherwise unreachable until its own `timeout_seconds` expires, no
+# matter how many times Ctrl-C is pressed -- the observed "Ctrl-C looks like it worked but the
+# process (and its sandbox children) are still alive" behavior. `evolve`'s CLI installs a real
+# SIGINT handler (cli/main.py) that calls `kill_all_active_sandboxes()` synchronously, unblocking
+# every pending `communicate()` immediately so shutdown is prompt instead of waiting out timeouts.
+_ACTIVE_PIDS: set[int] = set()
+_ACTIVE_PIDS_LOCK = threading.Lock()
+
+
+def kill_all_active_sandboxes() -> None:
+    """Force-kill every sandbox subprocess currently in flight. Best-effort, like
+    `_kill_process_tree`: a PID that already exited is simply skipped."""
+    with _ACTIVE_PIDS_LOCK:
+        pids = list(_ACTIVE_PIDS)
+    for pid in pids:
+        _kill_process_tree(pid)
+
+
 # Hard cap on captured stdout/stderr, applied unconditionally regardless of how much the
 # candidate actually printed -- same "hard cap + truncation flag" shape as
 # sandbox/worker.py's _MAX_METADATA_BYTES (2048), just roomier since this is free-text
@@ -179,6 +199,8 @@ def run_candidate_in_sandbox(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        with _ACTIVE_PIDS_LOCK:
+            _ACTIVE_PIDS.add(proc.pid)
 
         # Sandbox workers run below-normal priority (2026-08-23): with up to 6 of them saturating
         # cores, normal priority made the dev machine sluggish alongside a live run -- the
@@ -229,6 +251,8 @@ def run_candidate_in_sandbox(
         finally:
             stop_event.set()
             watchdog.join(timeout=1.0)
+            with _ACTIVE_PIDS_LOCK:
+                _ACTIVE_PIDS.discard(proc.pid)
 
         elapsed = time_module.perf_counter() - start
         stdout, stdout_truncated = _cap_output(stdout_bytes or b"")
