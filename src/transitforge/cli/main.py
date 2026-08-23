@@ -6,6 +6,7 @@ matplotlib.use("Agg")
 
 import json
 import os
+import signal
 from pathlib import Path
 
 import httpx
@@ -43,9 +44,29 @@ from transitforge.evolution.store import EvolutionStore
 from transitforge.injection.inject import InjectionParams, inject_transit
 from transitforge.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
 from transitforge.preprocessing.clean import clean_light_curve
+from transitforge.sandbox.runner import kill_all_active_sandboxes
 from transitforge.utils.timing import Timer
 
 app = typer.Typer(help="TransitForge: LLM-driven exoplanet transit detector discovery.")
+
+
+def _sigint_handler(signum, frame) -> None:
+    """Ctrl-C (2026-08-23 investigation): `evolve`'s worker threads spend most of their time
+    blocked inside `proc.communicate(timeout=...)` (sandbox/runner.py) -- a native wait that only
+    unblocks when the subprocess exits or its own multi-second/minute timeout expires. Python only
+    delivers SIGINT/KeyboardInterrupt to the MAIN thread, so a plain `except KeyboardInterrupt`
+    does nothing for those blocked workers: the main thread raises promptly, but then hangs
+    waiting for `ThreadPoolExecutor.shutdown(wait=True)` to join threads that won't unblock until
+    their own timeout -- Ctrl-C looks like it did nothing (or takes minutes), and it's easy to
+    conclude the process is dead and start a second one on top of it (exactly what happened this
+    session, landing two `evolve` instances racing the same run/DB).
+
+    Killing every in-flight sandbox subprocess HERE, synchronously, in the handler itself --
+    before letting the default KeyboardInterrupt behavior run -- unblocks every worker thread's
+    `communicate()` immediately, so shutdown/join and the normal lock-release cleanup in
+    `evolution/loop.py::_run_lock` complete right away instead of waiting out timeouts."""
+    kill_all_active_sandboxes()
+    signal.default_int_handler(signum, frame)
 
 
 @app.command()
@@ -347,6 +368,7 @@ def evolve(
             f"model={model} dataset='{manifest.dataset_name}'"
         )
 
+    previous_sigint_handler = signal.signal(signal.SIGINT, _sigint_handler)
     try:
         summary = run_evolution(
             generations,
@@ -368,6 +390,12 @@ def evolve(
         store.close()
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
+    except KeyboardInterrupt:
+        store.close()
+        typer.echo("\nevolve stopped (Ctrl-C)", err=True)
+        raise typer.Exit(code=130) from None
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint_handler)
     store.close()
 
     typer.echo("\nChampion history:")
