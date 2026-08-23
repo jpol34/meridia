@@ -1381,7 +1381,7 @@ def _run_evolution_locked(
             )
             winner_fpr_flagged: tuple[float, float] | None = None
 
-            for r, f, _b, p, adj_rejected in promotable:
+            for r, f, b, p, adj_rejected in promotable:
                 is_winner = winner is not None and r.candidate_id == winner[0].candidate_id
                 candidate_fpr = false_positive_rate(r.stage3_raw_rows)
                 # None-handling: false_positive_rate() returns None when a row set has no control
@@ -1406,7 +1406,7 @@ def _run_evolution_locked(
                     True,
                     adj_rejected,
                     p,
-                    None,
+                    b.n_discordant if b is not None else None,
                     is_winner,
                     p_value_adjusted=p * len(p_values) if p is not None else None,
                     test_kind="paired_bootstrap_holm",

@@ -444,18 +444,21 @@ def test_insert_promotion_attempt_round_trip_including_near_miss(store):
     )
 
     rows = store._conn.execute(
-        "SELECT generation, margin_met, significant, promoted FROM promotion_attempts WHERE run_id = ? ORDER BY generation",
+        "SELECT generation, margin_met, significant, promoted, n_discordant FROM promotion_attempts WHERE run_id = ? ORDER BY generation",
         ("run1",),
     ).fetchall()
     assert rows[0]["margin_met"] == 0
     assert rows[0]["significant"] is None
     assert rows[0]["promoted"] == 0
+    assert rows[0]["n_discordant"] is None
     assert rows[1]["margin_met"] == 1
     assert rows[1]["significant"] == 0
     assert rows[1]["promoted"] == 0
+    assert rows[1]["n_discordant"] == 2
     assert rows[2]["margin_met"] == 1
     assert rows[2]["significant"] == 1
     assert rows[2]["promoted"] == 1
+    assert rows[2]["n_discordant"] == 10
 
 
 def test_insert_promotion_attempt_persists_fpr_regression_fields(store):

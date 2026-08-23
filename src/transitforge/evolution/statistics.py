@@ -56,6 +56,7 @@ class PairedBootstrapResult:
     ci_upper: float
     n_stars: int
     n_resamples: int
+    n_discordant: int  # min(n_le, n_ge) -- the smaller tail count the p-value is built from
 
 
 def paired_bootstrap_delta(
@@ -132,6 +133,7 @@ def paired_bootstrap_delta(
         ci_upper=float(np.percentile(deltas_arr, 100 * (1 - alpha / 2))),
         n_stars=len(shared),
         n_resamples=n_resamples,
+        n_discordant=min(n_le, n_ge),
     )
 
 
