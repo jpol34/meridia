@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import io
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
 
+import pandas as pd
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.panel import Panel
@@ -115,8 +116,7 @@ def _candidate_event_progress(db_path: Path, candidate_id: int) -> tuple[str | N
 def _candidate_recovery_summary(db_path: Path, candidate_ids: list[int]) -> dict[int, dict]:
     """Cumulative (all stages, every evaluation so far) recovery-status counts + score range for
     each given candidate -- a pattern the raw per-evaluation log can't show at a glance without
-    mentally tallying rows (e.g. "every `weak` case not_recovered so far"). Complementary to
-    `_activity_feed`, not a duplicate of it: this is a synthesized rollup, not individual events."""
+    mentally tallying rows (e.g. "every `weak` case not_recovered so far")."""
     if not candidate_ids:
         return {}
     conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
@@ -388,9 +388,7 @@ def _generations_table(
     conflating it with the metric that actually decides promotion (see fitness.py's docstring).
 
     Tail-capped at `_GENERATIONS_LINES_LIMIT` (mirrors `_rejected_candidates_panel`'s existing
-    truncation pattern) so this table's height stays bounded over a long run -- otherwise it grows
-    without limit and the activity feed below it (sized by actually measuring everything above it,
-    see `_measured_line_count`) would keep shrinking to zero rows as the run goes on."""
+    truncation pattern) so this table's height stays bounded over a long run."""
     table = Table(title="Generations (vs. baseline)", expand=True)
     for col in ("gen", "best_candidate", "margin", "p_adj", "promoted", "candidates_tried"):
         table.add_column(col)
@@ -570,7 +568,15 @@ def _update_progress_task(
     stage: str | None,
     completed: int,
     total: int | None,
+    started_at: datetime | None = None,
 ) -> None:
+    """`started_at`, when given, is `candidates.created_at` for `candidate_id` -- a real
+    DB-persisted timestamp. Without it, a freshly `add_task`-ed task defaults its `start_time` to
+    "now" (rich's own `Progress.add_task(start=True)` behavior), so the `TimeElapsedColumn` shown
+    for each slot would read as time-since-this-`watch`-process-first-noticed-the-candidate rather
+    than the candidate's true running time -- the same session-local-timer bug fixed for
+    `gen_elapsed` in `render`, but here it also fires on losing and regaining a slot's task (e.g. a
+    slot briefly reassigned) within a single still-running `watch` process, not just on restart."""
     task = next((t for t in progress.tasks if t.fields["slot"] == slot), None)
     fields = {
         "slot": slot,
@@ -579,79 +585,14 @@ def _update_progress_task(
         "note": "",
     }
     if task is None:
-        progress.add_task("", total=total, completed=completed, **fields)
+        task_id = progress.add_task("", total=total, completed=completed, **fields)
+        if started_at is not None:
+            new_task = next(t for t in progress.tasks if t.id == task_id)
+            new_task.start_time = (
+                progress.get_time() - (datetime.now() - started_at).total_seconds()
+            )
     else:
         progress.update(task.id, total=total, completed=completed, **fields)
-
-
-def _activity_feed(events_df) -> Table:
-    """Chronological per-event log -- the only place showing per-event `tic_id`, so it's what
-    confirms the process is actually alive, complementary to the rolled-up recovery matrix and
-    candidate summary above it. `events_df` is already capped to the caller's dynamic row budget
-    (see `render`'s `console_height` handling), so the feed fills whatever vertical space is
-    actually left instead of a fixed row count."""
-    table = Table(title="Activity feed", expand=True, show_lines=False)
-    for col in ("candidate", "stage", "tic_id", "case", "status", "runtime"):
-        table.add_column(col)
-    rows = events_df
-    if rows.empty:
-        table.add_row("-", "-", "-", "-", "-", "-")
-        return table
-    # Grouped by candidate (most-recently-active candidate's group first, original order preserved
-    # within a group) rather than raw chronological order -- interleaved rows from several
-    # concurrent candidates make it hard to see whether one candidate is struggling across the
-    # board; sort_values is stable, so within-group order is untouched.
-    rows = rows.iloc[::-1]
-    last_seen_order = {cid: i for i, cid in enumerate(rows["candidate_id"])}
-    rows = rows.assign(_group_rank=rows["candidate_id"].map(last_seen_order))
-    rows = rows.sort_values("_group_rank", kind="stable")
-    for _, row in rows.iterrows():
-        status = row["status"]
-        status_style = {
-            "exact": COLOR_CHAMPION,
-            "harmonic": COLOR_ACCENT,
-            "not_recovered": COLOR_NEUTRAL,
-            "crashed": COLOR_WARNING,
-        }.get(status)
-        status_text = f"[{status_style}]{status}[/{status_style}]" if status_style else str(status)
-        table.add_row(
-            str(row["candidate_id"]),
-            str(row["stage"]),
-            str(row["tic_id"]),
-            str(row["case_label"]),
-            status_text,
-            f"{row['elapsed_seconds']:.1f}s" if row["elapsed_seconds"] is not None else "n/a",
-        )
-    return table
-
-
-_ACTIVITY_FEED_FRAME_LINES = 5
-"""The activity feed's OWN fixed rendering overhead, independent of row count: the table's title
-line (rendered separately above the box, not embedded in the border -- see `_side_by_side`'s
-docstring on this rich quirk), top border, header row, header/body separator, and bottom border.
-Unlike the chrome above the feed (measured directly, see `_measured_line_count`), this is safe to
-hardcode: it's fixed by `Table`'s own rendering rules for a given column set, not by how much
-content any panel happens to contain."""
-
-
-def _measured_line_count(renderable, width: int) -> int:
-    """Actual rendered height (in terminal rows) of `renderable` at `width`, by rendering it to a
-    throwaway recording Console and counting output lines -- replaces guessing the combined height
-    of every panel above the activity feed by hand. That guess (a single hardcoded constant) had
-    already drifted stale twice from unrelated changes elsewhere in this file each adding one more
-    conditional line to a panel above the feed, silently causing the feed to over-fetch rows past
-    what the terminal could actually show (the reported cut-off feed and jitter/flicker on it and
-    the recovery matrix -- Rich's in-place `Live` redraw destabilizes once content overflows the
-    terminal by a varying amount frame to frame). Measuring the real render is exact and can't
-    drift the same way; only the feed's OWN fixed frame overhead below is still a hand count, since
-    that part genuinely is fixed by `Table`'s rendering rules rather than by panel content.
-    `file=io.StringIO()` is required, not cosmetic -- `record=True` alone does NOT suppress
-    Console's normal write to its `file` (default `sys.stdout`); without redirecting it, this
-    measurement pass would print the chrome a second time into the real live terminal every
-    single frame."""
-    console = Console(record=True, width=width, height=10_000, file=io.StringIO())
-    console.print(renderable)
-    return len(console.export_text().splitlines())
 
 
 def render(
@@ -662,31 +603,22 @@ def render(
     progress: Progress,
     slot_state: dict[int, int | None],
     max_concurrent_candidates: int,
-    gen_timers: dict[int, float],
-    console_height: int = 50,
-    console_width: int = 200,
 ) -> Group:
-    """Builds one frame of the live view. `progress`/`slot_state`/`gen_timers` are owned by the
-    caller (`run_watch`) and mutated in place across ticks -- see `_build_progress`'s docstring for
-    why `Progress` must never be (re)constructed as its own context manager here. `gen_timers` maps
-    generation number -> the `time.monotonic()` value when this watch process first observed a
-    candidate in flight for it; there's no "generation started" timestamp in the schema, so this is
-    watch-session-local (resets if `watch` itself restarts) rather than the true wall-clock start.
-    `console_height`/`console_width` are the live terminal size (`Console.size`); the activity feed
-    at the bottom sizes its row count to whatever's actually left after everything above it, by
-    RENDERING that chrome and measuring it (see `_measured_line_count` below) rather than guessing
-    a fixed line count -- a prior fixed-constant version of this (`_ESTIMATED_CHROME_LINES`) drifted
-    stale the moment any panel above the feed grew by even one conditional line (confirmed live: the
-    header's "last promotion" line and the generations table's synthesized running-generation row
-    both do this), silently causing the feed to over-fetch rows past what the terminal can show --
-    which is what produced the reported cut-off/truncated feed and the jitter/flicker on it and on
-    the recovery matrix (Rich's in-place `Live` redraw destabilizes once content exceeds the
-    terminal's actual height and that overflow amount varies frame to frame). The measurement
-    alone wasn't sufficient, though: this used to floor the feed's row count at 3, which forced
-    overflow (and the same jitter) on any terminal too short for chrome + a 3-row feed table --
-    common, since chrome alone commonly runs 35-45 lines. Below, a negative/zero row budget now
-    falls back to a single fixed-height notice instead of a truncated table, since a real table
-    can't be rendered smaller than its own frame overhead."""
+    """Builds one frame of the live view. `progress`/`slot_state` are owned by the caller
+    (`run_watch`) and mutated in place across ticks -- see `_build_progress`'s docstring for why
+    `Progress` must never be (re)constructed as its own context manager here. Generation elapsed
+    time is derived from `candidates.created_at` (the earliest in-flight candidate for the running
+    generation), a real DB-persisted wall-clock timestamp -- a prior version tracked this with an
+    in-process `time.monotonic()` dict instead, which reset to 0 every time `watch` itself was
+    restarted, silently understating elapsed time on every restart rather than reflecting the
+    generation's true start.
+
+    No longer renders the per-event "Activity feed" table that used to sit below `chrome`: sizing
+    it to whatever vertical space chrome left over (via a render-and-measure pass) kept producing
+    reported strobing/cut-off on real terminals even after two attempted fixes (see PR #15, #16
+    history), so the section was dropped entirely rather than chased further. The recovery matrix
+    and candidate summary panels above already surface the same underlying data (aggregated) --
+    only the raw per-`tic_id` chronological log is gone."""
     run_summary = queries.load_run_summary(db_path)
     gen_df = queries.load_generation_history(db_path, run_id)
     promo_df = queries.load_promotion_attempts(db_path, run_id)
@@ -701,6 +633,11 @@ def render(
     extra_lines = _sync_progress_slots(
         progress, slot_state, in_flight_ids, max_concurrent_candidates
     )
+    candidate_created_at = (
+        pd.to_datetime(in_flight_df.set_index("id")["created_at"]).to_dict()
+        if not in_flight_df.empty
+        else {}
+    )
 
     for slot in range(max_concurrent_candidates):
         candidate_id = slot_state.get(slot)
@@ -714,21 +651,22 @@ def render(
             total = expected_stage_evaluations(
                 funnel_config, n_dev_stars, n_validation_stars, stage
             )
-        _update_progress_task(progress, slot, candidate_id, stage, completed, total)
+        started_at = candidate_created_at.get(candidate_id)
+        if started_at is not None:
+            started_at = started_at.to_pydatetime()
+        _update_progress_task(progress, slot, candidate_id, stage, completed, total, started_at)
 
     running_generation = None
     running_generation_best = None
+    gen_elapsed_seconds = None
     if not in_flight_df.empty:
         running_generation = int(in_flight_df["generation"].max())
-        gen_timers.setdefault(running_generation, time.monotonic())
+        gen_started_at = pd.to_datetime(in_flight_df["created_at"]).min()
+        gen_elapsed_seconds = (datetime.now() - gen_started_at.to_pydatetime()).total_seconds()
         if run_id is not None:
             running_generation_best = queries.load_running_generation_best(
                 db_path, run_id, running_generation
             )
-
-    gen_elapsed_seconds = None
-    if running_generation is not None:
-        gen_elapsed_seconds = time.monotonic() - gen_timers[running_generation]
 
     live_cost_usd = _live_cost_usd(db_path, run_summary["run_id"]) if run_summary else 0.0
 
@@ -777,25 +715,7 @@ def render(
             title_align="left",
         ),
     )
-    chrome_lines = _measured_line_count(chrome, console_width)
-    max_rows = console_height - chrome_lines - _ACTIVITY_FEED_FRAME_LINES
-    if max_rows < 1:
-        # No room for even a 1-row table (title + borders + header alone cost
-        # `_ACTIVITY_FEED_FRAME_LINES`) -- forcing rows here is what used to guarantee overflow
-        # every frame (Rich's `Live` crops with an ellipsis once content exceeds the terminal,
-        # and the overflow amount shifts frame to frame as chrome content changes size, which is
-        # what produced the reported strobing/cut-off feed). A single fixed-height notice instead
-        # of a truncated table can't overflow the same way and tells the user how to get it back.
-        shortfall = 1 - max_rows
-        row_word = "row" if shortfall == 1 else "rows"
-        notice = (
-            f"[{COLOR_NEUTRAL}]Activity feed hidden -- enlarge the terminal by {shortfall} more "
-            f"{row_word} to show it.[/{COLOR_NEUTRAL}]"
-        )
-        return Group(chrome, notice)
-
-    events_df = queries.load_recent_evaluation_events(db_path, run_id, since_id=0, limit=max_rows)
-    return Group(chrome, _activity_feed(events_df))
+    return Group(chrome)
 
 
 def run_watch(
@@ -812,7 +732,6 @@ def run_watch(
     console = Console()
     progress = _build_progress()
     slot_state: dict[int, int | None] = {}
-    gen_timers: dict[int, float] = {}
 
     try:
         with Live(console=console, refresh_per_second=2) as live:
@@ -825,9 +744,6 @@ def run_watch(
                     progress,
                     slot_state,
                     max_concurrent_candidates,
-                    gen_timers,
-                    console_height=live.console.size.height,
-                    console_width=live.console.size.width,
                 )
                 live.update(group)
                 time.sleep(interval)

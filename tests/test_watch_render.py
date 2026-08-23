@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from rich.console import Console
@@ -69,9 +69,7 @@ def test_render_shows_in_flight_candidate_with_exact_totals(seeded_db):
 
     progress = watch._build_progress()
     slot_state: dict[int, int | None] = {}
-    group = watch.render(
-        db_path, "run1", cache_dir, funnel_config_path, progress, slot_state, 4, gen_timers={}
-    )
+    group = watch.render(db_path, "run1", cache_dir, funnel_config_path, progress, slot_state, 4)
 
     console = Console(record=True, width=200)
     console.print(group)
@@ -90,14 +88,96 @@ def test_render_degrades_to_indeterminate_bar_without_manifest(seeded_db):
     progress = watch._build_progress()
     slot_state: dict[int, int | None] = {}
     # Must not raise even though the dataset manifest doesn't exist.
-    group = watch.render(
-        db_path, "run1", cache_dir, funnel_config_path, progress, slot_state, 4, gen_timers={}
-    )
+    group = watch.render(db_path, "run1", cache_dir, funnel_config_path, progress, slot_state, 4)
 
     console = Console(record=True, width=200)
     console.print(group)
     text = console.export_text()
     assert "stage2" in text
+
+
+def test_gen_elapsed_derived_from_candidate_created_at_not_watch_session(tmp_path):
+    """Regression test: `gen_elapsed` used to come from an in-process `time.monotonic()` dict
+    that reset to 0 every time `watch` itself restarted, silently understating elapsed time. It
+    must instead be derived from `candidates.created_at`, a real DB-persisted timestamp -- so a
+    freshly-constructed `render()` call (i.e. simulating a just-started `watch` process, with no
+    prior in-memory state) still reports elapsed time consistent with a candidate that was
+    actually created an hour ago."""
+    import sqlite3
+
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "watchtest", 42)
+    candidate_id = store.insert_candidate(
+        1, None, "a candidate", "print('x')", "pending", run_id="run1"
+    )
+    store.close()
+
+    an_hour_ago = (datetime.now() - timedelta(hours=1)).isoformat()
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE candidates SET created_at = ? WHERE id = ?", (an_hour_ago, candidate_id))
+    conn.commit()
+    conn.close()
+
+    progress = watch._build_progress()
+    slot_state: dict[int, int | None] = {}
+    group = watch.render(
+        db_path,
+        "run1",
+        tmp_path,
+        tmp_path / "nonexistent.yaml",
+        progress,
+        slot_state,
+        4,
+    )
+
+    console = Console(record=True, width=200)
+    console.print(group)
+    text = console.export_text()
+    assert "gen_elapsed=1:00:" in text
+
+
+def test_slot_time_elapsed_derived_from_candidate_created_at_not_watch_session(tmp_path):
+    """Same bug, different clock: each slot's `TimeElapsedColumn` used to start ticking from
+    whenever `add_task` first ran (rich's own default), i.e. whenever this `watch` process first
+    noticed the candidate -- not the candidate's real start. A freshly-constructed `render()` call
+    (no prior `slot_state`/`progress` history) for a candidate created an hour ago must render that
+    slot's elapsed time as ~1:00:00, not ~0:00:00."""
+    import sqlite3
+
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "watchtest", 42)
+    candidate_id = store.insert_candidate(
+        1, None, "a candidate", "print('x')", "pending", run_id="run1"
+    )
+    store.close()
+
+    an_hour_ago = (datetime.now() - timedelta(hours=1)).isoformat()
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE candidates SET created_at = ? WHERE id = ?", (an_hour_ago, candidate_id))
+    conn.commit()
+    conn.close()
+
+    progress = watch._build_progress()
+    slot_state: dict[int, int | None] = {}
+    group = watch.render(
+        db_path,
+        "run1",
+        tmp_path,
+        tmp_path / "nonexistent.yaml",
+        progress,
+        slot_state,
+        4,
+    )
+
+    console = Console(record=True, width=200)
+    console.print(group)
+    text = console.export_text()
+    slot_0_line = next(line for line in text.splitlines() if "slot 0" in line)
+    assert "1:00:0" in slot_0_line
 
 
 def test_render_handles_no_runs_yet(tmp_path):
@@ -116,7 +196,6 @@ def test_render_handles_no_runs_yet(tmp_path):
         progress,
         slot_state,
         4,
-        gen_timers={},
     )
 
     console = Console(record=True, width=200)
@@ -144,7 +223,6 @@ def test_overflow_line_when_more_in_flight_than_slots(tmp_path):
         progress,
         slot_state,
         2,
-        gen_timers={},
     )
 
     console = Console(record=True, width=200)
@@ -182,7 +260,6 @@ def test_recovery_matrix_shows_case_type_columns_and_counts(tmp_path):
         progress,
         slot_state,
         4,
-        gen_timers={},
     )
 
     console = Console(record=True, width=200)
@@ -192,43 +269,6 @@ def test_recovery_matrix_shows_case_type_columns_and_counts(tmp_path):
     assert "easy" in text
     assert "1/2" in text  # weak: 1 exact out of 2 events
     assert "0/1" in text  # easy: 0 exact out of 1 event
-
-
-def test_activity_feed_row_count_responds_to_console_height(tmp_path):
-    db_path = tmp_path / "evolve.db"
-    store = EvolutionStore(db_path)
-    store.init_schema()
-    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "watchtest", 42)
-    candidate_id = store.insert_candidate(
-        1, None, "a candidate", "print('x')", "pending", run_id="run1"
-    )
-    for i in range(20):
-        store.insert_evaluation_event(
-            "run1", 1, candidate_id, f"dev{i}", "weak", 42, "stage2", "not_recovered", 0.1, 1.0
-        )
-    store.close()
-
-    def _feed_row_count(console_height: int) -> int:
-        progress = watch._build_progress()
-        slot_state: dict[int, int | None] = {}
-        group = watch.render(
-            db_path,
-            "run1",
-            tmp_path,
-            tmp_path / "nonexistent.yaml",
-            progress,
-            slot_state,
-            4,
-            gen_timers={},
-            console_height=console_height,
-        )
-        console = Console(record=True, width=200)
-        console.print(group)
-        return console.export_text().count("dev")
-
-    small = _feed_row_count(40)
-    large = _feed_row_count(60)
-    assert small < large
 
 
 def test_control_case_never_colored_red_in_matrix(tmp_path):
