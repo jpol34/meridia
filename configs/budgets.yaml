@@ -45,10 +45,12 @@ llm_max_output_tokens: 8000
 llm_max_repair_attempts: 2
 # `population` candidates within a generation run concurrently, up to this many at once
 # (generations themselves stay strictly sequential -- generation N+1 depends on generation N's
-# actual promotion decision, so there's no equivalent parallelism there). Sized for an 8-core
-# dev machine with headroom left for MAST network calls and OS overhead; raise/lower to match
-# actual hardware.
-max_concurrent_candidates: 4
+# actual promotion decision, so there's no equivalent parallelism there). Lowered from 4 -- at
+# max_concurrent_evaluations_per_candidate=2 that was up to 8 concurrent sandboxed subprocesses,
+# which was heavy enough to make the dev machine sluggish to work on alongside a live run. 3
+# keeps the OS-process ceiling at 6 (see max_concurrent_evaluations_per_candidate below) in
+# exchange for ~25% lower generation throughput; raise/lower to match actual hardware/usage.
+max_concurrent_candidates: 3
 # Skip re-running the (expensive, minutes-long) funnel on a candidate whose source exactly
 # matches one already tried in this DB -- the LLM has no visibility into anything beyond the
 # last 5 candidates, so nothing else prevents it proposing an exact repeat. Exact-match only,
