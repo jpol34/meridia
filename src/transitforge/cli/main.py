@@ -707,6 +707,10 @@ def analyze_run(
         typer.echo("No runs found in evolve.db", err=True)
         raise typer.Exit(code=1)
 
+    if not budgets_config_path.exists():
+        typer.echo(f"No budgets config found at {budgets_config_path}", err=True)
+        raise typer.Exit(code=1)
+
     budgets = load_budgets(budgets_config_path)
     report = build_run_health_report(
         db_path,

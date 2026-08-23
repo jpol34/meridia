@@ -66,6 +66,19 @@ def load_selection_config(path: Path) -> SelectionConfig:
     return SelectionConfig.model_validate(yaml.safe_load(Path(path).read_text()))
 
 
+def anneal_temperature(config: SelectionConfig, generation: int) -> float:
+    """Softmax temperature at `generation`, linearly annealed from `temperature_initial` to
+    `temperature_min` over `anneal_generations`, then held at the floor. Extracted so both the
+    live sampler and any offline temperature-schedule simulation call the exact same
+    implementation, not two independently-drifting reimplementations."""
+    n = max(1, config.anneal_generations)
+    frac = min(1.0, max(0, generation - 1) / n)
+    return max(
+        config.temperature_min,
+        config.temperature_initial * (1.0 - frac) + config.temperature_min * frac,
+    )
+
+
 def _softmax_probs(fitnesses: np.ndarray, temp: float) -> np.ndarray:
     """softmax(F / T) over cluster fitnesses -- extracted so both the live sampler and any
     offline temperature-schedule simulation call the exact same implementation, not two
@@ -273,12 +286,7 @@ class Archive:
     # ---------------------------------------------------------------- sampling
 
     def temperature(self, generation: int) -> float:
-        cfg = self.config
-        n = max(1, cfg.anneal_generations)
-        frac = min(1.0, max(0, generation - 1) / n)
-        return max(
-            cfg.temperature_min, cfg.temperature_initial * (1.0 - frac) + cfg.temperature_min * frac
-        )
+        return anneal_temperature(self.config, generation)
 
     def sampleable(self) -> list[ArchiveEntry]:
         """Cluster representatives eligible as parents: active + baseline, never reference

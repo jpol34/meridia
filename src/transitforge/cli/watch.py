@@ -290,8 +290,7 @@ def _anomalous_null_status_count(db_path: Path, run_id: str) -> int:
     control-case row)."""
     from transitforge.evolution.run_health import count_anomalous_null_status
 
-    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    conn = queries._connect(db_path)
     try:
         return count_anomalous_null_status(conn, run_id)
     finally:
@@ -312,7 +311,7 @@ def _candidates_dispatched_this_generation(
 ) -> int:
     if generation is None:
         return 0
-    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+    conn = queries._connect(db_path)
     try:
         row = conn.execute(
             "SELECT COUNT(*) FROM candidates WHERE run_id = ? AND generation = ?",
@@ -326,8 +325,7 @@ def _candidates_dispatched_this_generation(
 def _live_truncation_rate(db_path: Path, run_id: str, llm_max_output_tokens: int) -> float:
     from transitforge.evolution.run_health import truncation_rate
 
-    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    conn = queries._connect(db_path)
     try:
         return truncation_rate(conn, run_id, llm_max_output_tokens)
     finally:

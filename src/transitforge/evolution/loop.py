@@ -332,8 +332,8 @@ def _evaluate_one_candidate(
         else None
     )
     budget_summary = (
-        f"${store.total_cost_usd():.4f} spent of ${budgets.max_external_spend_usd:.2f} total; "
-        f"{store.total_llm_calls_this_generation(gen)}/{budgets.max_llm_calls_per_generation} "
+        f"${store.total_cost_usd(run_id=run_id):.4f} spent of ${budgets.max_external_spend_usd:.2f} total; "
+        f"{store.total_llm_calls_this_generation(gen, run_id)}/{budgets.max_llm_calls_per_generation} "
         f"calls used this generation"
     )
     prompt = build_generation_prompt(

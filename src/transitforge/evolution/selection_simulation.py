@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from transitforge.evolution.archive import SelectionConfig, _softmax_probs
+from transitforge.dashboard.queries import _connect
+from transitforge.evolution.archive import SelectionConfig, _softmax_probs, anneal_temperature
 
 # Answers "is the current SelectionConfig too greedy?" cheaply, over historical fitness data
 # already in the `archive` table -- no LLM calls, no sandbox execution, no live run. Grew out of
@@ -18,12 +18,6 @@ from transitforge.evolution.archive import SelectionConfig, _softmax_probs
 # sampled against generation-by-generation. It's a directional check on how concentrated softmax
 # sampling WOULD be under an alternative config given the fitness spread that emerged, not a
 # bit-exact replay of the real run's draws.
-
-
-def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
 
 
 def load_final_archive_fitnesses(db_path: Path, run_id: str) -> np.ndarray:
@@ -69,17 +63,17 @@ def simulate_configs(
 ) -> list[ConfigConcentration]:
     """For each (label, SelectionConfig), compute the softmax(F/T) distribution at the given
     generation's annealed temperature over the SAME fitness values, and report concentration
-    metrics -- calls the exact same `_softmax_probs` the live sampler uses (see
-    test_evolution_archive.py's load-bearing check that both call sites share one
-    implementation)."""
+    metrics -- calls the exact same `anneal_temperature`/`_softmax_probs` the live sampler uses
+    (see test_evolution_archive.py's load-bearing check that both call sites share one
+    implementation).
+
+    Returns [] for an empty archive (e.g. very early in a run, before any cluster is active) --
+    there is nothing to simulate concentration over."""
+    if len(fitnesses) == 0:
+        return []
     results = []
     for label, config in configs:
-        n = max(1, config.anneal_generations)
-        frac = min(1.0, max(0, generation - 1) / n)
-        temp = max(
-            config.temperature_min,
-            config.temperature_initial * (1.0 - frac) + config.temperature_min * frac,
-        )
+        temp = anneal_temperature(config, generation)
         probs = _softmax_probs(fitnesses, temp)
         results.append(
             ConfigConcentration(

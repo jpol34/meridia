@@ -30,6 +30,31 @@ def test_gini_higher_for_concentrated_distribution():
     assert gini(concentrated) > gini(uniform)
 
 
+def test_simulate_configs_returns_empty_for_empty_archive():
+    """Regression test: an empty fitnesses array (e.g. very early in a run before any cluster is
+    active) must not crash -- _softmax_probs' logits.max() has no empty-array guard."""
+    config = SelectionConfig()
+    assert simulate_configs(np.array([]), [("current", config)]) == []
+
+
+def test_simulate_configs_uses_same_temperature_schedule_as_archive(monkeypatch):
+    """Load-bearing check: the simulation must call the exact same `anneal_temperature` the live
+    sampler uses, not an independently-drifting reimplementation."""
+    import transitforge.evolution.selection_simulation as sim_module
+
+    calls = []
+    original = sim_module.anneal_temperature
+
+    def _spy(config, generation):
+        calls.append((config, generation))
+        return original(config, generation)
+
+    monkeypatch.setattr(sim_module, "anneal_temperature", _spy)
+    simulate_configs(np.array([0.5, 0.3]), [("current", SelectionConfig())], generation=5)
+    assert len(calls) == 1
+    assert calls[0][1] == 5
+
+
 def test_simulate_configs_flatter_config_reduces_concentration():
     fitnesses = np.array([0.6, 0.5, 0.4, 0.3])
     greedy = SelectionConfig(temperature_initial=0.10, temperature_min=0.02, anneal_generations=12)

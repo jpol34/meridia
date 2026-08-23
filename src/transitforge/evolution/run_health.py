@@ -6,26 +6,23 @@ from pathlib import Path
 
 import numpy as np
 
-from transitforge.dashboard.queries import load_promotion_attempts
-from transitforge.evolution.store import EvolutionStore
+from transitforge.dashboard.queries import _connect, load_promotion_attempts
 
 # Read-only queries computing deterministic run-health signals from the evolution DB, shared by
 # `transitforge analyze-run` and the `watch` TUI so both report the same numbers from one
 # implementation rather than two independently-drifting reimplementations. Grew out of a 5-agent
 # manual SQL audit of run 7341a59e758b4522878fcc80cf9b0a9d (2026-08-23) -- see RESEARCH_LOG.md --
 # meant to make that same review a one-command, near-zero-cost operation on every future run.
+#
+# `_connect` (read-only sqlite connection) is reused from dashboard/queries.py rather than
+# reimplemented here -- a future change to that connection setup (busy_timeout, an added PRAGMA)
+# only has to happen in one place.
 
 # Hardcoded, documented thresholds -- deliberately not config, since these are review-quality
 # tripwires, not tunable run behavior.
 TRUNCATION_RATE_FLAG = 0.15
 TOP2_PARENT_SHARE_FLAG = 0.40
 DUPLICATE_EVAL_EVENTS_FLAG = 0  # any > 0 flags -- the unique index should make this impossible
-
-
-def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
 
 
 def count_anomalous_null_status(
@@ -69,9 +66,17 @@ def count_duplicate_evaluation_events(conn: sqlite3.Connection, run_id: str) -> 
 
 
 def truncation_rate(conn: sqlite3.Connection, run_id: str, llm_max_output_tokens: int) -> float:
-    """Fraction of this run's llm_calls whose output_tokens hit the configured cap exactly --
+    """Fraction of this run's llm_calls whose output_tokens hit `llm_max_output_tokens` exactly --
     a live/retrospective proxy for truncation-driven repair/retry calls. Public (not
-    module-private) so both `analyze-run` and the `watch` TUI call the same implementation."""
+    module-private) so both `analyze-run` and the `watch` TUI call the same implementation.
+
+    IMPORTANT: `llm_max_output_tokens` is the cap PASSED IN, not the cap that was actually in
+    effect when each historical llm_calls row was written -- `evolve` doesn't persist the cap it
+    ran under per-call. If `configs/budgets.yaml`'s cap has since changed (as it did in the same
+    change that added this function, 8000 -> 12000), calling this with the CURRENT config's cap
+    against an OLDER run understates or hides its true truncation rate. `analyze-run`'s CLI
+    caller always uses the current config by default; pass the historical cap explicitly (as this
+    module's own tests do) to analyze an older run correctly."""
     row = conn.execute(
         "SELECT COUNT(*) AS total, "
         "SUM(CASE WHEN output_tokens >= ? THEN 1 ELSE 0 END) AS truncated "
@@ -147,6 +152,24 @@ class RunHealthReport:
     flags: list[str] = field(default_factory=list)
 
 
+def _total_cost_usd(conn: sqlite3.Connection, run_id: str) -> float:
+    """Same query as EvolutionStore.total_cost_usd(run_id=...) -- deliberately reimplemented
+    against a read-only connection rather than opening a write-capable EvolutionStore, whose
+    __init__ unconditionally runs a WAL truncate-checkpoint on open (see store.py) and would
+    contend with a live `evolve` process's own connection when this runs against its evolve.db,
+    not just a snapshot_once() copy."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    return float(row["total"])
+
+
+def _total_llm_calls(conn: sqlite3.Connection, run_id: str) -> int:
+    row = conn.execute("SELECT COUNT(*) AS n FROM llm_calls WHERE run_id = ?", (run_id,)).fetchone()
+    return int(row["n"])
+
+
 def build_run_health_report(
     db_path: Path,
     run_id: str,
@@ -155,15 +178,10 @@ def build_run_health_report(
 ) -> RunHealthReport:
     """Pure read-only report -- opens its own read-only connection (never EvolutionStore's write
     connection), safe to run against a live-writing `evolve.db` or a `snapshot_once()` copy."""
-    store = EvolutionStore(db_path)
-    try:
-        total_cost_usd = store.total_cost_usd(run_id=run_id)
-        total_llm_calls = store.total_llm_calls(run_id=run_id)
-    finally:
-        store.close()
-
     conn = _connect(db_path)
     try:
+        total_cost_usd = _total_cost_usd(conn, run_id)
+        total_llm_calls = _total_llm_calls(conn, run_id)
         truncation_rate_value = truncation_rate(conn, run_id, llm_max_output_tokens)
         cache_hit_rate = _cache_hit_rate(conn, run_id)
         anomalous_null_status_count = count_anomalous_null_status(conn, run_id)
@@ -230,7 +248,9 @@ def format_report(report: RunHealthReport) -> str:
     lines = [
         f"Run health report: {report.run_id}",
         f"  Total cost: ${report.total_cost_usd:.4f} ({report.total_llm_calls} LLM calls)",
-        f"  Truncation rate: {report.truncation_rate:.1%}",
+        f"  Truncation rate: {report.truncation_rate:.1%} "
+        "(against the currently-configured cap -- pass the historical cap explicitly for an "
+        "older run if llm_max_output_tokens has since changed)",
         "  Cache hit rate: "
         + (f"{report.cache_hit_rate:.1%}" if report.cache_hit_rate is not None else "n/a"),
         f"  Anomalous NULL-status rows: {report.anomalous_null_status_count}",
