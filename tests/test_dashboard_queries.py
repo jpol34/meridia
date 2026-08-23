@@ -180,6 +180,51 @@ def test_load_promotion_attempts(db_path):
     assert bool(df.iloc[0]["significant"]) is True
 
 
+def test_load_running_generation_best_includes_score_rejected_candidate(db_path):
+    """Regression: `db_path`'s fixture candidate 2 is `rejected_at_stage2` with a real
+    recall_score of 0.3 (score-rejected, never reached a promotion attempt) -- a status filter
+    that only matched a full stage3 pass used to silently exclude it. See
+    load_running_generation_best's docstring for the full explanation."""
+    result = queries.load_running_generation_best(db_path, "run1", 2)
+    assert result is not None
+    candidate_id, recall = result
+    assert recall == pytest.approx(0.3)
+
+
+def test_load_running_generation_best_none_for_generation_with_no_metrics(db_path):
+    assert queries.load_running_generation_best(db_path, "run1", 99) is None
+
+
+def test_load_running_generation_best_ignores_none_score_terminal_marker_row(tmp_path):
+    """A candidate that scores normally at stage2 then crashes at stage3 gets a second, None-score
+    "terminal marker" candidate_metrics row inserted after its real one (evolution/loop.py's
+    per-candidate finalization). MAX() must still surface the real stage2 score, not the later
+    None -- a naive "latest row by id" read would have picked up the marker instead."""
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "claude-sonnet-5", "smoke", 42)
+    candidate_id = store.insert_candidate(
+        1, None, "idea", "code", "rejected_at_stage3", run_id="run1"
+    )
+    store.insert_metrics(candidate_id, "stage2", {"case": "weak"}, 0.55, 5.0, 9)
+    store.insert_metrics(candidate_id, "stage3", None, None, 1.0, 0, error="crashed")
+    store.close()
+
+    result = queries.load_running_generation_best(db_path, "run1", 1)
+    assert result is not None
+    assert result[0] == candidate_id
+    assert result[1] == pytest.approx(0.55)
+
+
+def test_load_best_finished_candidate_by_generation(db_path):
+    best = queries.load_best_finished_candidate_by_generation(db_path, "run1")
+    # Generation 1's candidate has both a stage2 (0.6) and stage3 (0.75) score -- MAX picks 0.75.
+    assert best[1][1] == pytest.approx(0.75)
+    # Generation 2's candidate was score-rejected at stage2 (0.3) with no promotion attempt.
+    assert best[2][1] == pytest.approx(0.3)
+
+
 def test_load_candidates_scoped_to_latest_run_not_mixed_with_earlier_runs(db_path):
     store = EvolutionStore(db_path)
     store.insert_run("run2", "2026-01-02T00:00:00", 1, 1, "claude-sonnet-5", "smoke", 43)

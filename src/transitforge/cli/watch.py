@@ -9,8 +9,17 @@ import pandas as pd
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.panel import Panel
-from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    ProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from rich.table import Table
+from rich.text import Text
 
 from transitforge.dashboard import queries
 from transitforge.dashboard.data_sources import resolve_db_path, resolve_manifest_path
@@ -31,6 +40,7 @@ COLOR_ACCENT = "#1565C0"  # blue -- headers, secondary emphasis
 
 _N_INJECTED_CASES = sum(1 for c in DEFAULT_CASES if c.rp_rs is not None)
 _CASE_LABEL_ORDER = [c.label for c in DEFAULT_CASES]
+_STAGE_COLUMN_WIDTH = len("starting...")
 
 
 def _side_by_side(
@@ -89,6 +99,21 @@ def _resolve_totals(
     n_dev_stars = len(manifest.stars_in_split(SplitName.DEV))
     n_validation_stars = len(manifest.stars_in_split(SplitName.VALIDATION))
     return n_dev_stars, n_validation_stars, funnel_config
+
+
+def _totals_unresolved_reason(dataset_name: str, cache_dir: Path, funnel_config_path: Path) -> str:
+    """Only called when `_resolve_totals` returned None -- re-checks the same two inputs to name
+    which one actually failed, since `_resolve_totals` collapses manifest-missing/funnel-config-
+    missing/parse-error into a single None for its callers."""
+    manifest_path = resolve_manifest_path(dataset_name, cache_dir)
+    missing = []
+    if not manifest_path.exists():
+        missing.append(f"dataset manifest ({manifest_path})")
+    if not Path(funnel_config_path).exists():
+        missing.append(f"--funnel-config ({funnel_config_path})")
+    if missing:
+        return "not found: " + ", ".join(missing)
+    return "failed to parse dataset manifest or funnel config"
 
 
 def _candidate_event_progress(db_path: Path, candidate_id: int) -> tuple[str | None, int]:
@@ -381,6 +406,7 @@ def _header_panel(
     candidates_dispatched_this_generation: int | None = None,
     truncation_rate: float | None = None,
     near_budget_warnings: list[str] | None = None,
+    totals_unresolved_reason: str | None = None,
 ) -> Panel:
     if run_summary is None:
         body = "No `evolve` runs recorded yet in this database."
@@ -401,6 +427,8 @@ def _header_panel(
             # orphans" resume behavior), it just can't all run at once against a fixed
             # max_concurrent_candidates thread pool.
             body += f"  candidates: {n_running} running, {n_queued} queued"
+        if totals_unresolved_reason is not None:
+            body += f"\n[dim]stage totals: unresolved -- {totals_unresolved_reason}[/dim]"
         baseline_rows = gen_df[gen_df["generation"] == 0] if not gen_df.empty else gen_df
         if not baseline_rows.empty:
             baseline = baseline_rows.iloc[0]
@@ -477,11 +505,27 @@ def _best_promotion_attempt_by_generation(promo_df) -> dict:
     return best
 
 
+def _relative_to_baseline_color(value: float | None, baseline: float | None) -> str | None:
+    """`COLOR_CHAMPION` (green) if `value > baseline`, `COLOR_WARNING` (red) if not, `None` (no
+    color) if either is unknown. Deliberately takes an explicit `baseline` per call site rather
+    than a single shared baseline -- a promotion-attempt row's `margin` is an F(q)-fitness delta
+    vs. that generation's champion (compare against 0.0), while a fallback row's raw
+    `recall_score` is comparable to the raw BLS baseline recall (compare against
+    `baseline_recall`) -- two different units, never the same threshold."""
+    if value is None or baseline is None:
+        return None
+    return COLOR_CHAMPION if value > baseline else COLOR_WARNING
+
+
 _GENERATIONS_LINES_LIMIT = 12
 
 
 def _generations_table(
-    gen_df, promo_df, running_generation: int | None, running_generation_best=None
+    gen_df,
+    promo_df,
+    running_generation: int | None,
+    running_generation_best=None,
+    best_finished_by_generation: dict[int, tuple[int, float]] | None = None,
 ) -> Table:
     """`running_generation`, when given, is the generation currently being worked on (per
     in-flight candidates). Its `generations` row is only written once the WHOLE population has
@@ -495,6 +539,13 @@ def _generations_table(
     `insert_generation` timing), so it isn't available yet either; labeled "recall" to avoid
     conflating it with the metric that actually decides promotion (see fitness.py's docstring).
 
+    `best_finished_by_generation` (from `queries.load_best_finished_candidate_by_generation`) is
+    the same kind of fallback as `running_generation_best`, but for CLOSED-OUT generations: a
+    generation whose candidates were all rejected before reaching a `promotion_attempts` row
+    (e.g. every candidate crashed, or was score-rejected at stage2) otherwise has no
+    `best_by_gen` entry and previously rendered a bare "-"/"n/a" even when real recall data
+    existed for that generation.
+
     Tail-capped at `_GENERATIONS_LINES_LIMIT` (mirrors `_rejected_candidates_panel`'s existing
     truncation pattern) so this table's height stays bounded over a long run."""
     table = Table(title="Generations (vs. baseline)", expand=True)
@@ -505,9 +556,17 @@ def _generations_table(
     if body_rows.empty and running_generation is None:
         table.add_row("-", "-", "-", "-", "-", "-")
         return table
+    # Same raw recall_score baseline `_header_panel` shows in its own "baseline" line
+    # (watch.py's header-panel body construction) -- recomputed here deliberately rather than
+    # threaded through as a new param, since this function otherwise only takes dataframes/dicts.
+    baseline_rows = gen_df[gen_df["generation"] == 0] if not gen_df.empty else gen_df
+    baseline_recall = None
+    if not baseline_rows.empty and baseline_rows.iloc[0]["champion_recall_score"] is not None:
+        baseline_recall = float(baseline_rows.iloc[0]["champion_recall_score"])
     n_omitted = max(0, len(body_rows) - _GENERATIONS_LINES_LIMIT)
     body_rows = body_rows.tail(_GENERATIONS_LINES_LIMIT)
     best_by_gen = _best_promotion_attempt_by_generation(promo_df)
+    best_finished_by_generation = best_finished_by_generation or {}
     if n_omitted:
         table.add_row(f"[dim]...and {n_omitted} earlier[/dim]", "", "", "", "", "")
     for _, row in body_rows.iterrows():
@@ -515,12 +574,24 @@ def _generations_table(
         is_running = gen == running_generation
         best = best_by_gen.get(gen)
         if best is None:
-            best_candidate = "-"
+            fallback = best_finished_by_generation.get(gen)
+            if fallback is not None:
+                cand_id, recall = fallback
+                color = _relative_to_baseline_color(recall, baseline_recall)
+                best_candidate = (
+                    f"[{color}]{cand_id}[/{color}] [dim](recall={recall:.3f})[/dim]"
+                    if color
+                    else f"{cand_id} [dim](recall={recall:.3f})[/dim]"
+                )
+            else:
+                best_candidate = "-"
             margin_text = "[dim]running[/dim]" if is_running else "n/a"
             p_text = "[dim]running[/dim]" if is_running else "n/a"
         else:
-            best_candidate = str(int(best["candidate_id"]))
             margin = best["margin"]
+            color = _relative_to_baseline_color(margin, 0.0) if margin is not None else None
+            cand_text = str(int(best["candidate_id"]))
+            best_candidate = f"[{color}]{cand_text}[/{color}]" if color else cand_text
             margin_text = f"{margin:+.3f}" if margin is not None else "n/a"
             p_value = (
                 best["p_value_adjusted"]
@@ -543,7 +614,9 @@ def _generations_table(
     if running_generation is not None and running_generation not in closed_out_gens:
         if running_generation_best is not None:
             cand_id, recall = running_generation_best
-            best_candidate = f"{cand_id} [dim](recall={recall:.3f})[/dim]"
+            color = _relative_to_baseline_color(recall, baseline_recall)
+            cand_text = f"[{color}]{cand_id}[/{color}]" if color else str(cand_id)
+            best_candidate = f"{cand_text} [dim](recall={recall:.3f})[/dim]"
         else:
             best_candidate = "[dim]none finished yet[/dim]"
         table.add_row(
@@ -601,13 +674,47 @@ def _rejected_candidates_panel(rejected_df) -> Panel:
     return Panel(body, title="Rejected candidates", border_style=COLOR_WARNING, title_align="left")
 
 
+class _BlankWhenIdle(ProgressColumn):
+    """Delegates to `inner` for an active slot, renders nothing for an idle one (candidate_id is
+    None/"-") -- keeps `_build_progress`'s single shared-columns Progress instance (required, see
+    its own docstring on why Progress can't be reconstructed per-task) while giving idle rows a
+    plain "slot N  idle" line instead of a pulsing 0/? bar + ticking clock that reads as stuck."""
+
+    def __init__(self, inner: ProgressColumn) -> None:
+        super().__init__()
+        self.inner = inner
+
+    def render(self, task):
+        if task.fields.get("candidate_id") in (None, "-"):
+            return Text("")
+        return self.inner.render(task)
+
+
+class _PaceColumn(ProgressColumn):
+    """Evals/sec for a slot's current stage, from Progress's own per-task speed tracking
+    (`task.speed`) rather than a hand-rolled completed/elapsed formula -- avoids conflating the
+    current-stage `completed` count (from `_candidate_event_progress`, scoped to whichever stage
+    is currently running) with the candidate's whole-lifetime start time (`candidates.created_at`,
+    fed into `task.start_time`). Note: a stage transition resets `completed` toward 0, which skews
+    `task.speed` for up to its internal ~30s sampling window before self-correcting -- a brief,
+    self-healing wobble, not a bug to chase further."""
+
+    def render(self, task):
+        if task.speed is None:
+            return Text("")
+        return Text(f"{task.speed:.1f}/s", style="dim")
+
+
 def _build_progress() -> Progress:
     """Constructs a `Progress` instance whose only ever mutated via `add_task`/`update`/
     `remove_task` -- NEVER run as its own context manager (`with Progress() as progress:`) or via
     `.start()`/`.stop()`. Doing either would spin up Progress's own internal `Live` + refresh
     thread, which raises `rich.errors.LiveError: Only one live display may be active at once` the
     instant the caller's outer `Live` (driving the whole rendered `Group`) is also running. The
-    single outer `Live` owns all rendering; this object is just a renderable it composes."""
+    single outer `Live` owns all rendering; this object is just a renderable it composes.
+
+    Several columns are wrapped in `_BlankWhenIdle` so an idle slot renders a plain "slot N  idle"
+    line instead of a pulsing indeterminate bar + ticking clock that reads as a stuck candidate."""
     return Progress(
         TextColumn("[bold]slot {task.fields[slot]}[/bold] cand={task.fields[candidate_id]}"),
         TextColumn("{task.fields[stage]}"),
@@ -616,10 +723,15 @@ def _build_progress() -> Progress:
         # complete_style/finished_style overridden too: rich's own defaults are a reddish magenta
         # for "in progress" and green for "finished", which reads as every running candidate being
         # in an error state. Neutral blue in-progress, green only once a stage actually completes.
-        BarColumn(pulse_style="grey37", complete_style=COLOR_ACCENT, finished_style=COLOR_CHAMPION),
-        MofNCompleteColumn(),
-        TimeElapsedColumn(),
-        TextColumn("{task.fields[note]}"),
+        _BlankWhenIdle(
+            BarColumn(
+                pulse_style="grey37", complete_style=COLOR_ACCENT, finished_style=COLOR_CHAMPION
+            )
+        ),
+        _BlankWhenIdle(MofNCompleteColumn()),
+        _BlankWhenIdle(TimeElapsedColumn()),
+        _BlankWhenIdle(TimeRemainingColumn()),
+        _BlankWhenIdle(_PaceColumn()),
     )
 
 
@@ -688,11 +800,14 @@ def _update_progress_task(
     `gen_elapsed` in `render`, but here it also fires on losing and regaining a slot's task (e.g. a
     slot briefly reassigned) within a single still-running `watch` process, not just on restart."""
     task = next((t for t in progress.tasks if t.fields["slot"] == slot), None)
+    stage_text = stage or ("idle" if candidate_id is None else "starting...")
     fields = {
         "slot": slot,
         "candidate_id": candidate_id if candidate_id is not None else "-",
-        "stage": stage or ("idle" if candidate_id is None else "starting..."),
-        "note": "",
+        # Left-justified to the longest real value ("starting...", 11 chars) so the bar's start
+        # position doesn't shift as Rich recalculates column width tick-to-tick while a slot
+        # cycles through "idle" -> "starting..." -> "stage1"/"stage2"/"stage3".
+        "stage": stage_text.ljust(_STAGE_COLUMN_WIDTH),
     }
     if task is None:
         task_id = progress.add_task("", total=total, completed=completed, **fields)
@@ -738,8 +853,13 @@ def render(
     rejected_df = queries.load_rejected_candidates(db_path, run_id)
 
     totals = None
+    totals_unresolved_reason = None
     if run_summary is not None:
         totals = _resolve_totals(run_summary["dataset_name"], cache_dir, funnel_config_path)
+        if totals is None:
+            totals_unresolved_reason = _totals_unresolved_reason(
+                run_summary["dataset_name"], cache_dir, funnel_config_path
+            )
 
     in_flight_ids = [int(i) for i in in_flight_df["id"]] if not in_flight_df.empty else []
     extra_lines = _sync_progress_slots(
@@ -789,8 +909,12 @@ def render(
     candidates_dispatched_this_generation = None
     truncation_rate_value = None
     near_budget_warnings: list[str] = []
+    best_finished_by_generation: dict[int, tuple[int, float]] = {}
     if run_summary is not None:
         resolved_run_id = run_summary["run_id"]
+        best_finished_by_generation = queries.load_best_finished_candidate_by_generation(
+            db_path, resolved_run_id
+        )
         anomalous_null_status_count = _anomalous_null_status_count(db_path, resolved_run_id)
         if llm_max_output_tokens is not None:
             truncation_rate_value = _live_truncation_rate(
@@ -837,11 +961,18 @@ def render(
                 candidates_dispatched_this_generation,
                 truncation_rate_value,
                 near_budget_warnings,
+                totals_unresolved_reason,
             ),
             _rejected_candidates_panel(rejected_df),
             ratios=(1, 1),
         ),
-        _generations_table(gen_df, promo_df, running_generation, running_generation_best),
+        _generations_table(
+            gen_df,
+            promo_df,
+            running_generation,
+            running_generation_best,
+            best_finished_by_generation,
+        ),
         _side_by_side(
             Panel(
                 live_panel_body,

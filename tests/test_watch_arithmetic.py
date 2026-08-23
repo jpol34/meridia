@@ -11,6 +11,7 @@ from transitforge.cli.watch import (
     _live_truncation_rate,
     _near_budget_slot_warnings,
     _promotion_attempts_this_generation,
+    _totals_unresolved_reason,
     expected_stage_evaluations,
 )
 from transitforge.evolution.funnel import FunnelConfig
@@ -36,6 +37,29 @@ def test_stage2_uses_all_dev_stars():
         expected_stage_evaluations(config, n_dev_stars=20, n_validation_stars=10, stage="stage2")
         == 60
     )
+
+
+def test_totals_unresolved_reason_names_missing_manifest(tmp_path):
+    funnel_config_path = tmp_path / "funnel.yaml"
+    funnel_config_path.write_text("stage1_n_dev_stars: 3\n")
+    reason = _totals_unresolved_reason("watchtest", tmp_path, funnel_config_path)
+    assert "dataset manifest" in reason
+    assert "--funnel-config" not in reason
+
+
+def test_totals_unresolved_reason_names_missing_funnel_config(tmp_path):
+    manifest_path = tmp_path / "datasets" / "watchtest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text("{}")
+    reason = _totals_unresolved_reason("watchtest", tmp_path, tmp_path / "nonexistent_funnel.yaml")
+    assert "--funnel-config" in reason
+    assert "dataset manifest" not in reason
+
+
+def test_totals_unresolved_reason_names_both_missing(tmp_path):
+    reason = _totals_unresolved_reason("watchtest", tmp_path, tmp_path / "nonexistent_funnel.yaml")
+    assert "dataset manifest" in reason
+    assert "--funnel-config" in reason
 
 
 def test_stage2_includes_control_when_not_skipped():
