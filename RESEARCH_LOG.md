@@ -1151,3 +1151,88 @@ generation 3 of 5) was killed partway through this session's debugging and has N
 as of this entry -- see `HANDOFF.md` for exact resume instructions. Generation 3 still shows 12
 `pending` candidates (the original 8 orphans + 4 fresh) untouched since the kill; per the
 per-evaluation resume fix, none of that work is lost.
+
+## 2026-08-23 — Sandbox concurrency arc, plus a real live stall traced to SQLite WAL bloat (not the funnel logic)
+
+**Concurrency arc (PRs #21/#25/#23/#24, adversarially plan-reviewed before building).** Goal:
+eliminate CPU oversubscription in the sandbox pipeline so concurrency can scale toward the
+planned 500-star run. #21 caps BLAS/OpenMP threads to 1 per sandbox subprocess
+(`sandbox/runner.py::_minimal_env`) -- hardcoded, not configurable, since the concurrency model
+is "one single-threaded process per eval slot." #25 (replacing #22, auto-closed by GitHub when
+its stacked base branch was deleted on merge -- lesson: don't `--delete-branch` a PR another open
+PR bases off of) runs sandbox workers at below-normal OS priority, winning back the
+machine-usability that forced `max_concurrent_candidates` down 4->3 on 2026-08-22. #23 replaces
+`_PreparedStarCache`'s single global lock with per-key locking -- unrelated stars no longer
+serialize behind one lock, 500-star readiness. #24 adds
+`scripts/benchmark_eval_throughput.py`, an LLM-free/network-free throughput instrument (cheap /
+heavy-bls / heavy-blas probes). Config-only follow-up raised `max_concurrent_candidates` 3->4 (8
+slots = 4 physical cores + HT siblings on the dev box).
+
+Key measured finding that changed the plan mid-build: live per-thread sampling of the
+then-running process found each sandbox worker busy on exactly 1 of ~21 threads (the other 20 an
+idle OpenBLAS pool) -- the oversubscription this arc set out to fix was latent, not active, for
+current BLS-style candidates. The plan's core-pinning allocator was deliberately NOT built as a
+result (design kept in the plan file, `~/.claude/plans/memoized-greeting-bear.md`, for if data
+ever justifies it); the priority-class change alone delivered the actual observed benefit. Full
+suite: 281 passed on the merged tree; a trimmed post-merge benchmark (3x2 concurrency, all three
+probes) passed every gate (heavy-bls p99 7.3s vs the 20s timeout, heavy-blas max 1.74s
+single-threaded, recall bit-identical across concurrent candidates).
+
+**A real, reproducible live stall followed -- traced to something entirely different from the
+concurrency work above.** Restarting run `7341a59e758b4522878fcc80cf9b0a9d` (stuck at generation
+3, candidates 72/73) froze identically three separate times, including on fresh restarts within
+a minute -- ruling out a slow multi-hour accumulation. Two independent offline reproductions of
+the exact funnel/locking logic, using the real candidate sources and real remaining work items
+(one with only a local in-memory event callback, one with real `EvolutionStore.insert_evaluation_event`
+writes plus a concurrent reader thread mirroring `watch`), both ran clean for 100+ seconds and
+dozens of events with zero deadlock -- the funnel/per-key-locking logic itself was exonerated.
+
+First real anomaly found: every single sandbox invocation on this machine spawns as a
+parent+child OS process pair with an identical command line (confirmed independent of this
+codebase -- `worker.py` never calls `Popen`/`exec`/`fork`). Deliberately timing out an
+infinite-loop candidate showed `run_candidate_in_sandbox` returning correctly while a *new*
+`sandbox.worker` process kept reappearing once per second for 12+ seconds after, then stopping on
+its own -- a kill/respawn/observe/give-up cycle consistent with antivirus behavioral monitoring
+(confirmed active: Windows Defender real-time protection, no prior exclusions). Fixed two ways:
+(1) a targeted Defender process exclusion for the venv's `python.exe` plus path exclusions for
+`.venv`/`.cache` (admin action, done, permanent); (2) PR #26, `_kill_process_tree()` walks
+`psutil`'s `children(recursive=True)` and kills every descendant on timeout/memory-limit, not
+just the direct child `subprocess.Popen` tracks -- verified against a real 3-level process tree.
+Also gave the sandbox a dedicated `<cache_dir>/sandbox_tmp` scratch directory instead of the OS
+temp root, so the exclusion can stay scoped tight; lazily created (only when actually used) so
+the many tests that mock `run_candidate_in_sandbox` never see a stray directory appear. Full
+suite: 284 passed (one CI-only failure fixed along the way -- a killed grandchild briefly shows
+as a zombie on Linux rather than vanishing instantly, harmless but needed accounting for in the
+test's liveness check).
+
+**Restarting again with both fixes live reproduced the identical freeze a third time** --
+disproving the process-doubling/Defender theory as the actual blocker for these two candidates
+specifically (real fix, real problem, just not this one). Direct live diagnosis this time:
+sandbox workers were confirmed cycling every ~4-5s, comfortably inside the 20s timeout (dispatch
+and compute demonstrably healthy) while a live poll of `evaluation_events` showed **zero new rows
+landing anywhere in the table** for 70+ seconds straight -- not scoped to candidates 72/73, the
+whole table. `PRAGMA integrity_check` passed clean (no corruption). A `wal_checkpoint` attempt
+against the live process's own connection failed with `disk I/O error` (Windows' signature for
+file-lock contention); the identical checkpoint against a fresh connection, opened immediately
+after killing that process, succeeded instantly and truncated the WAL to zero. Root cause: the
+only way `evolve` has ever been stopped this session is a hard kill (`Stop-Process -Force` /
+`TerminateProcess`) -- unlike a signal, this gives zero chance for any in-process cleanup to run,
+so WAL mode never gets to checkpoint on exit. Several such kills across one session compounded a
+bloated, never-checkpointed WAL until the live writer connection could no longer commit.
+
+Fixed self-healingly rather than just once (PR #28): `EvolutionStore.__init__` now runs `PRAGMA
+wal_checkpoint(TRUNCATE)` right after enabling WAL mode, plus `busy_timeout=30000`. Checkpointing
+merges committed data, it never discards it, so this is a safe near-instant no-op on an already
+-healthy WAL -- every future restart converges to a known-clean state regardless of how the
+previous instance died, without needing a graceful-shutdown handler (which could not have helped
+here anyway, since `TerminateProcess` is uncatchable). Deliberately not wrapped in try/except: a
+genuine failure now surfaces immediately and legibly at startup instead of as a silent
+multi-hour in-flight hang. New tests simulate the exact hard-kill scenario (open, write, commit,
+never close) and confirm a fresh open both truncates the leftover WAL and preserves the prior
+instance's data. Full suite: 286 passed.
+
+**Honest note on live-run state:** run `7341a59e758b4522878fcc80cf9b0a9d` was killed a final time
+after this fix landed and had not been restarted as of this entry -- HANDOFF.md has exact resume
+instructions. The three stalls this session cost real wall-clock time to diagnose but zero
+evaluation work, thanks to the existing per-evaluation idempotent resume (2026-08-23 entry
+above) -- every restart picked candidates 72/73 up exactly where they left off.
