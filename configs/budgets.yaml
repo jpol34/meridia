@@ -45,12 +45,18 @@ llm_max_output_tokens: 8000
 llm_max_repair_attempts: 2
 # `population` candidates within a generation run concurrently, up to this many at once
 # (generations themselves stay strictly sequential -- generation N+1 depends on generation N's
-# actual promotion decision, so there's no equivalent parallelism there). Lowered from 4 -- at
-# max_concurrent_evaluations_per_candidate=2 that was up to 8 concurrent sandboxed subprocesses,
-# which was heavy enough to make the dev machine sluggish to work on alongside a live run. 3
-# keeps the OS-process ceiling at 6 (see max_concurrent_evaluations_per_candidate below) in
-# exchange for ~25% lower generation throughput; raise/lower to match actual hardware/usage.
-max_concurrent_candidates: 3
+# actual promotion decision, so there's no equivalent parallelism there). Lowered 4 -> 3 on
+# 2026-08-22: at max_concurrent_evaluations_per_candidate=2 that was up to 8 concurrent
+# sandboxed subprocesses at normal OS priority, heavy enough to make the dev machine sluggish
+# to work on alongside a live run -- a ~25% throughput sacrifice purely for usability.
+# Raised back 3 -> 4 on 2026-08-23 after PRs #21/#25 changed what a slot costs: every sandbox
+# worker is now provably single-threaded (BLAS/OpenMP capped to 1, sandbox/runner.py) and runs
+# at below-normal OS priority, so foreground work outranks the fleet and the sluggishness that
+# forced the lowering is gone. 8 slots = the 4 physical cores of this box doubled onto their
+# hyperthread siblings; also population=4 caps the useful value of this dial anyway. A
+# data-driven revisit of BOTH dials (scripts/benchmark_eval_throughput.py, per the reviewed
+# concurrency plan) is still owed before the rented-CPU/500-star run.
+max_concurrent_candidates: 4
 # Skip re-running the (expensive, minutes-long) funnel on a candidate whose source exactly
 # matches one already tried in this DB -- the LLM has no visibility into anything beyond the
 # last 5 candidates, so nothing else prevents it proposing an exact repeat. Exact-match only,
