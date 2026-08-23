@@ -136,6 +136,23 @@ def run_candidate_in_sandbox(
             stderr=subprocess.PIPE,
         )
 
+        # Sandbox workers run below-normal priority (2026-08-23): with up to 6 of them saturating
+        # cores, normal priority made the dev machine sluggish alongside a live run -- the
+        # documented reason max_concurrent_candidates was lowered 4 -> 3 in budgets.yaml. Letting
+        # the OS deprioritize them keeps the machine usable instead of paying for it in
+        # throughput. Best-effort: a worker that crashed at startup is already gone (NoSuchProcess)
+        # and a refused call must never fail the evaluation itself. BELOW_NORMAL_PRIORITY_CLASS
+        # exists only on Windows; POSIX (the eventual rented-CPU 500-star environment) uses the
+        # roughly equivalent niceness 5.
+        try:
+            psutil.Process(proc.pid).nice(
+                psutil.BELOW_NORMAL_PRIORITY_CLASS
+                if hasattr(psutil, "BELOW_NORMAL_PRIORITY_CLASS")
+                else 5
+            )
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            pass
+
         memory_killed = False
         stop_event = threading.Event()
 
