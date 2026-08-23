@@ -354,31 +354,15 @@ class EvolutionStore:
     # never gets far from empty, cheap enough (PASSIVE, on an already-small WAL) to not matter.
     _CHECKPOINT_EVERY_N_WRITES = 50
 
+    # See `_reopen_connection_locked`'s docstring: how long a single write is allowed to block
+    # before this store gives up on the current connection and opens a fresh one.
+    _WRITE_TIMEOUT_SECONDS = 15.0
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        # busy_timeout before the checkpoint below, so the checkpoint itself gets the same
-        # retry-instead-of-immediate-fail behavior against any transient contention.
-        self._conn.execute("PRAGMA busy_timeout = 30000")
-        # Self-healing startup checkpoint (2026-08-23): the only way to stop `evolve` today is a
-        # hard kill (Windows TerminateProcess via Stop-Process -Force or equivalent) -- that gives
-        # zero chance for any in-process cleanup to run; no signal handler can intercept it, so a
-        # graceful-shutdown handler would not have prevented what this fixes. Live investigation
-        # traced a stalled `evolve --resume` to exactly this: several ungraceful kills across one
-        # session left the WAL bloated and never checkpointed, and the live writer connection
-        # could no longer commit (a checkpoint attempt against it failed with "disk I/O error" --
-        # Windows' signature for file-lock contention -- while a fresh connection opened right
-        # after killing that process succeeded instantly and truncated cleanly). TRUNCATE mode
-        # merges the WAL back into the main file and shrinks it to empty on every open, regardless
-        # of how the previous instance of this process died -- every restart now converges to a
-        # known-clean state instead of compounding whatever the last one left behind. Deliberately
-        # NOT wrapped in try/except: this is meant to turn what was previously a silent multi-hour
-        # in-flight hang into, worst case, an immediate and legible startup failure instead.
-        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self._lock = threading.Lock()
+        self._conn = self._open_connection()
         # Periodic in-run checkpoint (2026-08-23, part 2 of the WAL investigation): the startup
         # TRUNCATE above only ever runs once, at process open -- it cleans up whatever a PRIOR
         # instance left behind, but does nothing for a long-lived `evolve` process's own WAL,
@@ -398,6 +382,94 @@ class EvolutionStore:
         # same as the readers already routinely opened/closed by dashboard/queries.py) and returns,
         # so this can't reintroduce the kind of indefinite hang it exists to prevent.
         self._writes_since_checkpoint = 0
+
+    def _open_connection(self) -> sqlite3.Connection:
+        """Open (or re-open) the store's connection with its standard pragmas, including the
+        self-healing startup checkpoint. Shared by `__init__` and `_reopen_connection_locked` --
+        a reopen after a wedge deserves exactly the same fresh-start treatment as a cold process
+        start, for the same reason (see the checkpoint's own comment below)."""
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        # busy_timeout before the checkpoint below, so the checkpoint itself gets the same
+        # retry-instead-of-immediate-fail behavior against any transient contention.
+        conn.execute("PRAGMA busy_timeout = 30000")
+        # Self-healing startup checkpoint (2026-08-23): the only way to stop `evolve` today is a
+        # hard kill (Windows TerminateProcess via Stop-Process -Force or equivalent) -- that gives
+        # zero chance for any in-process cleanup to run; no signal handler can intercept it, so a
+        # graceful-shutdown handler would not have prevented what this fixes. Live investigation
+        # traced a stalled `evolve --resume` to exactly this: several ungraceful kills across one
+        # session left the WAL bloated and never checkpointed, and the live writer connection
+        # could no longer commit (a checkpoint attempt against it failed with "disk I/O error" --
+        # Windows' signature for file-lock contention -- while a fresh connection opened right
+        # after killing that process succeeded instantly and truncated cleanly). TRUNCATE mode
+        # merges the WAL back into the main file and shrinks it to empty on every open, regardless
+        # of how the previous instance of this process died -- every restart now converges to a
+        # known-clean state instead of compounding whatever the last one left behind. Deliberately
+        # NOT wrapped in try/except: this is meant to turn what was previously a silent multi-hour
+        # in-flight hang into, worst case, an immediate and legible startup failure instead.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return conn
+
+    def _reopen_connection_locked(self) -> None:
+        """Abandon `self._conn` and replace it with a fresh one. Caller must already hold
+        `self._lock`.
+
+        Live investigation (2026-08-23, part 3): a run restarted minutes after the periodic
+        in-run checkpoint above landed stalled again with the identical signature -- sandbox
+        subprocesses spawning and completing continuously, zero new `evaluation_events` rows for
+        6+ minutes -- which rules out WAL bloat as the cause here (a connection this young can't
+        have grown a checkpoint-defeating WAL). Direct A/B proof while the stalled process was
+        still live: a brand new `sqlite3.connect()` against the exact same `evolve.db` path wrote
+        and committed in 6ms, while the running process's own long-lived connection had not
+        committed anything in minutes despite continuous sandbox throughput on other threads.
+        That rules out the file/OS lock being the blocker (a fresh handle bypasses it trivially)
+        and points at the live connection itself getting wedged -- consistent with the "disk I/O
+        error on the live connection, instant success on a fresh one" pattern PR #28 already
+        documented once, just triggered here without needing hours of WAL growth first, so a
+        periodic checkpoint on the SAME wedged connection can't help (the checkpoint call is
+        queued behind the exact same stuck lock as every other write).
+
+        `insert_evaluation_event` bounds its write with a daemon thread + `join(timeout)` -- same
+        shape as `_PreparedStarCache.get_or_prepare`'s MAST-download bound and
+        `sandbox/runner.py`'s process timeout, both already trusted for exactly this "no
+        caller-side timeout exists on the underlying blocking call" situation. On timeout, this
+        method replaces `self._conn` wholesale rather than trying to recover the wedged one --
+        sqlite3 gives no API to abort an in-flight native call, so the stuck thread is abandoned
+        (daemon, dies with the process) and left to finish or not on its own; nothing else ever
+        touches that old connection object again once this method returns."""
+        try:
+            self._conn.close()
+        except Exception:  # noqa: BLE001 -- best-effort; a wedged connection may not close cleanly
+            pass
+        self._conn = self._open_connection()
+        self._writes_since_checkpoint = 0
+
+    def _execute_commit_bounded_locked(self, sql: str, params: tuple) -> bool:
+        """Run one `execute` + `commit` against `self._conn`, bounded by `_WRITE_TIMEOUT_SECONDS`.
+        Caller must already hold `self._lock`. Returns True on success; False on timeout (the
+        underlying call is still blocked with no way to abort it -- see
+        `_reopen_connection_locked`'s docstring -- so the daemon thread is simply abandoned to
+        finish or not on its own). A non-timeout exception (a real sqlite error, not a hang) is
+        re-raised on the caller's thread immediately, same as if the call had been made inline."""
+        outcome: dict[str, object] = {}
+
+        def _write() -> None:
+            try:
+                self._conn.execute(sql, params)
+                self._conn.commit()
+                outcome["ok"] = True
+            except Exception as exc:  # noqa: BLE001 -- re-raised on the caller's thread below
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=_write, daemon=True)
+        thread.start()
+        thread.join(timeout=self._WRITE_TIMEOUT_SECONDS)
+        if thread.is_alive():
+            return False
+        if "error" in outcome:
+            raise outcome["error"]
+        return True
 
     def init_schema(self) -> None:
         with self._lock:
@@ -694,31 +766,45 @@ class EvolutionStore:
     ) -> None:
         """INSERT OR IGNORE: see the `_DEDUP_INDEX_MIGRATIONS` comment -- a second insert for the
         same (candidate_id, stage, tic_id, case_label, seed) should never happen by construction,
-        this is defense-in-depth, not load-bearing."""
+        this is defense-in-depth, not load-bearing.
+
+        Bounded by `_WRITE_TIMEOUT_SECONDS` per attempt, with one retry against a freshly-opened
+        connection if the first attempt's connection turns out to be wedged -- see
+        `_reopen_connection_locked`'s docstring for the live evidence this is responding to. A
+        second timeout in a row (a fresh connection failing too) means something deeper than a
+        one-off wedge, so that one is allowed to raise and surface loudly rather than retry
+        forever."""
+        sql = (
+            "INSERT OR IGNORE INTO evaluation_events "
+            "(run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score, "
+            " elapsed_seconds, created_at, injected_rp_rs, true_period_days, recovered_period_days) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        params = (
+            run_id,
+            generation,
+            candidate_id,
+            tic_id,
+            case_label,
+            seed,
+            stage,
+            status,
+            score,
+            elapsed_seconds,
+            datetime.now().isoformat(),
+            injected_rp_rs,
+            true_period_days,
+            recovered_period_days,
+        )
         with self._lock:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO evaluation_events "
-                "(run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score, "
-                " elapsed_seconds, created_at, injected_rp_rs, true_period_days, recovered_period_days) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    run_id,
-                    generation,
-                    candidate_id,
-                    tic_id,
-                    case_label,
-                    seed,
-                    stage,
-                    status,
-                    score,
-                    elapsed_seconds,
-                    datetime.now().isoformat(),
-                    injected_rp_rs,
-                    true_period_days,
-                    recovered_period_days,
-                ),
-            )
-            self._conn.commit()
+            if not self._execute_commit_bounded_locked(sql, params):
+                self._reopen_connection_locked()
+                if not self._execute_commit_bounded_locked(sql, params):
+                    raise TimeoutError(
+                        "insert_evaluation_event: write timed out twice in a row "
+                        f"(>{self._WRITE_TIMEOUT_SECONDS}s each), including against a freshly "
+                        "reopened connection -- see _reopen_connection_locked's docstring"
+                    )
             self._writes_since_checkpoint += 1
             if self._writes_since_checkpoint >= self._CHECKPOINT_EVERY_N_WRITES:
                 self._writes_since_checkpoint = 0

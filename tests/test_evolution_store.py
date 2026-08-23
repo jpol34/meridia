@@ -746,3 +746,34 @@ def test_insert_evaluation_event_checkpoints_periodically(tmp_path):
         assert count == n
     finally:
         store.close()
+
+
+def test_insert_evaluation_event_recovers_from_a_wedged_connection(tmp_path):
+    """Live investigation (2026-08-23, part 3): a run stalled minutes after restart with sandbox
+    subprocesses spawning/completing continuously but zero new evaluation_events rows landing,
+    while a brand-new connection to the exact same db file wrote and committed in 6ms -- proving
+    the live process's OWN long-lived connection was wedged, not the file. Simulates that: swap in
+    a stand-in connection whose `execute` blocks forever (never raises, never returns -- the same
+    shape as a genuine native I/O hang) and confirm insert_evaluation_event doesn't hang with it --
+    it times out, replaces the connection, and the write succeeds against the fresh one."""
+
+    class _WedgedConnection:
+        def execute(self, *args, **kwargs):
+            threading.Event().wait()  # blocks forever, like a genuinely stuck native call
+
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    try:
+        store.init_schema()
+        store.insert_candidate(1, None, "hyp", "code", "pending")
+        real_conn = store._conn
+        store._conn = _WedgedConnection()
+        store._WRITE_TIMEOUT_SECONDS = 0.2  # keep the test fast
+
+        store.insert_evaluation_event("run1", 1, 1, "TIC1", "weak", 0, "stage3", "exact", 1.0, 0.5)
+
+        assert store._conn is not real_conn, "the wedged connection should have been replaced"
+        (count,) = store._conn.execute("SELECT COUNT(*) FROM evaluation_events").fetchone()
+        assert count == 1, "the write should have landed against the fresh connection"
+    finally:
+        store.close()
