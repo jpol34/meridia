@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import sqlite3
 import time
 from pathlib import Path
@@ -388,8 +389,8 @@ def _generations_table(
 
     Tail-capped at `_GENERATIONS_LINES_LIMIT` (mirrors `_rejected_candidates_panel`'s existing
     truncation pattern) so this table's height stays bounded over a long run -- otherwise it grows
-    without limit and the fixed activity-feed chrome estimate (`_ESTIMATED_CHROME_LINES`) drifts
-    wrong the longer a run goes."""
+    without limit and the activity feed below it (sized by actually measuring everything above it,
+    see `_measured_line_count`) would keep shrinking to zero rows as the run goes on."""
     table = Table(title="Generations (vs. baseline)", expand=True)
     for col in ("gen", "best_candidate", "margin", "p_adj", "promoted", "candidates_tried"):
         table.add_column(col)
@@ -624,12 +625,33 @@ def _activity_feed(events_df) -> Table:
     return table
 
 
-_ESTIMATED_CHROME_LINES = 26
-"""Approximate combined height (in terminal rows) of everything rendered above the activity feed:
-the header/rejected-candidates row, the (now `_GENERATIONS_LINES_LIMIT`-capped) generations table,
-the live-progress/candidate-summary row, the recovery matrix, and panel/table border overhead for
-each. Only valid because every block above the feed now has bounded height -- an uncapped
-generations table would make this estimate drift low on a long run."""
+_ACTIVITY_FEED_FRAME_LINES = 5
+"""The activity feed's OWN fixed rendering overhead, independent of row count: the table's title
+line (rendered separately above the box, not embedded in the border -- see `_side_by_side`'s
+docstring on this rich quirk), top border, header row, header/body separator, and bottom border.
+Unlike the chrome above the feed (measured directly, see `_measured_line_count`), this is safe to
+hardcode: it's fixed by `Table`'s own rendering rules for a given column set, not by how much
+content any panel happens to contain."""
+
+
+def _measured_line_count(renderable, width: int) -> int:
+    """Actual rendered height (in terminal rows) of `renderable` at `width`, by rendering it to a
+    throwaway recording Console and counting output lines -- replaces guessing the combined height
+    of every panel above the activity feed by hand. That guess (a single hardcoded constant) had
+    already drifted stale twice from unrelated changes elsewhere in this file each adding one more
+    conditional line to a panel above the feed, silently causing the feed to over-fetch rows past
+    what the terminal could actually show (the reported cut-off feed and jitter/flicker on it and
+    the recovery matrix -- Rich's in-place `Live` redraw destabilizes once content overflows the
+    terminal by a varying amount frame to frame). Measuring the real render is exact and can't
+    drift the same way; only the feed's OWN fixed frame overhead below is still a hand count, since
+    that part genuinely is fixed by `Table`'s rendering rules rather than by panel content.
+    `file=io.StringIO()` is required, not cosmetic -- `record=True` alone does NOT suppress
+    Console's normal write to its `file` (default `sys.stdout`); without redirecting it, this
+    measurement pass would print the chrome a second time into the real live terminal every
+    single frame."""
+    console = Console(record=True, width=width, height=10_000, file=io.StringIO())
+    console.print(renderable)
+    return len(console.export_text().splitlines())
 
 
 def render(
@@ -642,6 +664,7 @@ def render(
     max_concurrent_candidates: int,
     gen_timers: dict[int, float],
     console_height: int = 50,
+    console_width: int = 200,
 ) -> Group:
     """Builds one frame of the live view. `progress`/`slot_state`/`gen_timers` are owned by the
     caller (`run_watch`) and mutated in place across ticks -- see `_build_progress`'s docstring for
@@ -649,16 +672,21 @@ def render(
     generation number -> the `time.monotonic()` value when this watch process first observed a
     candidate in flight for it; there's no "generation started" timestamp in the schema, so this is
     watch-session-local (resets if `watch` itself restarts) rather than the true wall-clock start.
-    `console_height` is the live terminal height (`Console.size.height`); the activity feed at the
-    bottom sizes its row count to whatever's left after everything above it, instead of a fixed
-    guess, so the frame uses the terminal it's given."""
-    max_rows = max(3, console_height - _ESTIMATED_CHROME_LINES)
+    `console_height`/`console_width` are the live terminal size (`Console.size`); the activity feed
+    at the bottom sizes its row count to whatever's actually left after everything above it, by
+    RENDERING that chrome and measuring it (see `_measured_line_count` below) rather than guessing
+    a fixed line count -- a prior fixed-constant version of this (`_ESTIMATED_CHROME_LINES`) drifted
+    stale the moment any panel above the feed grew by even one conditional line (confirmed live: the
+    header's "last promotion" line and the generations table's synthesized running-generation row
+    both do this), silently causing the feed to over-fetch rows past what the terminal can show --
+    which is what produced the reported cut-off/truncated feed and the jitter/flicker on it and on
+    the recovery matrix (Rich's in-place `Live` redraw destabilizes once content exceeds the
+    terminal's actual height and that overflow amount varies frame to frame)."""
     run_summary = queries.load_run_summary(db_path)
     gen_df = queries.load_generation_history(db_path, run_id)
     promo_df = queries.load_promotion_attempts(db_path, run_id)
     in_flight_df = queries.load_in_flight_candidates(db_path, run_id)
     rejected_df = queries.load_rejected_candidates(db_path, run_id)
-    events_df = queries.load_recent_evaluation_events(db_path, run_id, since_id=0, limit=max_rows)
 
     totals = None
     if run_summary is not None:
@@ -713,7 +741,7 @@ def render(
     recovery_summary = _candidate_recovery_summary(db_path, summary_candidate_ids)
     case_recovery_summary = _candidate_case_recovery(db_path, summary_candidate_ids)
 
-    renderables = [
+    chrome = Group(
         _side_by_side(
             _header_panel(
                 run_summary, gen_df, in_flight_df, live_cost_usd, gen_elapsed_seconds, promo_df
@@ -743,9 +771,12 @@ def render(
             border_style=COLOR_ACCENT,
             title_align="left",
         ),
-        _activity_feed(events_df),
-    ]
-    return Group(*renderables)
+    )
+    chrome_lines = _measured_line_count(chrome, console_width)
+    max_rows = max(3, console_height - chrome_lines - _ACTIVITY_FEED_FRAME_LINES)
+    events_df = queries.load_recent_evaluation_events(db_path, run_id, since_id=0, limit=max_rows)
+
+    return Group(chrome, _activity_feed(events_df))
 
 
 def run_watch(
@@ -777,6 +808,7 @@ def run_watch(
                     max_concurrent_candidates,
                     gen_timers,
                     console_height=live.console.size.height,
+                    console_width=live.console.size.width,
                 )
                 live.update(group)
                 time.sleep(interval)

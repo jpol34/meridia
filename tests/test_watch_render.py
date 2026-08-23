@@ -226,8 +226,8 @@ def test_activity_feed_row_count_responds_to_console_height(tmp_path):
         console.print(group)
         return console.export_text().count("dev")
 
-    small = _feed_row_count(watch._ESTIMATED_CHROME_LINES + 5)
-    large = _feed_row_count(watch._ESTIMATED_CHROME_LINES + 20)
+    small = _feed_row_count(40)
+    large = _feed_row_count(60)
     assert small < large
 
 
