@@ -48,11 +48,31 @@ def _cap_output(data: bytes) -> tuple[str, bool]:
     return text, truncated
 
 
+# BLAS/OpenMP thread pools capped to 1 per sandbox subprocess (2026-08-23). With up to
+# max_concurrent_candidates x max_concurrent_evaluations_per_candidate sandboxes alive at once,
+# each process's default cpu_count()-sized OpenBLAS/OpenMP pool could oversubscribe the CPU the
+# moment a candidate leans on threaded numpy.linalg ops (matmul/svd/lstsq/eig); parallelism in
+# this pipeline comes from process count, one single-threaded process per eval slot. Live
+# measurement of a real run found current BLS-style candidates busy on exactly 1 of their 21
+# threads (the other 20 an idle OpenBLAS pool), so today this is preventive, not curative --
+# it pins down the concurrency model before a linalg-heavy candidate can thrash it.
+# Deliberately hardcoded, not configurable: a knob reintroduces the pathology and adds a
+# fidelity variable (threaded BLAS is also not bit-reproducible across thread counts).
+_SINGLE_THREADED_BLAS_ENV = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+}
+
+
 def _minimal_env() -> dict:
     """Explicit minimal environment: no inherited secrets (ANTHROPIC_API_KEY etc.), just what's
     needed for a Python subprocess to start and for numpy/scipy/pandas/astropy to import cleanly
     on Windows (astropy resolves a per-user config directory via USERPROFILE/HOME at import
-    time and raises if it can't)."""
+    time and raises if it can't), plus single-threaded BLAS/OpenMP caps (see
+    _SINGLE_THREADED_BLAS_ENV above)."""
     env = {}
     for key in (
         "PATH",
@@ -69,6 +89,7 @@ def _minimal_env() -> dict:
         value = os.environ.get(key)
         if value:
             env[key] = value
+    env.update(_SINGLE_THREADED_BLAS_ENV)
     return env
 
 

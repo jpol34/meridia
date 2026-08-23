@@ -3,7 +3,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from transitforge.sandbox.runner import run_candidate_in_sandbox
+from transitforge.sandbox.runner import (
+    _SINGLE_THREADED_BLAS_ENV,
+    _minimal_env,
+    run_candidate_in_sandbox,
+)
 
 _VALID_SOURCE = """
 from transitforge.detectors.base import Candidate, DetectionResult
@@ -351,3 +355,56 @@ def test_stderr_is_captured(small_curve):
     assert result.error is None
     assert "a specific warning message" in result.stderr
     assert result.stderr_truncated is False
+
+
+# Reads os.environ via sys.modules (same access path as _SYS_MODULES_OS_SOURCE above -- env
+# READS are deliberately not neutered, only dangerous callables are) and echoes the BLAS cap
+# back through metadata so the assertion sees what the subprocess actually saw.
+_ENV_ECHO_SOURCE = """
+import sys
+from transitforge.detectors.base import Candidate, DetectionResult
+
+class EnvEcho:
+    name = "env_echo"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        omp = sys.modules["os"].environ.get("OMP_NUM_THREADS", "unset")
+        openblas = sys.modules["os"].environ.get("OPENBLAS_NUM_THREADS", "unset")
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0,
+            metadata={"omp": omp, "openblas": openblas},
+        )
+
+DETECTOR = EnvEcho()
+"""
+
+
+def test_minimal_env_caps_blas_threads_and_still_excludes_secrets(monkeypatch):
+    """The five BLAS/OpenMP thread-cap vars must all be "1", and adding them must not weaken
+    the existing secret-isolation property of _minimal_env (no inherited API keys)."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-should-not-leak")
+    env = _minimal_env()
+
+    for key in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        assert env[key] == "1"
+    assert set(_SINGLE_THREADED_BLAS_ENV) <= set(env)
+    assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_sandbox_subprocess_sees_single_threaded_blas_env(small_curve):
+    """End-to-end: the caps reach the actual worker subprocess (env is applied at Popen, before
+    the worker imports numpy, so OpenBLAS's pool is sized 1 from the start)."""
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_ENV_ECHO_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert result.detection_result.metadata["omp"] == "1"
+    assert result.detection_result.metadata["openblas"] == "1"
