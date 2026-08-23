@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 
+import httpx
 import matplotlib.pyplot as plt
 import typer
 import yaml
@@ -54,6 +55,9 @@ def demo(
     cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
     output_dir: Path = typer.Option(Path("output/demo"), help="Where to write plots"),
     seed: int = typer.Option(42, help="Injection seed"),
+    render_3d: bool = typer.Option(
+        False, "--render-3d", help="Also render a 3D transit visualization via Shimryn"
+    ),
 ) -> None:
     """Download real TESS data, inject a synthetic transit, run BLS, report
     recovery, run a small injection/recovery benchmark, and print timing
@@ -91,6 +95,9 @@ def demo(
         plot_path = output_dir / "before_after_injection.png"
         _plot_before_after(time, flux, injected_flux, plot_path)
         typer.echo(f"Saved before/after plot: {plot_path}")
+
+        if render_3d:
+            _render_3d_demo(time, injected_flux, base_params, output_dir)
 
         typer.echo("Running BLS baseline detector ...")
         detector = BLSDetector()
@@ -701,6 +708,26 @@ def _plot_before_after(time, flux_before, flux_after, path: Path) -> None:
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
+
+
+def _render_3d_demo(time, flux, params, output_dir: Path) -> None:
+    """Best-effort 3D render via Shimryn -- non-fatal so `demo` still succeeds without a
+    running Shimryn instance configured."""
+    from transitforge.render.client import ShimrynClient
+    from transitforge.render.errors import MissingShimrynURLError, ShimrynRenderError
+    from transitforge.render.ir_translate import build_transit_scene
+
+    try:
+        scene = build_transit_scene(time, flux, params)
+        client = ShimrynClient()
+        render_path = output_dir / "transit_render.mp4"
+        client.render_scene(scene, out_path=render_path)
+        client.close()
+        typer.echo(f"Saved 3D render: {render_path}")
+    except MissingShimrynURLError as exc:
+        typer.echo(f"Skipping 3D render: {exc}", err=True)
+    except (ShimrynRenderError, httpx.HTTPError) as exc:
+        typer.echo(f"3D render failed, continuing without it: {exc}", err=True)
 
 
 def _plot_recall_by_case(recall_df, path: Path) -> None:

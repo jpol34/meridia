@@ -126,6 +126,24 @@ if show_ground_truth and true_period is not None:
 
 st.pyplot(fig)
 
+if true_period is not None and st.button("Render 3D visualization"):
+    from transitforge.render.client import ShimrynClient
+    from transitforge.render.errors import MissingShimrynURLError, ShimrynRenderError
+    from transitforge.render.ir_translate import build_transit_scene
+
+    try:
+        scene = build_transit_scene(time_arr, case_flux, params)
+        with st.spinner("Rendering via Shimryn..."):
+            render_path = cache_dir / "shimryn_renders" / f"{star_entry.tic_id}_{case_label}.mp4"
+            client = ShimrynClient()
+            client.render_scene(scene, out_path=render_path)
+            client.close()
+        st.video(str(render_path))
+    except MissingShimrynURLError as exc:
+        st.error(str(exc))
+    except ShimrynRenderError as exc:
+        st.error(f"3D render failed: {exc}")
+
 if detection_result and detection_result.candidates:
     st.subheader("Detector candidates")
     st.dataframe(
