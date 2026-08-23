@@ -642,6 +642,35 @@ def test_star_cache_reused_across_two_candidates_sharing_one_instance(
     assert prep_calls == {"d1": 1, "d2": 1, "d3": 1, "v1": 2, "v2": 2}
 
 
+def test_star_cache_get_or_prepare_raises_on_download_timeout(monkeypatch):
+    """Regression test: a live `evolve --resume` run was found stuck indefinitely because
+    `download_light_curve` hung inside `get_or_prepare`'s lock, permanently occupying a worker
+    thread. A timed-out attempt must raise DownloadError (which `_eval_one`'s existing
+    `except Exception` already treats as a skippable per-star infra failure) instead of blocking
+    forever, and must not leave the lock held for other stars."""
+    from transitforge.data.download import DownloadError
+
+    cache = _PreparedStarCache()
+    cache._PREPARE_TIMEOUT_SECONDS = 0.05
+
+    release = threading.Event()
+
+    def hanging_download(tic_id, cache_dir, sector=None):
+        release.wait(timeout=5.0)  # simulates a MAST call that never returns in time
+        return tic_id, None
+
+    monkeypatch.setattr(fn_module, "download_light_curve", hanging_download)
+
+    entry = DatasetStarEntry(
+        tic_id="stuck-star", sector=1, resolved_sector=1, split=SplitName.VALIDATION, status="ok"
+    )
+    try:
+        with pytest.raises(DownloadError, match="timed out"):
+            cache.get_or_prepare(entry, ".", 1)
+    finally:
+        release.set()  # let the abandoned background thread finish so it doesn't outlive the test
+
+
 def test_concurrent_evaluations_produce_no_lost_or_duplicated_rows(
     monkeypatch, make_synthetic_light_curve
 ):

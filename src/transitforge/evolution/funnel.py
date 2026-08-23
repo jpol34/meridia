@@ -12,7 +12,7 @@ import yaml
 from pydantic import BaseModel
 
 from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
-from transitforge.data.download import download_light_curve
+from transitforge.data.download import DownloadError, download_light_curve
 from transitforge.data.splits import SplitName
 from transitforge.evaluation.baseline_benchmark import recall_by_case
 from transitforge.evaluation.benchmark import DEFAULT_CASES, BenchmarkCase
@@ -47,7 +47,27 @@ class _PreparedStarCache:
     Thread-safe via get-or-compute-UNDER-lock, not just lock-protected dict access -- otherwise
     concurrent first-touches of the same star (multiple candidates racing at the start of a
     generation) would duplicate the exact work this cache exists to avoid. Accepted cost: a cold
-    cache briefly serializes unrelated stars too; not worth per-key locking at this scale."""
+    cache briefly serializes unrelated stars too; not worth per-key locking at this scale.
+
+    `get_or_prepare` bounds its `download_light_curve`/`clean_light_curve`/`sample_base_params`
+    work with `_PREPARE_TIMEOUT_SECONDS` -- live investigation of a stuck `evolve --resume` run
+    found a single star's MAST fetch hanging indefinitely (no exception, no timeout of its own;
+    `lk.search_lightcurve`/`.download()` have no caller-side bound), which -- since this whole
+    block runs under `self._lock` -- permanently occupied one of the run's worker threads AND
+    blocked every other star behind the same global lock, silently starving the rest of the
+    generation. A timed-out attempt raises `DownloadError`, which `_eval_one`'s existing
+    `except Exception: return None` already treats as an ordinary per-star infra failure (skip,
+    don't record an event, don't crash the candidate) -- no new error-handling path needed.
+
+    The bounded wait uses a raw daemon `threading.Thread`, deliberately NOT
+    `ThreadPoolExecutor`/`future.result(timeout=...)` -- `concurrent.futures`' worker threads are
+    joined by an `atexit` hook regardless of `shutdown(wait=False)`, so a genuinely-hung call would
+    still block the whole `evolve` process from exiting at the end of the run, just later. Python
+    cannot forcibly kill a thread blocked in native/network I/O either way; a daemon thread is
+    simply abandoned (and killed outright at interpreter exit) rather than joined, so this bounds
+    *this call's* wait without deferring the hang to shutdown."""
+
+    _PREPARE_TIMEOUT_SECONDS = 60.0
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, int | None, int], tuple] = {}
@@ -60,12 +80,31 @@ class _PreparedStarCache:
         with self._lock:
             if key in self._entries:
                 return self._entries[key]
-            lc, _cache_entry = download_light_curve(
-                entry.tic_id, cache_dir, sector=entry.resolved_sector or entry.sector
-            )
-            time_arr, flux_arr, flux_err, _report = clean_light_curve(lc)
-            base_params = sample_base_params(entry.tic_id, time_arr, seed)
-            prepared = (time_arr, flux_arr, flux_err, base_params)
+
+            outcome: dict[str, object] = {}
+
+            def _prepare() -> None:
+                try:
+                    lc, _cache_entry = download_light_curve(
+                        entry.tic_id, cache_dir, sector=entry.resolved_sector or entry.sector
+                    )
+                    time_arr, flux_arr, flux_err, _report = clean_light_curve(lc)
+                    base_params = sample_base_params(entry.tic_id, time_arr, seed)
+                    outcome["value"] = (time_arr, flux_arr, flux_err, base_params)
+                except Exception as exc:  # noqa: BLE001 -- re-raised on the caller's thread below
+                    outcome["error"] = exc
+
+            thread = threading.Thread(target=_prepare, daemon=True)
+            thread.start()
+            thread.join(timeout=self._PREPARE_TIMEOUT_SECONDS)
+            if thread.is_alive():
+                raise DownloadError(
+                    f"star preparation for TIC {entry.tic_id} timed out after "
+                    f"{self._PREPARE_TIMEOUT_SECONDS}s (likely a hung MAST call)"
+                )
+            if "error" in outcome:
+                raise outcome["error"]
+            prepared = outcome["value"]
             self._entries[key] = prepared
             return prepared
 
