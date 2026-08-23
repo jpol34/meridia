@@ -304,6 +304,8 @@ def _header_panel(
     live_cost_usd: float,
     gen_elapsed_seconds: float | None,
     promo_df=None,
+    n_running: int = 0,
+    n_queued: int = 0,
 ) -> Panel:
     if run_summary is None:
         body = "No `evolve` runs recorded yet in this database."
@@ -318,6 +320,12 @@ def _header_panel(
         )
         if gen_elapsed_seconds is not None:
             body += f"  gen_elapsed={_format_elapsed(gen_elapsed_seconds)}"
+        if n_running or n_queued:
+            # `n_queued` > 0 is expected (not a bug) once a resumed generation's orphan count
+            # exceeds `population` -- every orphan still gets finished (see loop.py's "no cap on
+            # orphans" resume behavior), it just can't all run at once against a fixed
+            # max_concurrent_candidates thread pool.
+            body += f"  candidates: {n_running} running, {n_queued} queued"
         baseline_rows = gen_df[gen_df["generation"] == 0] if not gen_df.empty else gen_df
         if not baseline_rows.empty:
             baseline = baseline_rows.iloc[0]
@@ -556,7 +564,9 @@ def _sync_progress_slots(
     overflow = len(in_flight_ids) - max_concurrent_candidates
     if overflow > 0:
         extra_lines.append(
-            f"+{overflow} more running (raise --max-concurrent-candidates to see them)"
+            f"+{overflow} queued behind the visible slots (waiting for a free slot; a resumed "
+            "generation with more orphaned candidates than population can legitimately exceed "
+            "max_concurrent_candidates -- only that many run at once)"
         )
     return extra_lines
 
@@ -669,6 +679,8 @@ def render(
             )
 
     live_cost_usd = _live_cost_usd(db_path, run_summary["run_id"]) if run_summary else 0.0
+    n_running = min(len(in_flight_ids), max_concurrent_candidates)
+    n_queued = max(0, len(in_flight_ids) - max_concurrent_candidates)
 
     live_panel_body = (
         Group(progress, *(f"[{COLOR_NEUTRAL}]{line}[/{COLOR_NEUTRAL}]" for line in extra_lines))
@@ -687,7 +699,14 @@ def render(
     chrome = Group(
         _side_by_side(
             _header_panel(
-                run_summary, gen_df, in_flight_df, live_cost_usd, gen_elapsed_seconds, promo_df
+                run_summary,
+                gen_df,
+                in_flight_df,
+                live_cost_usd,
+                gen_elapsed_seconds,
+                promo_df,
+                n_running,
+                n_queued,
             ),
             _rejected_candidates_panel(rejected_df),
             ratios=(1, 1),
