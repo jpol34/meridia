@@ -430,7 +430,7 @@ def load_recent_evaluation_events(
 
 _IN_FLIGHT_CANDIDATES_COLUMNS = ["id", "generation", "parent_id", "hypothesis", "created_at"]
 
-_REJECTED_CANDIDATES_COLUMNS = ["candidate_id", "generation", "status", "error"]
+_REJECTED_CANDIDATES_COLUMNS = ["candidate_id", "generation", "status", "error", "fitness"]
 
 
 def load_rejected_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
@@ -441,8 +441,9 @@ def load_rejected_candidates(db_path: Path, run_id: str | None = None) -> pd.Dat
     matching `promotion_attempts` row) -- with the most recent recorded error message, if any.
     `candidate_metrics.error` is only populated for a crash-tolerant rejection that actually ran
     (see evolution/loop.py), so `error` is None for e.g. `llm_invalid_output` or a non-challenger
-    pass. Still in-flight candidates (status='pending') are excluded -- see
-    `load_in_flight_candidates`."""
+    pass -- for that common case, `fitness` (F(q), persisted for every stage3 pass regardless of
+    whether it became a challenger) gives a reason instead of a bare status. Still in-flight
+    candidates (status='pending') are excluded -- see `load_in_flight_candidates`."""
     conn = _connect(db_path)
     try:
         if run_id is None:
@@ -457,7 +458,10 @@ def load_rejected_candidates(db_path: Path, run_id: str | None = None) -> pd.Dat
             SELECT c.id AS candidate_id, c.generation, c.status,
                    (SELECT cm.error FROM candidate_metrics cm
                     WHERE cm.candidate_id = c.id AND cm.error IS NOT NULL
-                    ORDER BY cm.id DESC LIMIT 1) AS error
+                    ORDER BY cm.id DESC LIMIT 1) AS error,
+                   (SELECT cm.fitness FROM candidate_metrics cm
+                    WHERE cm.candidate_id = c.id AND cm.stage = 'stage3'
+                    ORDER BY cm.id DESC LIMIT 1) AS fitness
             FROM candidates c
             WHERE c.run_id = ?
               AND c.status != 'pending'
@@ -471,6 +475,38 @@ def load_rejected_candidates(db_path: Path, run_id: str | None = None) -> pd.Dat
         if not rows:
             return pd.DataFrame(columns=_REJECTED_CANDIDATES_COLUMNS)
         return pd.DataFrame([dict(r) for r in rows])
+    finally:
+        conn.close()
+
+
+def load_running_generation_best(
+    db_path: Path, run_id: str, generation: int
+) -> tuple[int, float] | None:
+    """Best (candidate_id, recall_score) among candidates in `generation` that have already
+    finished (status != 'pending') and were not rejected (status in ('stage1','stage2','stage3'))
+    -- a live, provisional readout for a generation still in progress, when the true
+    promotion-driving metric (F(q), only computed once the whole population's results are
+    gathered -- see loop.py's post-ThreadPoolExecutor archive-insertion loop) isn't available yet.
+    This is raw `recall_score`, NOT F(q) -- deliberately not conflated with it (see
+    evolution/fitness.py's module docstring on why the two can disagree). Returns None if no
+    candidate in this generation has finished yet."""
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT c.id AS candidate_id,
+                   (SELECT m.recall_score FROM candidate_metrics m WHERE m.candidate_id = c.id
+                    ORDER BY m.id DESC LIMIT 1) AS recall_score
+            FROM candidates c
+            WHERE c.run_id = ? AND c.generation = ? AND c.status IN ('stage1', 'stage2', 'stage3')
+            ORDER BY recall_score DESC
+            LIMIT 1
+            """,
+            (run_id, generation),
+        ).fetchone()
+        if row is None or row["recall_score"] is None:
+            return None
+        return int(row["candidate_id"]), float(row["recall_score"])
     finally:
         conn.close()
 

@@ -69,7 +69,9 @@ def test_render_shows_in_flight_candidate_with_exact_totals(seeded_db):
 
     progress = watch._build_progress()
     slot_state: dict[int, int | None] = {}
-    group = watch.render(db_path, "run1", cache_dir, funnel_config_path, progress, slot_state, 4)
+    group = watch.render(
+        db_path, "run1", cache_dir, funnel_config_path, progress, slot_state, 4, gen_timers={}
+    )
 
     console = Console(record=True, width=200)
     console.print(group)
@@ -88,7 +90,9 @@ def test_render_degrades_to_indeterminate_bar_without_manifest(seeded_db):
     progress = watch._build_progress()
     slot_state: dict[int, int | None] = {}
     # Must not raise even though the dataset manifest doesn't exist.
-    group = watch.render(db_path, "run1", cache_dir, funnel_config_path, progress, slot_state, 4)
+    group = watch.render(
+        db_path, "run1", cache_dir, funnel_config_path, progress, slot_state, 4, gen_timers={}
+    )
 
     console = Console(record=True, width=200)
     console.print(group)
@@ -105,7 +109,14 @@ def test_render_handles_no_runs_yet(tmp_path):
     progress = watch._build_progress()
     slot_state: dict[int, int | None] = {}
     group = watch.render(
-        db_path, None, tmp_path, tmp_path / "nonexistent.yaml", progress, slot_state, 4
+        db_path,
+        None,
+        tmp_path,
+        tmp_path / "nonexistent.yaml",
+        progress,
+        slot_state,
+        4,
+        gen_timers={},
     )
 
     console = Console(record=True, width=200)
@@ -126,10 +137,209 @@ def test_overflow_line_when_more_in_flight_than_slots(tmp_path):
     progress = watch._build_progress()
     slot_state: dict[int, int | None] = {}
     group = watch.render(
-        db_path, "run1", tmp_path, tmp_path / "nonexistent.yaml", progress, slot_state, 2
+        db_path,
+        "run1",
+        tmp_path,
+        tmp_path / "nonexistent.yaml",
+        progress,
+        slot_state,
+        2,
+        gen_timers={},
     )
 
     console = Console(record=True, width=200)
     console.print(group)
     text = console.export_text()
     assert "+1 more running" in text
+
+
+def test_recovery_matrix_shows_case_type_columns_and_counts(tmp_path):
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "watchtest", 42)
+    candidate_id = store.insert_candidate(
+        1, None, "a candidate", "print('x')", "pending", run_id="run1"
+    )
+    store.insert_evaluation_event(
+        "run1", 1, candidate_id, "dev0", "weak", 42, "stage2", "exact", 0.9, 1.0
+    )
+    store.insert_evaluation_event(
+        "run1", 1, candidate_id, "dev1", "weak", 42, "stage2", "not_recovered", 0.1, 1.0
+    )
+    store.insert_evaluation_event(
+        "run1", 1, candidate_id, "dev2", "easy", 42, "stage2", "not_recovered", 0.1, 1.0
+    )
+    store.close()
+
+    progress = watch._build_progress()
+    slot_state: dict[int, int | None] = {0: candidate_id}
+    group = watch.render(
+        db_path,
+        "run1",
+        tmp_path,
+        tmp_path / "nonexistent.yaml",
+        progress,
+        slot_state,
+        4,
+        gen_timers={},
+    )
+
+    console = Console(record=True, width=200)
+    console.print(group)
+    text = console.export_text()
+    assert "weak" in text
+    assert "easy" in text
+    assert "1/2" in text  # weak: 1 exact out of 2 events
+    assert "0/1" in text  # easy: 0 exact out of 1 event
+
+
+def test_activity_feed_row_count_responds_to_console_height(tmp_path):
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "watchtest", 42)
+    candidate_id = store.insert_candidate(
+        1, None, "a candidate", "print('x')", "pending", run_id="run1"
+    )
+    for i in range(20):
+        store.insert_evaluation_event(
+            "run1", 1, candidate_id, f"dev{i}", "weak", 42, "stage2", "not_recovered", 0.1, 1.0
+        )
+    store.close()
+
+    def _feed_row_count(console_height: int) -> int:
+        progress = watch._build_progress()
+        slot_state: dict[int, int | None] = {}
+        group = watch.render(
+            db_path,
+            "run1",
+            tmp_path,
+            tmp_path / "nonexistent.yaml",
+            progress,
+            slot_state,
+            4,
+            gen_timers={},
+            console_height=console_height,
+        )
+        console = Console(record=True, width=200)
+        console.print(group)
+        return console.export_text().count("dev")
+
+    small = _feed_row_count(watch._ESTIMATED_CHROME_LINES + 5)
+    large = _feed_row_count(watch._ESTIMATED_CHROME_LINES + 20)
+    assert small < large
+
+
+def test_control_case_never_colored_red_in_matrix(tmp_path):
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "watchtest", 42)
+    candidate_id = store.insert_candidate(
+        1, None, "a candidate", "print('x')", "pending", run_id="run1"
+    )
+    for i in range(3):
+        store.insert_evaluation_event(
+            "run1", 1, candidate_id, f"dev{i}", "control", 42, "stage2", None, None, 1.0
+        )
+    store.close()
+
+    summary = watch._candidate_case_recovery(db_path, [candidate_id])
+    table = watch._recovery_matrix_table(summary, [candidate_id])
+
+    console = Console(record=True, width=200)
+    console.print(table)
+    text = console.export_text()
+    assert "control" in text
+    assert "3 runs" in text
+    assert "0/3" not in text
+    assert watch.COLOR_NEUTRAL not in text  # style tags never leak, but guard the raw hex too
+
+
+def test_generations_table_truncates_at_limit():
+    import pandas as pd
+
+    rows = [
+        {
+            "generation": g,
+            "candidates_tried": 1,
+            "promoted": False,
+            "champion_recall_score": None,
+            "champion_fpr": None,
+        }
+        # generation 0 is the baseline row and gets filtered out by `_generations_table`, so
+        # add 1 to land on exactly 3 omitted body rows past the limit.
+        for g in range(watch._GENERATIONS_LINES_LIMIT + 3 + 1)
+    ]
+    gen_df = pd.DataFrame(rows)
+    promo_df = pd.DataFrame(
+        columns=["generation", "candidate_id", "candidate_score", "margin", "p_value"]
+    )
+
+    table = watch._generations_table(gen_df, promo_df, running_generation=None)
+
+    console = Console(record=True, width=200)
+    console.print(table)
+    text = console.export_text()
+    assert "...and 3 earlier" in text
+
+
+def test_generations_table_shows_provisional_best_for_running_generation():
+    """A generation with in-flight candidates has no `generations` row yet (only written once the
+    whole population finishes -- see loop.py's post-ThreadPoolExecutor insert_generation call), so
+    without this the row is simply absent from the table until the generation closes out. The
+    running generation must render using the live (candidate_id, recall_score) readout instead."""
+    import pandas as pd
+
+    gen_df = pd.DataFrame(
+        [
+            {
+                "generation": 1,
+                "candidates_tried": 4,
+                "promoted": True,
+                "champion_recall_score": 0.5,
+                "champion_fpr": 0.1,
+            }
+        ]
+    )
+    promo_df = pd.DataFrame(
+        columns=["generation", "candidate_id", "candidate_score", "margin", "p_value"]
+    )
+
+    table = watch._generations_table(
+        gen_df, promo_df, running_generation=2, running_generation_best=(7, 0.625)
+    )
+
+    console = Console(record=True, width=200)
+    console.print(table)
+    text = console.export_text()
+    assert "7" in text
+    assert "0.625" in text
+    assert "(running)" in text
+
+
+def test_generations_table_running_generation_with_no_finished_candidates_yet():
+    import pandas as pd
+
+    gen_df = pd.DataFrame(
+        columns=[
+            "generation",
+            "candidates_tried",
+            "promoted",
+            "champion_recall_score",
+            "champion_fpr",
+        ]
+    )
+    promo_df = pd.DataFrame(
+        columns=["generation", "candidate_id", "candidate_score", "margin", "p_value"]
+    )
+
+    table = watch._generations_table(
+        gen_df, promo_df, running_generation=1, running_generation_best=None
+    )
+
+    console = Console(record=True, width=200)
+    console.print(table)
+    text = console.export_text()
+    assert "none finished yet" in text

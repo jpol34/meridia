@@ -440,3 +440,76 @@ def test_insert_promotion_attempt_round_trip_including_near_miss(store):
     assert rows[2]["margin_met"] == 1
     assert rows[2]["significant"] == 1
     assert rows[2]["promoted"] == 1
+
+
+def test_insert_promotion_attempt_persists_fpr_regression_fields(store):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 3, "claude-sonnet-5", "smoke", 42)
+    # A regression: candidate fpr (0.9) exceeds champion fpr (0.7) + tolerance (0.0).
+    store.insert_promotion_attempt(
+        "run1",
+        1,
+        5,
+        None,
+        0.6,
+        0.5,
+        0.1,
+        0.0179,
+        True,
+        True,
+        0.01,
+        10,
+        True,
+        fpr=0.9,
+        champion_fpr_before=0.7,
+        fpr_regression_flagged=True,
+    )
+    # Neither fpr computable (e.g. no control rows / no recovery floor) -- must not raise, and
+    # the flag must come back None (not falsely 0/not-flagged), distinguishing "skipped" from
+    # "evaluated and passed".
+    store.insert_promotion_attempt(
+        "run1",
+        1,
+        6,
+        None,
+        0.6,
+        0.5,
+        0.1,
+        0.0179,
+        True,
+        True,
+        0.01,
+        10,
+        False,
+        fpr=None,
+        champion_fpr_before=None,
+        fpr_regression_flagged=False,
+    )
+
+    rows = store._conn.execute(
+        "SELECT candidate_id, fpr, champion_fpr_before, fpr_regression_flagged "
+        "FROM promotion_attempts WHERE run_id = ? ORDER BY candidate_id",
+        ("run1",),
+    ).fetchall()
+    assert rows[0]["fpr"] == pytest.approx(0.9)
+    assert rows[0]["champion_fpr_before"] == pytest.approx(0.7)
+    assert rows[0]["fpr_regression_flagged"] == 1
+    assert rows[1]["fpr"] is None
+    assert rows[1]["champion_fpr_before"] is None
+    assert rows[1]["fpr_regression_flagged"] == 0
+
+
+def test_insert_run_persists_selection_config_hash(store):
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        3,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        selection_config_hash="selhash-a",
+    )
+    row = store._conn.execute(
+        "SELECT selection_config_hash FROM runs WHERE run_id = ?", ("run1",)
+    ).fetchone()
+    assert row["selection_config_hash"] == "selhash-a"

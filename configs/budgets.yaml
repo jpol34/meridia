@@ -18,11 +18,17 @@ max_storage_gb: 10.0
 # candidate_runtime_budget_exceeded at ~76% through stage3 (412/540 evaluations complete, mostly
 # `exact` recoveries -- these were working candidates starved of time, not runaway/hung ones).
 # Measured throughput extrapolated to ~4450s needed end-to-end; 4800s gives ~8% headroom.
-max_candidate_runtime_seconds: 4800.0
-# Raised 120 -> 170 on 2026-08-22, same bump as max_candidate_runtime_seconds above: at
-# 4800s (80min) per candidate under max_concurrent_candidates=4 contention, 120min left thin
-# headroom against candidates legitimately using most of their individual budget concurrently.
-max_generation_runtime_minutes: 170.0
+# Doubled 4800 -> 9600 on 2026-08-22 (same day): 4800 still wasn't enough -- run 7341a59e lost
+# candidates 55/56 to this same budget at gen2. The 8% headroom above was evidently too tight for
+# real variance in per-candidate cost; doubling instead of nudging again since this budget has now
+# been raised three times in one day chasing the same failure mode and local compute isn't
+# constrained. NOTE: this does not affect an already-running `evolve` process (budgets are loaded
+# once at process start, cli/main.py's load_budgets call) -- only takes effect on the next run.
+max_candidate_runtime_seconds: 9600.0
+# Doubled 170 -> 340 alongside max_candidate_runtime_seconds above, same reasoning: at 9600s
+# (160min) per candidate under max_concurrent_candidates=4 contention, keep the same ~2x headroom
+# ratio over the per-candidate budget rather than leaving it thin again.
+max_generation_runtime_minutes: 340.0
 # Raised from 4000 after a live run: a full Python detector module + hypothesis routinely hit
 # the 4000-token cap mid-code-block, causing 5 of 9 candidates in that run to fail parsing (even
 # after the one bounded repair retry) and waste their LLM call for zero benchmark value.

@@ -9,10 +9,16 @@ Why F(q) exists: the legacy `recall_score` counts a row recovered whenever the t
 candidate's period matches ground truth, with NO score threshold -- so a detector that always
 returns its best guess "detects" everything it can, and nothing in selection rewards score
 contrast between real signals and signal-free curves (the axis on which TLS-style improvements
-actually live; the one live run measured 100% FPR for baseline and champion alike). F(q)
-thresholds each candidate's detections at the (1-q) quantile of its OWN control-case score
-distribution -- the Hippke & Heller (2019) matched-FPR protocol -- so recall is only claimed at
-a controlled false-alarm rate, and uninformative scores are punished automatically.
+actually live). Historical note: the pre-fix legacy `false_positive_rate` (context.py) measured
+~100% for every candidate regardless of detector quality, an existence-check definition bug fixed
+before this module was created -- today's legacy FPR is a real, meaningful, per-candidate-varying
+number (see context.py::false_positive_rate's docstring), it just isn't gated on. F(q) exists for
+a different reason than "legacy FPR is broken": it thresholds each candidate's detections at the
+(1-q) quantile of its OWN control-case score distribution -- the Hippke & Heller (2019)
+matched-FPR protocol -- so recall is only claimed at a controlled false-alarm rate RELATIVE TO
+THAT CANDIDATE, resisting the specific gaming vector of a candidate that inflates recall by
+scoring everything highly, which legacy FPR's recovery-floor definition does not resist the same
+way.
 """
 
 from __future__ import annotations

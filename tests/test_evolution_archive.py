@@ -372,3 +372,16 @@ def test_end_to_end_semantic_determinism(tmp_path, monkeypatch):
     _patch_baseline(monkeypatch)
     second = _run_once(tmp_path, "b", monkeypatch)
     assert first == second
+
+
+def test_fpr_regression_tolerance_defaults_to_zero_and_round_trips(tmp_path):
+    """Default flags any legacy-FPR regression at all (no nonzero noise tolerance is picked --
+    see the field's own docstring for why), and survives a YAML round trip like every other
+    SelectionConfig field."""
+    from transitforge.evolution.archive import load_selection_config
+
+    assert SelectionConfig().fpr_regression_tolerance == 0.0
+
+    path = tmp_path / "selection.yaml"
+    path.write_text("fpr_regression_tolerance: 0.05\n")
+    assert load_selection_config(path).fpr_regression_tolerance == 0.05
