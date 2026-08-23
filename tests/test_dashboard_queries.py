@@ -314,12 +314,18 @@ def test_load_recent_evaluation_events_since_id_and_run_id_filtering(tmp_path):
     store.insert_run("run-a", "2026-08-22T00:00:00", 1, 1, "m", "smoke", 1)
     store.insert_run("run-b", "2026-08-22T01:00:00", 1, 1, "m", "smoke", 2)
     cid = store.insert_candidate(1, None, "idea", "code", "stage3", run_id="run-a")
+    # A distinct candidate_id for run-b -- a real candidate always belongs to exactly one run
+    # (candidates.run_id), and evaluation_events' (candidate_id, stage, tic_id, case_label, seed)
+    # dedup key (see store.py) is only unique WITHIN one candidate, so reusing `cid` across two
+    # "runs" here would collide on an identical (tic_id, case, seed) key and silently drop the
+    # second insert.
+    cid_b = store.insert_candidate(1, None, "idea", "code", "stage3", run_id="run-b")
 
     store.insert_evaluation_event("run-a", 1, cid, "v0", "weak", 1, "stage3", "exact", 0.9, 1.0)
     store.insert_evaluation_event(
         "run-a", 1, cid, "v1", "weak", 1, "stage3", "not_recovered", 0.1, 1.0
     )
-    store.insert_evaluation_event("run-b", 1, cid, "v0", "weak", 1, "stage3", "exact", 0.9, 1.0)
+    store.insert_evaluation_event("run-b", 1, cid_b, "v0", "weak", 1, "stage3", "exact", 0.9, 1.0)
     store.close()
 
     # Defaults to the most recently STARTED run -- run-b started later.

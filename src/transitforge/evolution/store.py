@@ -292,6 +292,46 @@ _MIGRATIONS = [
     # ...) that would make prior fitness/threshold values not comparable. See
     # loop.py::_hash_selection_config.
     "ALTER TABLE runs ADD COLUMN selection_config_hash TEXT",
+    # Per-evaluation idempotent resume (evolution/loop.py::_resume_one_candidate): evaluation_events
+    # previously only stored the OUTPUT of an evaluation (status/score), not enough to reconstruct
+    # a full recall_by_case-shaped row for a resumed candidate -- injected_rp_rs/true_period_days
+    # were computed by _eval_one but discarded, and recovered_period_days was never captured at
+    # all. Needed so a resumed stage's merged row set (already-recorded + freshly-computed) is
+    # shape-identical to a fully-fresh run's, not a degraded reconstruction. NULL for all
+    # pre-migration rows -- see scripts/backfill_evaluation_event_periods.py, and
+    # get_completed_evaluation_rows' explicit exclusion of injected-case rows that a backfill
+    # couldn't reconstruct (falls back to a live re-run for just that item, which is safe).
+    "ALTER TABLE evaluation_events ADD COLUMN injected_rp_rs REAL",
+    "ALTER TABLE evaluation_events ADD COLUMN true_period_days REAL",
+    "ALTER TABLE evaluation_events ADD COLUMN recovered_period_days REAL",
+    # Same feature: a resumed generation must not let a freshly-dispatched candidate draw the same
+    # archive.sample_parents(gen, slot) slot an orphaned pending candidate (or any past crashed
+    # attempt) already used -- that would silently reproduce that draw's exact parent/inspiration
+    # pair. NULL for legacy rows; get_next_available_slot only reasons about parent_samples (which
+    # always has slot), not this column, so a NULL here never causes a wrong answer -- it just
+    # means a legacy candidate's original slot can't be recovered if it's ever orphaned.
+    "ALTER TABLE candidates ADD COLUMN slot INTEGER",
+]
+
+# evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
+# per (star, case, seed) work item a candidate's funnel evaluates. By construction (the run
+# advisory lock guarantees no concurrent duplicate attempt, and _run_stage's resume path filters
+# already-recorded keys out of its work list before dispatch -- see funnel.py) a second insert for
+# the same key should never happen; this unique index + insert_evaluation_event's INSERT OR IGNORE
+# is defense-in-depth against a future bug reintroducing a double-write, not load-bearing for
+# resume correctness itself. Applied as a guarded migration (dedup pass first, in case some DB
+# somewhere already has a duplicate key from before this index existed) rather than a bare
+# `_SCHEMA` statement, because `_SCHEMA`'s executescript is NOT wrapped in the try/except that
+# guards `_MIGRATIONS` below -- an un-guarded CREATE UNIQUE INDEX would hard-fail init_schema (and
+# every future `evolve` invocation) on any DB with even one pre-existing duplicate.
+_DEDUP_INDEX_MIGRATIONS = [
+    "DELETE FROM evaluation_events WHERE rowid NOT IN "
+    "(SELECT MIN(rowid) FROM evaluation_events "
+    " GROUP BY candidate_id, stage, tic_id, case_label, seed)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_evaluation_events_dedup_key "
+    "ON evaluation_events (candidate_id, stage, tic_id, case_label, seed)",
+    "CREATE INDEX IF NOT EXISTS idx_evaluation_events_candidate_stage "
+    "ON evaluation_events (candidate_id, stage)",
 ]
 
 
@@ -325,6 +365,21 @@ class EvolutionStore:
                     self._conn.execute(migration)
                 except sqlite3.OperationalError:
                     pass  # column already exists (DB predates this migration, or already migrated)
+            index_exists = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+                "AND name = 'idx_evaluation_events_dedup_key'"
+            ).fetchone()
+            if not index_exists:
+                # The DELETE dedup pass is only meaningful (and only cheap) the first time this
+                # index is created -- once it exists, INSERT OR IGNORE + the index itself prevent
+                # any new duplicates, so re-scanning the whole table on every future init_schema()
+                # call (i.e. every `evolve`/`benchmark`/`replay` invocation, for the life of the DB)
+                # would be pure wasted I/O for no benefit.
+                for migration in _DEDUP_INDEX_MIGRATIONS:
+                    try:
+                        self._conn.execute(migration)
+                    except sqlite3.OperationalError:
+                        pass  # index/dedup already applied
             self._conn.commit()
 
     def close(self) -> None:
@@ -341,12 +396,13 @@ class EvolutionStore:
         raw_response_text: str | None = None,
         run_id: str | None = None,
         inspiration_ids: list[int] | None = None,
+        slot: int | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO candidates (generation, parent_id, hypothesis, source_code, status, created_at, raw_response_text, run_id, "
-                " inspiration_ids) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " inspiration_ids, slot) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     generation,
                     parent_id,
@@ -357,6 +413,7 @@ class EvolutionStore:
                     raw_response_text,
                     run_id,
                     json.dumps(inspiration_ids) if inspiration_ids else None,
+                    slot,
                 ),
             )
             self._conn.commit()
@@ -589,13 +646,19 @@ class EvolutionStore:
         status: str | None,
         score: float | None,
         elapsed_seconds: float,
+        injected_rp_rs: float | None = None,
+        true_period_days: float | None = None,
+        recovered_period_days: float | None = None,
     ) -> None:
+        """INSERT OR IGNORE: see the `_DEDUP_INDEX_MIGRATIONS` comment -- a second insert for the
+        same (candidate_id, stage, tic_id, case_label, seed) should never happen by construction,
+        this is defense-in-depth, not load-bearing."""
         with self._lock:
             self._conn.execute(
-                "INSERT INTO evaluation_events "
+                "INSERT OR IGNORE INTO evaluation_events "
                 "(run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score, "
-                " elapsed_seconds, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " elapsed_seconds, created_at, injected_rp_rs, true_period_days, recovered_period_days) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     generation,
@@ -608,6 +671,9 @@ class EvolutionStore:
                     score,
                     elapsed_seconds,
                     datetime.now().isoformat(),
+                    injected_rp_rs,
+                    true_period_days,
+                    recovered_period_days,
                 ),
             )
             self._conn.commit()
@@ -1008,6 +1074,80 @@ class EvolutionStore:
                 "SELECT population, model FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
             return (row["population"], row["model"]) if row else None
+
+    def get_completed_evaluation_rows(
+        self, candidate_id: int, stage: str
+    ) -> dict[tuple[str, str, int], dict]:
+        """Every `evaluation_events` row already recorded for (candidate_id, stage), keyed by
+        (tic_id, case_label, seed) -- the natural work-item identity `_run_stage` (funnel.py) uses
+        to decide what's already done vs. still missing when resuming an orphaned candidate.
+        Regardless of `status`: a crash-tolerant crash is a legitimate completed outcome (counted
+        in scoring), not a "needs retry" signal -- only the ABSENCE of a row means the process died
+        before that work item's sandbox call returned.
+
+        Excludes rows for an injected (non-control) case with NULL `true_period_days` -- either a
+        pre-migration row this candidate's evaluation predates (see the `evaluation_events`
+        migration comment and `scripts/backfill_evaluation_event_periods.py`) or one the backfill
+        couldn't reconstruct. Treating those as "not resumable" and letting `_run_stage` re-run
+        them live is safe (a small amount of redone work); silently using a NULL true_period_days
+        would misclassify a genuinely-recovered injected case as a control row downstream."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT tic_id, case_label, seed, status, score, elapsed_seconds, "
+                "       injected_rp_rs, true_period_days, recovered_period_days "
+                "FROM evaluation_events WHERE candidate_id = ? AND stage = ? "
+                "AND (case_label = 'control' OR true_period_days IS NOT NULL)",
+                (candidate_id, stage),
+            ).fetchall()
+            return {(r["tic_id"], r["case_label"], r["seed"]): dict(r) for r in rows}
+
+    def get_orphaned_pending_candidates(self, run_id: str, generation: int) -> list[dict]:
+        """Every `status='pending'` candidate row for (run_id, generation) -- candidates a prior
+        crashed attempt started (LLM mutation call succeeded, candidate row inserted) but never
+        finished (`run_funnel` never returned, so `update_candidate_status` never fired). Safe to
+        call at resume-start: `run_evolution` can only proceed once `_run_lock` (loop.py) confirms
+        the prior holder's PID is dead, so any 'pending' row found here is guaranteed orphaned, not
+        concurrently in-flight in another process. Returns ALL matches, not just the most recent
+        attempt's -- a generation can accumulate orphans from multiple distinct historical crash
+        attempts, and every one represents sunk sandbox-evaluation work worth finishing. Ordered by
+        `id ASC` purely for deterministic iteration in callers."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, hypothesis, source_code, parent_id, inspiration_ids, slot "
+                "FROM candidates WHERE run_id = ? AND generation = ? AND status = 'pending' "
+                "ORDER BY id ASC",
+                (run_id, generation),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def get_terminal_candidate_count_for_generation(self, run_id: str, generation: int) -> int:
+        """Count of candidates for (run_id, generation) that are NOT status='pending' -- already
+        reached a terminal outcome (passed/rejected at some stage, llm_invalid_output,
+        skipped_duplicate). Used alongside `get_orphaned_pending_candidates` to compute how many
+        `population` slots are already spoken for before generating fresh LLM candidates."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM candidates "
+                "WHERE run_id = ? AND generation = ? AND status != 'pending'",
+                (run_id, generation),
+            ).fetchone()
+            return int(row["n"])
+
+    def get_next_available_slot(self, run_id: str, generation: int) -> int:
+        """`COALESCE(MAX(slot), -1) + 1` over `parent_samples` for (run_id, generation).
+        Guarantees a newly-dispatched fresh candidate during a resume gets a slot number that has
+        never been drawn before for this generation in ANY past attempt, so
+        `archive.sample_parents(gen, slot)` never reproduces a draw an orphan (or a lost/abandoned
+        past candidate) already used -- which would otherwise silently duplicate that draw's exact
+        parent/inspiration pair. Does not retroactively deduplicate `parent_samples` rows from past
+        non-idempotent crash-resume cycles -- only guarantees no NEW collisions going forward."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(slot), -1) AS max_slot FROM parent_samples "
+                "WHERE run_id = ? AND generation = ?",
+                (run_id, generation),
+            ).fetchone()
+            return int(row["max_slot"]) + 1
 
     def get_last_completed_generation(
         self, manifest_hash: str, seed: int, funnel_config_hash: str

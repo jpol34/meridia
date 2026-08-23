@@ -245,6 +245,13 @@ class EvaluationEvent:
     run_id: str = ""
     generation: int = 0
     candidate_id: int = 0
+    # Reconstruction fields for per-evaluation idempotent resume (evolution/loop.py::
+    # _resume_one_candidate) -- a resumed stage needs to rebuild a full `rows` dict (see the
+    # literals in `_run_stage` below) from a stored event alone, without re-deriving true_period
+    # etc. from scratch. None for a control evaluation (true_period is always None there too).
+    injected_rp_rs: float | None = None
+    true_period_days: float | None = None
+    recovered_period_days: float | None = None
 
 
 def _run_stage(
@@ -262,6 +269,7 @@ def _run_stage(
     control_seeds: tuple[int, ...] | None = None,
     stage_name: str = "",
     on_evaluation: Callable[[EvaluationEvent], None] | None = None,
+    completed_rows: dict[tuple[str, str, int], dict] | None = None,
 ) -> StageOutcome:
     """Returns a `StageOutcome`. A star that can't even be downloaded/cleaned is skipped (infra
     failure, same isolation philosophy as evaluation/baseline_benchmark.py). `crash_error` carries
@@ -324,9 +332,20 @@ def _run_stage(
     `EvaluationEvent` (tagged with `stage_name`) per work item, right after that item's sandbox
     invocation returns -- both the crash and success paths emit (a crash emits status="crashed",
     never a skipped event). Structured, per-evaluation channel distinct from `_run_stage`'s own
-    return value/the crash-tracking above; see `EvaluationEvent`."""
+    return value/the crash-tracking above; see `EvaluationEvent`.
+
+    `completed_rows`: per-evaluation idempotent resume (evolution/loop.py::_resume_one_candidate).
+    Keyed by `(tic_id, case_label, seed)` -- from `EvolutionStore.get_completed_evaluation_rows`.
+    When given, any work item whose key is present is skipped entirely (the sandbox is never
+    invoked for it) and its stored outcome is folded into `rows`/`eval_count`/`crash_count`/
+    `elapsed_added` exactly as if it had just been computed fresh in this call -- so the crash-rate
+    gate and cumulative runtime budget still see the full stage's history, not just what's newly
+    run. `None` (the default) is a complete no-op: zero behavior change from before this feature
+    existed. A `crash_tolerant=False` stage (stage1) with any preloaded crashed item rejects
+    immediately, before dispatching anything fresh -- replaying an intolerant-stage crash must
+    still reject the candidate exactly as a live crash would."""
     stage_seeds = seeds if seeds is not None else (seed,)
-    work_items = [
+    all_work_items = [
         (entry, case, sd)
         for entry in star_entries
         for case in cases
@@ -336,6 +355,60 @@ def _run_stage(
             else stage_seeds
         )
     ]
+
+    rows: list[dict] = []
+    elapsed_added = 0.0
+    crash_count = 0
+    eval_count = 0
+    last_crash_error: str | None = None
+    last_crash_stdout: str | None = None
+    last_crash_stderr: str | None = None
+
+    if completed_rows:
+        work_items = [
+            item
+            for item in all_work_items
+            if (item[0].tic_id, item[1].label, item[2]) not in completed_rows
+        ]
+        for (tic_id, case_label, sd), ev in completed_rows.items():
+            eval_count += 1
+            elapsed_added += ev["elapsed_seconds"] or 0.0
+            if ev["status"] == "crashed":
+                crash_count += 1
+                crash_error = f"{tic_id}/{case_label}/seed{sd}: (from a prior resumed attempt)"
+                last_crash_error = crash_error
+                last_crash_stdout = None
+                last_crash_stderr = None
+                if not crash_tolerant:
+                    return StageOutcome(rows, elapsed_added, True, False, crash_error)
+                if ev["true_period_days"] is not None:
+                    rows.append(
+                        {
+                            "tic_id": tic_id,
+                            "seed": sd,
+                            "case": case_label,
+                            "injected_rp_rs": ev["injected_rp_rs"],
+                            "true_period_days": ev["true_period_days"],
+                            "recovered_period_days": None,
+                            "status": RecoveryStatus.NOT_RECOVERED.value,
+                            "top_score": None,
+                        }
+                    )
+                continue
+            rows.append(
+                {
+                    "tic_id": tic_id,
+                    "seed": sd,
+                    "case": case_label,
+                    "injected_rp_rs": ev["injected_rp_rs"],
+                    "true_period_days": ev["true_period_days"],
+                    "recovered_period_days": ev["recovered_period_days"],
+                    "status": ev["status"],
+                    "top_score": ev["score"],
+                }
+            )
+    else:
+        work_items = all_work_items
 
     def _eval_one(item: tuple) -> tuple | None:
         entry, case, sd = item
@@ -380,18 +453,17 @@ def _run_stage(
                     score=event_score,
                     elapsed_seconds=sandbox_result.elapsed_seconds,
                     timestamp=datetime.now().isoformat(),
+                    injected_rp_rs=case.rp_rs,
+                    true_period_days=true_period,
+                    recovered_period_days=(
+                        event_top.period_days
+                        if sandbox_result.error is None and event_top is not None
+                        else None
+                    ),
                 )
             )
 
         return entry, case, sd, true_period, sandbox_result
-
-    rows: list[dict] = []
-    elapsed_added = 0.0
-    crash_count = 0
-    eval_count = 0
-    last_crash_error: str | None = None
-    last_crash_stdout: str | None = None
-    last_crash_stderr: str | None = None
 
     idx = 0
     batch_size = max(1, max_concurrent_evaluations)
@@ -514,6 +586,7 @@ def run_funnel(
     star_cache: _PreparedStarCache | None = None,
     max_concurrent_evaluations: int = 1,
     on_evaluation: Callable[[EvaluationEvent], None] | None = None,
+    completed_by_stage: dict[str, dict[tuple[str, str, int], dict]] | None = None,
 ) -> CandidateFunnelResult:
     """Stage 0-3 staged funnel. Only ever reads `manifest.stars_in_split(SplitName.DEV)` /
     `(SplitName.VALIDATION)` -- no parameter here accepts or can express SplitName.HOLDOUT, so
@@ -527,7 +600,15 @@ def run_funnel(
 
     `on_evaluation`: optional callback invoked once per (star, case, seed) work item, right after
     its sandbox invocation returns -- see `EvaluationEvent`. Passed through unchanged to every
-    `_run_stage` call below, each supplying its own stage name."""
+    `_run_stage` call below, each supplying its own stage name.
+
+    `completed_by_stage`: per-evaluation idempotent resume -- `{"stage1": {...}, "stage2": {...},
+    "stage3": {...}}`, each value a `(tic_id, case_label, seed) -> row` mapping from
+    `EvolutionStore.get_completed_evaluation_rows`. Only stages with recorded history need be
+    present; passed straight through to the matching `_run_stage` call as `completed_rows`. `None`
+    (the default) behaves exactly as before this feature existed. Stage0 is always re-run
+    unconditionally regardless of this parameter -- it's a static, instant, no-I/O check with no
+    `evaluation_events` row and nothing to skip."""
     violations = validate_candidate_source(candidate_source)
     if violations:
         return CandidateFunnelResult(
@@ -565,6 +646,7 @@ def run_funnel(
         max_concurrent_evaluations=max_concurrent_evaluations,
         stage_name="stage1",
         on_evaluation=on_evaluation,
+        completed_rows=(completed_by_stage or {}).get("stage1"),
     )
     cumulative_seconds += stage1_outcome.elapsed_seconds_added
     stage_runtimes["stage1"] = stage1_outcome.elapsed_seconds_added
@@ -606,6 +688,7 @@ def run_funnel(
         max_concurrent_evaluations=max_concurrent_evaluations,
         stage_name="stage2",
         on_evaluation=on_evaluation,
+        completed_rows=(completed_by_stage or {}).get("stage2"),
     )
     stage2_rows = stage2_outcome.rows
     cumulative_seconds += stage2_outcome.elapsed_seconds_added
@@ -671,6 +754,7 @@ def run_funnel(
         control_seeds=stage3_control_seeds,
         stage_name="stage3",
         on_evaluation=on_evaluation,
+        completed_rows=(completed_by_stage or {}).get("stage3"),
     )
     stage3_rows = stage3_outcome.rows
     cumulative_seconds += stage3_outcome.elapsed_seconds_added
