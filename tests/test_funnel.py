@@ -953,3 +953,184 @@ def test_on_evaluation_defaults_to_none_and_run_funnel_still_works(
     )
 
     assert result.stage_reached == "stage3"
+
+
+# --- Per-evaluation idempotent resume (`completed_by_stage`) -----------------------------
+
+
+def _events_by_stage(events: list) -> dict[str, dict[tuple[str, str, int], dict]]:
+    by_stage: dict[str, dict[tuple[str, str, int], dict]] = {}
+    for e in events:
+        by_stage.setdefault(e.stage, {})[(e.tic_id, e.case, e.seed)] = {
+            "tic_id": e.tic_id,
+            "case_label": e.case,
+            "seed": e.seed,
+            "status": e.status,
+            "score": e.score,
+            "elapsed_seconds": e.elapsed_seconds,
+            "injected_rp_rs": e.injected_rp_rs,
+            "true_period_days": e.true_period_days,
+            "recovered_period_days": e.recovered_period_days,
+        }
+    return by_stage
+
+
+def test_run_funnel_resume_skips_sandbox_for_already_completed_stages(
+    monkeypatch, make_synthetic_light_curve
+):
+    """A resumed candidate whose stage1+stage2 are 100% covered by history must not invoke the
+    sandbox at all for those stages -- only stage3's fresh work should hit it."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    fake1, count1 = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake1)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    config = FunnelConfig(stage1_n_dev_stars=1)
+    collected: list = []
+    first_result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        config,
+        300.0,
+        champion_recall_score=None,
+        on_evaluation=collected.append,
+    )
+    assert first_result.passed is True
+    assert count1["n"] > 0
+    by_stage = _events_by_stage(collected)
+    assert set(by_stage) == {"stage1", "stage2", "stage3"}
+
+    fake2, count2 = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake2)
+    resumed_result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        config,
+        300.0,
+        champion_recall_score=None,
+        completed_by_stage={"stage1": by_stage["stage1"], "stage2": by_stage["stage2"]},
+    )
+
+    assert resumed_result.passed is True
+    assert resumed_result.recall_score == pytest.approx(first_result.recall_score)
+    # Only stage3's work items should have hit the sandbox fresh -- stage1/stage2 fully skipped.
+    assert count2["n"] == len(by_stage["stage3"])
+
+
+def test_run_stage_crash_tolerant_counts_preloaded_crashes_toward_max_crash_fraction(
+    monkeypatch, make_synthetic_light_curve
+):
+    """Preloaded (already-recorded) crashes must count toward `max_crash_fraction` exactly like a
+    live crash would -- otherwise a resumed candidate could silently dodge a rejection its crash
+    history actually earns."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    # Stage2 work items = 3 dev stars x 3 pre-stage3 cases (easy/moderate/weak), single seed=1.
+    # Mark 5 of the 9 as already-crashed -- combined with the 4 remaining fresh (successful) evals
+    # that's a 5/9 (~0.556) crash rate, over the default 0.5 max_crash_fraction.
+    crashed_keys = [
+        ("d1", "easy", 1),
+        ("d1", "moderate", 1),
+        ("d1", "weak", 1),
+        ("d2", "easy", 1),
+        ("d2", "moderate", 1),
+    ]
+    completed_stage2 = {
+        key: {
+            "tic_id": key[0],
+            "case_label": key[1],
+            "seed": key[2],
+            "status": "crashed",
+            "score": None,
+            "elapsed_seconds": 1.0,
+            "injected_rp_rs": 0.1,
+            "true_period_days": _FIXED_PERIOD,
+            "recovered_period_days": None,
+        }
+        for key in crashed_keys
+    }
+
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=1),
+        300.0,
+        champion_recall_score=None,
+        completed_by_stage={"stage2": completed_stage2},
+    )
+
+    assert result.stage_reached == "stage2"
+    assert result.passed is False
+    assert "crash rate" in result.error
+
+
+def test_run_funnel_stage1_rejects_immediately_on_a_preloaded_crash_without_sandbox_calls(
+    monkeypatch, make_synthetic_light_curve
+):
+    """Stage1 is `crash_tolerant=False` -- replaying a preloaded crash for it must reject the
+    candidate immediately, exactly as a live stage1 crash would, without invoking the sandbox for
+    anything (not even other stage1 items, matching the live intolerant-crash fast-abort)."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    fake, count = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    # Stage1 (stage1_n_dev_stars=1) work items = d1 x 3 pre-stage3 cases, single seed=1.
+    completed_stage1 = {
+        ("d1", "easy", 1): {
+            "tic_id": "d1",
+            "case_label": "easy",
+            "seed": 1,
+            "status": "crashed",
+            "score": None,
+            "elapsed_seconds": 1.0,
+            "injected_rp_rs": 0.12,
+            "true_period_days": _FIXED_PERIOD,
+            "recovered_period_days": None,
+        },
+        ("d1", "moderate", 1): {
+            "tic_id": "d1",
+            "case_label": "moderate",
+            "seed": 1,
+            "status": "exact",
+            "score": 0.9,
+            "elapsed_seconds": 1.0,
+            "injected_rp_rs": 0.06,
+            "true_period_days": _FIXED_PERIOD,
+            "recovered_period_days": _FIXED_PERIOD,
+        },
+        ("d1", "weak", 1): {
+            "tic_id": "d1",
+            "case_label": "weak",
+            "seed": 1,
+            "status": "exact",
+            "score": 0.9,
+            "elapsed_seconds": 1.0,
+            "injected_rp_rs": 0.025,
+            "true_period_days": _FIXED_PERIOD,
+            "recovered_period_days": _FIXED_PERIOD,
+        },
+    }
+
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=1),
+        300.0,
+        champion_recall_score=None,
+        completed_by_stage={"stage1": completed_stage1},
+    )
+
+    assert result.stage_reached == "stage1"
+    assert result.passed is False
+    assert count["n"] == 0

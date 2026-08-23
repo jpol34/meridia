@@ -513,3 +513,155 @@ def test_insert_run_persists_selection_config_hash(store):
         "SELECT selection_config_hash FROM runs WHERE run_id = ?", ("run1",)
     ).fetchone()
     assert row["selection_config_hash"] == "selhash-a"
+
+
+# --- Per-evaluation idempotent resume -----------------------------------------------------
+
+
+def test_get_completed_evaluation_rows_returns_recorded_keys_regardless_of_status(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_evaluation_event(
+        "run1",
+        1,
+        candidate_id,
+        "tic-crashed",
+        "weak",
+        42,
+        "stage2",
+        "crashed",
+        None,
+        1.0,
+        injected_rp_rs=0.02,
+        true_period_days=2.7,
+    )
+    store.insert_evaluation_event(
+        "run1",
+        1,
+        candidate_id,
+        "tic-recovered",
+        "weak",
+        42,
+        "stage2",
+        "exact",
+        0.9,
+        1.0,
+        injected_rp_rs=0.02,
+        true_period_days=3.5,
+        recovered_period_days=3.5,
+    )
+    store.insert_evaluation_event(
+        "run1",
+        1,
+        candidate_id,
+        "tic-miss",
+        "weak",
+        42,
+        "stage2",
+        "not_recovered",
+        None,
+        1.0,
+        injected_rp_rs=0.02,
+        true_period_days=4.1,
+    )
+
+    rows = store.get_completed_evaluation_rows(candidate_id, "stage2")
+    assert set(rows.keys()) == {
+        ("tic-crashed", "weak", 42),
+        ("tic-recovered", "weak", 42),
+        ("tic-miss", "weak", 42),
+    }
+    assert rows[("tic-recovered", "weak", 42)]["true_period_days"] == pytest.approx(3.5)
+
+
+def test_get_completed_evaluation_rows_scoped_by_candidate_and_stage(store):
+    c1 = store.insert_candidate(1, None, "hyp1", "code1", "pending")
+    c2 = store.insert_candidate(1, None, "hyp2", "code2", "pending")
+    kw = dict(injected_rp_rs=0.02, true_period_days=3.5, recovered_period_days=3.5)
+    store.insert_evaluation_event(
+        "run1", 1, c1, "tic1", "weak", 42, "stage1", "exact", 0.9, 1.0, **kw
+    )
+    store.insert_evaluation_event(
+        "run1", 1, c1, "tic1", "weak", 42, "stage2", "exact", 0.9, 1.0, **kw
+    )
+    store.insert_evaluation_event(
+        "run1", 1, c2, "tic1", "weak", 42, "stage1", "exact", 0.9, 1.0, **kw
+    )
+
+    assert len(store.get_completed_evaluation_rows(c1, "stage1")) == 1
+    assert len(store.get_completed_evaluation_rows(c1, "stage2")) == 1
+    assert len(store.get_completed_evaluation_rows(c2, "stage1")) == 1
+    assert len(store.get_completed_evaluation_rows(c2, "stage2")) == 0
+
+
+def test_get_completed_evaluation_rows_excludes_injected_case_with_null_true_period(store):
+    """A pre-migration (or un-backfilled) row for an injected case has no true_period_days --
+    treating it as resumable would misclassify a genuinely-recovered case as a control row
+    downstream, so it must be excluded (falls back to a live re-run for just that item)."""
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_evaluation_event(
+        "run1", 1, candidate_id, "tic1", "weak", 42, "stage2", "exact", 0.9, 1.0
+    )  # true_period_days left NULL, case_label != 'control'
+    store.insert_evaluation_event(
+        "run1", 1, candidate_id, "tic1", "control", 42, "stage2", None, None, 1.0
+    )  # control rows are always resumable regardless of true_period_days
+
+    rows = store.get_completed_evaluation_rows(candidate_id, "stage2")
+    assert set(rows.keys()) == {("tic1", "control", 42)}
+
+
+def test_insert_evaluation_event_is_idempotent_on_exact_duplicate_key(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    kw = dict(injected_rp_rs=0.02, true_period_days=3.5)
+    store.insert_evaluation_event(
+        "run1",
+        1,
+        candidate_id,
+        "tic1",
+        "weak",
+        42,
+        "stage2",
+        "exact",
+        0.9,
+        1.0,
+        recovered_period_days=3.5,
+        **kw,
+    )
+    store.insert_evaluation_event(
+        "run1", 1, candidate_id, "tic1", "weak", 42, "stage2", "crashed", None, 5.0, **kw
+    )
+
+    rows = store.get_completed_evaluation_rows(candidate_id, "stage2")
+    assert len(rows) == 1
+    assert rows[("tic1", "weak", 42)]["status"] == "exact"  # first insert wins, second is ignored
+
+
+def test_get_orphaned_pending_candidates_returns_all_pending_ordered_by_id(store):
+    c1 = store.insert_candidate(3, None, "hyp1", "code1", "pending", run_id="run1")
+    c2 = store.insert_candidate(3, None, "hyp2", "code2", "passed_stage3", run_id="run1")
+    c3 = store.insert_candidate(3, None, "hyp3", "code3", "pending", run_id="run1")
+    store.insert_candidate(3, None, "hyp4", "code4", "pending", run_id="run2")  # different run
+    store.insert_candidate(4, None, "hyp5", "code5", "pending", run_id="run1")  # different gen
+
+    orphans = store.get_orphaned_pending_candidates("run1", 3)
+    assert [o["id"] for o in orphans] == [c1, c3]
+    assert c2 not in [o["id"] for o in orphans]
+
+
+def test_get_terminal_candidate_count_for_generation_excludes_pending(store):
+    store.insert_candidate(3, None, "hyp1", "code1", "pending", run_id="run1")
+    store.insert_candidate(3, None, "hyp2", "code2", "rejected_at_stage2", run_id="run1")
+    store.insert_candidate(3, None, "hyp3", "code3", "llm_invalid_output", run_id="run1")
+
+    assert store.get_terminal_candidate_count_for_generation("run1", 3) == 2
+
+
+def test_get_next_available_slot_follows_max_recorded_slot(store):
+    assert store.get_next_available_slot("run1", 3) == 0
+
+    store.insert_parent_sample("run1", 3, 0, None, None, 0.5, "key0")
+    store.insert_parent_sample("run1", 3, 1, None, None, 0.5, "key1")
+    assert store.get_next_available_slot("run1", 3) == 2
+
+    # A later, distinct generation/run is unaffected.
+    assert store.get_next_available_slot("run1", 4) == 0
+    assert store.get_next_available_slot("run2", 3) == 0

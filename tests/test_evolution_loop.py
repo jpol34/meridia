@@ -1325,7 +1325,12 @@ def test_resume_continues_generation_counter_under_same_run_id(monkeypatch, stor
     assert n_runs == 1
 
 
-def test_resume_ignores_orphaned_partial_generation_candidates(monkeypatch, store):
+def test_resume_leaves_terminal_status_candidates_from_a_partial_generation_alone(
+    monkeypatch, store
+):
+    """Only `status='pending'` candidates are orphans that per-evaluation resume picks back up
+    (see `get_orphaned_pending_candidates`) -- a candidate that already reached a terminal status
+    (like `passed_stage3` here) before the crash is left exactly as-is, re-run or not."""
     _patch_baseline(monkeypatch)
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
     manifest = _manifest()
@@ -1378,6 +1383,228 @@ def test_resume_ignores_orphaned_partial_generation_candidates(monkeypatch, stor
         "SELECT id FROM candidates WHERE id = ?", (orphan_id,)
     ).fetchone()
     assert orphan_candidate is not None
+
+
+def test_resume_resumes_orphaned_pending_candidate_without_new_llm_call(monkeypatch, store):
+    """The core per-evaluation idempotent resume behavior: a `status='pending'` orphan at the
+    resume target generation gets picked back up via `_resume_one_candidate` (no new LLM call,
+    same candidate_id) instead of being abandoned in favor of a freshly-generated candidate."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    orphan_id = store.insert_candidate(
+        2, None, "orphan hypothesis", "ORPHAN_SOURCE", "pending", run_id=run_id
+    )
+
+    calls = []
+
+    def _recording_run_funnel(source, *a, **kw):
+        calls.append((source, kw.get("completed_by_stage")))
+        return _passing_funnel_result(0.01)
+
+    monkeypatch.setattr(loop_module, "run_funnel", _recording_run_funnel)
+    resume_provider = FakeLLMProvider()
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=resume_provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+    )
+
+    # population=1 was already fully covered by the one orphan -- no fresh LLM-generated
+    # candidate was needed.
+    assert resume_provider.calls == 0
+    orphan_calls = [c for c in calls if c[0] == "ORPHAN_SOURCE"]
+    assert len(orphan_calls) == 1
+    assert orphan_calls[0][1] == {}  # no prior evaluation_events recorded for this orphan
+
+    orphan_status = store._conn.execute(
+        "SELECT status FROM candidates WHERE id = ?", (orphan_id,)
+    ).fetchone()["status"]
+    assert orphan_status != "pending"
+
+
+def test_resume_population_shortfall_only_generates_missing_slots(monkeypatch, store):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=3,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    store.insert_candidate(2, None, "h1", "TERMINAL_SOURCE", "rejected_at_stage2", run_id=run_id)
+    store.insert_candidate(2, None, "h2", "ORPHAN_SOURCE", "pending", run_id=run_id)
+
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    resume_provider = FakeLLMProvider()
+
+    run_evolution(
+        generations=1,
+        population=3,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=resume_provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+    )
+
+    # 1 terminal + 1 orphan already cover 2 of population=3 -- only 1 fresh LLM call needed.
+    assert resume_provider.calls == 1
+    gen2_count = store._conn.execute(
+        "SELECT COUNT(*) AS n FROM candidates WHERE run_id = ? AND generation = 2", (run_id,)
+    ).fetchone()["n"]
+    assert gen2_count == 3
+
+
+def test_resume_finishes_surplus_orphans_beyond_population(monkeypatch, store):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    orphan1 = store.insert_candidate(2, None, "h1", "ORPHAN_1", "pending", run_id=run_id)
+    orphan2 = store.insert_candidate(2, None, "h2", "ORPHAN_2", "pending", run_id=run_id)
+
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    resume_provider = FakeLLMProvider()
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=resume_provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+    )
+
+    # already_covered (2 orphans) >= population (1) -- no new LLM candidates, but BOTH orphans
+    # still get finished, not just capped at `population`.
+    assert resume_provider.calls == 0
+    statuses = {
+        row["id"]: row["status"]
+        for row in store._conn.execute(
+            "SELECT id, status FROM candidates WHERE id IN (?, ?)", (orphan1, orphan2)
+        ).fetchall()
+    }
+    assert statuses[orphan1] != "pending"
+    assert statuses[orphan2] != "pending"
+
+
+def test_resume_avoids_slot_collision_with_prior_parent_samples(monkeypatch, store):
+    """A fresh candidate created during a resume must never draw an
+    `archive.sample_parents(gen, slot)` slot a past attempt already drew (even one whose
+    candidate is completely lost, e.g. crashed before `insert_candidate` ran) -- reusing that
+    slot would silently reproduce that draw's exact parent/inspiration pair."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    store.insert_parent_sample(run_id, 2, 0, None, None, 0.5, "prior-key")
+
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+    )
+
+    slots = {
+        row["slot"]
+        for row in store._conn.execute(
+            "SELECT slot FROM parent_samples WHERE run_id = ? AND generation = 2", (run_id,)
+        ).fetchall()
+    }
+    assert slots == {0, 1}  # the fresh candidate drew slot 1, not colliding with the prior slot 0
 
 
 def test_resume_champion_state_is_scoped_to_the_resumed_run_id_not_scope_wide(store):

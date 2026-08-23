@@ -36,6 +36,7 @@ from transitforge.evolution.context import (
 )
 from transitforge.evolution.fitness import item_universe_from_rows, unique_failures
 from transitforge.evolution.funnel import (
+    CandidateFunnelResult,
     EvaluationEvent,
     FunnelConfig,
     _PreparedStarCache,
@@ -396,6 +397,7 @@ def _evaluate_one_candidate(
             raw_response_text=last_response_text,
             run_id=run_id,
             inspiration_ids=inspiration_ids,
+            slot=slot,
         )
         log(
             f"  candidate {candidate_id}: llm_invalid_output "
@@ -419,6 +421,7 @@ def _evaluate_one_candidate(
                 "skipped_duplicate",
                 run_id=run_id,
                 inspiration_ids=inspiration_ids,
+                slot=slot,
             )
             log(
                 f"  candidate {candidate_id}: skipped_duplicate (matches an already-tried candidate's source)"
@@ -435,6 +438,7 @@ def _evaluate_one_candidate(
         "pending",
         run_id=run_id,
         inspiration_ids=inspiration_ids,
+        slot=slot,
     )
 
     def _on_evaluation(event: EvaluationEvent) -> None:
@@ -449,6 +453,9 @@ def _evaluate_one_candidate(
             event.status,
             event.score,
             event.elapsed_seconds,
+            injected_rp_rs=event.injected_rp_rs,
+            true_period_days=event.true_period_days,
+            recovered_period_days=event.recovered_period_days,
         )
 
     # Stage2's cheap-triage gate compares against the FIXED BLS baseline dev score, not the
@@ -468,6 +475,25 @@ def _evaluate_one_candidate(
         on_evaluation=_on_evaluation,
     )
 
+    return _finalize_candidate_result(
+        candidate_id, source_code, hypothesis, funnel_result, store, baseline_val_recall, log
+    )
+
+
+def _finalize_candidate_result(
+    candidate_id: int,
+    source_code: str | None,
+    hypothesis: str | None,
+    funnel_result: CandidateFunnelResult,
+    store: EvolutionStore,
+    baseline_val_recall: list[dict],
+    log: Callable[[str], None],
+) -> _CandidateEvalResult:
+    """Shared tail for both a freshly-generated candidate (`_evaluate_one_candidate`) and a
+    resumed one (`_resume_one_candidate`): persists per-stage metrics, updates the terminal
+    status, logs the outcome, and builds the `_CandidateEvalResult` the generation-level reduction
+    consumes. Extracted from `_evaluate_one_candidate`'s previously-inlined post-`run_funnel`
+    logic so both paths share it verbatim rather than duplicating ~80 lines of bookkeeping."""
     for stage_name, records in funnel_result.recall_by_case.items():
         stage_score = recall_score_from_recall_by_case(pd.DataFrame(records)) if records else None
         # FPR needs the raw (pre-aggregation) multi-case rows -- `records` here is the aggregated
@@ -549,6 +575,78 @@ def _evaluate_one_candidate(
         stop_reason=None,
         stage3_raw_rows=funnel_result.stage3_raw_rows,
         hypothesis=hypothesis,
+    )
+
+
+def _resume_one_candidate(
+    gen: int,
+    orphan: dict,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    store: EvolutionStore,
+    budgets: Budgets,
+    funnel_config: FunnelConfig,
+    baseline_dev_score: float | None,
+    baseline_val_recall: list[dict],
+    log: Callable[[str], None],
+    run_id: str,
+    star_cache: _PreparedStarCache,
+) -> _CandidateEvalResult:
+    """Resumes an orphaned `status='pending'` candidate left behind by a crashed prior attempt at
+    this exact generation: reuses its existing `candidate_id`/`source_code`/`hypothesis` (no new
+    LLM call, no new `store.insert_candidate`, no new `parent_samples` row -- its `parent_id`/
+    `inspiration_ids` are already correct from the original attempt), queries
+    `evaluation_events` for already-recorded work items per stage, and re-enters `run_funnel` with
+    that coverage so already-done sandbox evaluations are never re-invoked. Mirrors
+    `_evaluate_one_candidate`'s post-funnel bookkeeping exactly via the shared
+    `_finalize_candidate_result` helper -- only the pre-funnel LLM-generation/insert_candidate
+    prologue differs (there isn't one)."""
+    candidate_id = orphan["id"]
+    source_code = orphan["source_code"]
+    hypothesis = orphan["hypothesis"]
+
+    completed_by_stage = {
+        stage: store.get_completed_evaluation_rows(candidate_id, stage)
+        for stage in ("stage1", "stage2", "stage3")
+    }
+    completed_by_stage = {k: v for k, v in completed_by_stage.items() if v}
+    n_prior_events = sum(len(v) for v in completed_by_stage.values())
+    log(f"  candidate {candidate_id}: resuming ({n_prior_events} prior evaluation(s) recorded)")
+
+    def _on_evaluation(event: EvaluationEvent) -> None:
+        store.insert_evaluation_event(
+            run_id,
+            gen,
+            candidate_id,
+            event.tic_id,
+            event.case,
+            event.seed,
+            event.stage,
+            event.status,
+            event.score,
+            event.elapsed_seconds,
+            injected_rp_rs=event.injected_rp_rs,
+            true_period_days=event.true_period_days,
+            recovered_period_days=event.recovered_period_days,
+        )
+
+    funnel_result = run_funnel(
+        source_code,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        budgets.max_candidate_runtime_seconds,
+        baseline_dev_score,
+        star_cache=star_cache,
+        max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
+        on_evaluation=_on_evaluation,
+        completed_by_stage=completed_by_stage,
+    )
+
+    return _finalize_candidate_result(
+        candidate_id, source_code, hypothesis, funnel_result, store, baseline_val_recall, log
     )
 
 
@@ -1084,16 +1182,41 @@ def _run_evolution_locked(
         )
         gen_start = time_module.perf_counter()
 
+        # Per-evaluation idempotent resume: only on the FIRST generation targeted by this resume
+        # (every later generation in this invocation has never been attempted before, so the
+        # lookup is a guaranteed no-op there) -- discover candidates a prior crashed attempt at
+        # this exact generation left behind (status='pending', never reached a terminal outcome)
+        # so they get finished instead of abandoned again, and cap fresh LLM-generated candidates
+        # at whatever's still needed to reach `population`. `next_slot` ensures a freshly-generated
+        # candidate never reuses a slot number an orphan (or any past attempt) already drew via
+        # archive.sample_parents -- see EvolutionStore.get_next_available_slot.
+        orphans: list[dict] = []
+        n_new_needed = population
+        next_slot = 0
+        if resume and gen == start_generation + 1:
+            orphans = store.get_orphaned_pending_candidates(run_id, gen)
+            terminal_count = store.get_terminal_candidate_count_for_generation(run_id, gen)
+            n_new_needed = max(0, population - (terminal_count + len(orphans)))
+            next_slot = store.get_next_available_slot(run_id, gen)
+            if orphans:
+                _log(
+                    f"Resuming {len(orphans)} orphaned candidate(s) from generation {gen} "
+                    f"before generating {n_new_needed} new one(s)"
+                )
+
         # Parent sampling happens HERE, in the main thread, before the fan-out -- one seeded
         # draw per slot, recorded to parent_samples for the determinism audit trail. The archive
-        # digest and best entry are snapshotted once so every slot sees the same state.
+        # digest and best entry are snapshotted once so every slot sees the same state. Orphans
+        # need no new parent sample -- they already have one (or none, if the crash predated it)
+        # from their original attempt.
         best_entry = archive.best()
         digest = _archive_digest(archive)
         slot_draws = []
-        for slot in range(population):
+        for offset in range(n_new_needed):
+            slot = next_slot + offset
             parent, inspiration, temperature, rng_key = archive.sample_parents(gen, slot)
             diverge = parent.signature != best_entry.signature
-            slot_draws.append((parent, inspiration, diverge))
+            slot_draws.append((slot, parent, inspiration, diverge))
             store.insert_parent_sample(
                 run_id,
                 gen,
@@ -1105,7 +1228,29 @@ def _run_evolution_locked(
             )
 
         with ThreadPoolExecutor(max_workers=max(1, budgets.max_concurrent_candidates)) as executor:
+            # Orphans first (by id, i.e. oldest crashed attempt first -- see
+            # get_orphaned_pending_candidates), then fresh slots by slot index -- a fixed,
+            # reproducible submission order independent of what `population` happened to be in the
+            # original vs. this resuming invocation.
             futures = [
+                executor.submit(
+                    _resume_one_candidate,
+                    gen,
+                    orphan,
+                    manifest,
+                    cache_dir,
+                    seed,
+                    store,
+                    budgets,
+                    funnel_config,
+                    baseline_dev_score,
+                    baseline_val_recall,
+                    _log,
+                    run_id,
+                    star_cache,
+                )
+                for orphan in orphans
+            ] + [
                 executor.submit(
                     _evaluate_one_candidate,
                     gen,
@@ -1133,10 +1278,11 @@ def _run_evolution_locked(
                     run_id,
                     star_cache,
                 )
-                for slot, (parent, inspiration, diverge) in enumerate(slot_draws)
+                for slot, parent, inspiration, diverge in slot_draws
             ]
-            # Slot order, never as_completed: the reduction below (archive insertion, promotion)
-            # must be a deterministic function of the results, not of thread completion timing.
+            # Submission order, never as_completed: the reduction below (archive insertion,
+            # promotion) must be a deterministic function of the results, not of thread completion
+            # timing.
             results = [f.result() for f in futures]
 
         candidates_tried = sum(1 for r in results if r.candidate_id is not None)
