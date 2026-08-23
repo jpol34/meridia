@@ -276,10 +276,23 @@ than silently falling back to a fresh run if there's no matching unfinished run 
 most recent run in scope already completed, or there is none). A per-run advisory lock file
 (`<cache_dir>/run_<run_id>.lock`) prevents two invocations from racing the same `run_id`.
 
+**Resume is idempotent at the per-evaluation level, not just per-generation.** A crash
+mid-generation used to strand `status='pending'` candidates permanently — the next `--resume`
+ignored them and generated a brand-new population, discarding whatever sandbox work/LLM cost had
+already been sunk. `--resume` now discovers those orphaned candidates first and finishes them
+(reusing every already-recorded `evaluation_events` row, skipping the sandbox only for genuinely
+missing work items) before topping up the population with fresh LLM-generated candidates — no cap
+on how many orphans get finished, only new candidates are capped at the population shortfall. See
+`RESEARCH_LOG.md`'s 2026-08-23 entry for the full mechanism (dedup index on `evaluation_events`,
+`candidates.slot` to avoid archive-sampling collisions, cumulative runtime-budget accounting across
+crash/resume cycles).
+
 ### Within-generation concurrency
 
 The `population` candidates in a generation run concurrently (up to `max_concurrent_candidates`,
-default 4), via a `ThreadPoolExecutor` — they're independent of each other within a generation
+default 3 — lowered from 4 to keep the peak sandboxed-subprocess count at 6 instead of 8, easier to
+work alongside on a dev machine; raise it back if CPU headroom isn't a concern), via a
+`ThreadPoolExecutor` — they're independent of each other within a generation
 (each proposed against the same fixed champion, only compared against siblings after all finish).
 Generations themselves stay strictly sequential — generation N+1's prompt depends on generation
 N's actual promotion decision, so there's no equivalent parallelism there.
@@ -337,11 +350,14 @@ Three dials cut this without changing `recall_score`'s definition or the promoti
   `download_light_curve`/`clean_light_curve`/`sample_base_params` through the same names the test
   suite already exercises. Raw FITS downloads were already disk-cached separately
   (`data/cache.py`'s `CacheManifest`) — this only saves the CPU-bound cleaning/sampling on top of
-  that, so it's the smallest win of the three.
+  that, so it's the smallest win of the three. A live run found the download step itself can hang
+  indefinitely (a MAST call with no caller-side bound); `get_or_prepare` now wraps the whole
+  download/clean/sample sequence in a 60s timeout so a single stuck star can no longer permanently
+  occupy one of the run's worker threads — see `RESEARCH_LOG.md`'s 2026-08-23 entry.
 - **`max_concurrent_evaluations_per_candidate`** (`configs/budgets.yaml`, default `2`): star/case
   evaluations within one candidate's funnel run are fully independent (own tempdir, own subprocess)
   and now dispatch in batches of this size via a thread pool instead of strictly one at a time —
-  multiplies against `max_concurrent_candidates` for the real OS-process ceiling (default 4×2=8).
+  multiplies against `max_concurrent_candidates` for the real OS-process ceiling (default 3×2=6).
   Two named, bounded precision costs from batching, not bugs: the runtime-budget check happens
   *between* batches, so overshoot can reach `(batch_size - 1) × per_star_timeout_seconds` instead of
   one eval's worth; and stage1's "reject on first crash" fast-path can run up to `batch_size - 1`

@@ -1075,3 +1075,79 @@ zero-arg default still picks the globally most-recent run by `started_at DESC` (
 manifest/seed/funnel hash), and resume doesn't update `started_at` -- an unrelated `evolve` run
 started between a crash and a `--resume` would still shadow the resumed run in the dashboard's
 default view. Pre-existing limitation, not introduced or fixed by this change.
+
+## 2026-08-23 — Per-evaluation idempotent `--resume`, plus two live-run bugs found and fixed
+
+**Why.** `--resume` (previous entry) was only idempotent at the *generation* level:
+`get_last_completed_generation` treats a generation as done once its `generations` row is written,
+which happens once, after the whole population finishes. A crash mid-generation left
+`status='pending'` candidates permanently stranded, and the next resume generated a brand-new
+population instead of picking them up. Not theoretical -- live DB inspection of run
+`7341a59e758b4522878fcc80cf9b0a9d` showed generation 3 attempted 8 separate times across two days,
+each abandoning the last; candidate 63 alone had 668 sunk `evaluation_events` rows (deep into
+stage3) permanently stuck at `status='pending'`, a fully-billed LLM call and substantial sandbox
+evaluation thrown away every crash cycle.
+
+**What was built (PR #18).** Full per-evaluation resume, not just candidate-level redo (the
+higher-effort option, chosen deliberately over redoing whole candidates):
+`evaluation_events` gained a `UNIQUE(candidate_id, stage, tic_id, case_label, seed)` dedup index +
+`INSERT OR IGNORE`, and 3 new columns (`injected_rp_rs`, `true_period_days`,
+`recovered_period_days`) making a row self-sufficient to reconstruct without re-running the
+sandbox. `candidates` gained a `slot` column + `EvolutionStore.get_next_available_slot` -- an
+adversarial `plan-critic` review (run before implementation, per the user's request) caught a real
+bug the initial plan missed: without it, a freshly-dispatched candidate in a resumed generation
+could silently collide with an orphan's `archive.sample_parents(gen, slot)` draw and reproduce its
+exact parent/inspiration pair. `_run_stage`/`run_funnel` now skip already-recorded work items and
+fold their crash-rate/runtime-budget accounting into the resumed run cumulatively (a deliberate,
+user-approved behavior change: a many-times-crashed candidate's total sandbox cost now counts once
+across all attempts, not reset per invocation). `loop.py` discovers orphaned `pending` candidates
+at resume-start (`_resume_one_candidate`) and finishes ALL of them (no cap vs. `population`,
+user-approved) before topping up with new LLM-generated candidates. A one-off backfill script
+(`scripts/backfill_evaluation_event_periods.py`) recomputes the 3 new columns for historical rows
+so pre-migration orphans became resumable too -- run once against the real `evolve.db`
+(11,974/11,974 rows filled). 273 tests passing (18 new), ruff clean, verified end-to-end against a
+safe `sqlite3.Connection.backup()` copy of the real DB before merging.
+
+**`watch` gained a running/queued counter (PR #19).** A resumed generation can legitimately have
+more pending candidates than `max_concurrent_candidates` (8 orphans against `population=4` here)
+-- only `max_concurrent_candidates` run at once, the rest queue. Previously invisible except a
+misleadingly-worded overflow line (`"+N more running"`, implying active execution). Added an
+always-visible `candidates: N running, M queued` header line; reworded the overflow line to say
+"queued" instead of "running".
+
+**Bug found live, after restarting the fixed resume:** candidate 63 still stalled, now
+permanently -- diagnosis (direct DB/process inspection, not guesswork) found all 7 of its
+remaining stage3 items needed the same star (TIC 409794137), whose light-curve fetch hung inside
+`_PreparedStarCache.get_or_prepare`. That call has no timeout of its own and runs under a
+process-wide lock (by design, to avoid duplicate downloads), so the hang permanently occupied one
+of only `max_concurrent_candidates` worker threads -- silently starving candidates 66-73 for the
+rest of the generation, not just stalling 63. Fixed (PR #20): `get_or_prepare` now bounds the
+whole download/clean/sample sequence with a 60s timeout via a raw daemon `threading.Thread`,
+deliberately not `ThreadPoolExecutor`/`future.result(timeout=...)` -- `concurrent.futures`' worker
+threads are joined by an `atexit` hook even after `shutdown(wait=False)`, which would only defer
+the hang to process exit rather than avoid it. A timeout raises `DownloadError`, already handled
+by `_eval_one`'s existing `except Exception: return None` as an ordinary skippable per-star infra
+failure -- no new error-handling path needed.
+
+**Second bug found while investigating the first:** the on-disk `CacheManifest`
+(`.cache/transitforge/manifest.json`) had accumulated 563 duplicate download entries across 69 of
+the dataset's 100 stars (up to 18 repeats for one star, dating back to 2026-08-21) -- real wasted
+MAST round-trips on every fresh `evolve` process, and the likely root cause of candidate 63's
+specific hang (repeatedly re-fetching a star that should have been a disk-cache hit).
+`CacheManifest.find`/`_cache_hit` themselves check out correct on direct inspection; the
+duplication's exact origin (probably downloads that were genuinely in-flight, not yet
+manifest-registered, at each of generation 3's 8 past crash moments) wasn't fully pinned down --
+the timeout fix prevents recurrence of the *symptom* (a permanent thread-pool stall) regardless of
+root cause. Added `scripts/dedupe_cache_manifest.py` (`--dry-run` supported) to collapse each
+`(tic_id, sector)` to its newest still-on-disk entry; run once against the real manifest
+(663 -> 100 entries, 0 stale groups -- every remaining star still had a valid file).
+
+**Also this session:** `max_concurrent_candidates` lowered 4 -> 3 in `configs/budgets.yaml` (peak
+concurrent sandboxed subprocesses 8 -> 6) -- purely a local-machine usability fix, the prior value
+made the dev machine sluggish to work on alongside a live run, not a correctness change.
+
+**Honest note on live-run state:** the actual `evolve --resume` run (`7341a59e758b4522878fcc80cf9b0a9d`,
+generation 3 of 5) was killed partway through this session's debugging and has NOT been restarted
+as of this entry -- see `HANDOFF.md` for exact resume instructions. Generation 3 still shows 12
+`pending` candidates (the original 8 orphans + 4 fresh) untouched since the kill; per the
+per-evaluation resume fix, none of that work is lost.
