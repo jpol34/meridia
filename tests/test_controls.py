@@ -59,7 +59,7 @@ def test_funnel_control_realizations_are_distinct(monkeypatch, make_synthetic_li
     verified with an order-sensitive fake score, since a permutation preserves sums."""
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
 
-    def order_sensitive_sandbox(source, time, flux, flux_err, timeout_seconds):
+    def order_sensitive_sandbox(source, time, flux, flux_err, timeout_seconds, **kwargs):
         score = float(np.dot(np.asarray(flux), np.arange(len(flux))) % 1e9)
         candidate = Candidate(
             period_days=3.5, epoch_btjd=0.0, duration_days=0.1, depth_ppm=100.0, score=score, rank=1
