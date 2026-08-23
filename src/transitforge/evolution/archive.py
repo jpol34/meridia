@@ -66,6 +66,16 @@ def load_selection_config(path: Path) -> SelectionConfig:
     return SelectionConfig.model_validate(yaml.safe_load(Path(path).read_text()))
 
 
+def _softmax_probs(fitnesses: np.ndarray, temp: float) -> np.ndarray:
+    """softmax(F / T) over cluster fitnesses -- extracted so both the live sampler and any
+    offline temperature-schedule simulation call the exact same implementation, not two
+    independently-drifting reimplementations. `- logits.max()` is the standard numerically-stable
+    softmax shift; it does not change the resulting probabilities."""
+    logits = fitnesses / temp
+    weights = np.exp(logits - logits.max())
+    return weights / weights.sum()
+
+
 def _hash64(*parts) -> int:
     """First 8 bytes of sha256 over the repr of the parts -- the deterministic RNG seed
     derivation used for parent sampling (same idiom as loop.py's content hashes)."""
@@ -294,9 +304,7 @@ class Archive:
         rng = np.random.default_rng(_hash64(self.run_seed, "parents", generation, slot))
 
         fitnesses = np.array([e.fitness for e in pool])
-        logits = fitnesses / temp
-        weights = np.exp(logits - logits.max())
-        probs = weights / weights.sum()
+        probs = _softmax_probs(fitnesses, temp)
 
         if len(pool) == 1:
             return pool[0], None, temp, rng_key

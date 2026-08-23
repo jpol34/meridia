@@ -1258,3 +1258,28 @@ scored/timed it -- plausibly all legitimate, not a write-completeness bug.
 "anomalous NULL status" rows (analyze-run, watch TUI) must use the
 `status IS NULL AND injected_rp_rs IS NOT NULL` predicate, never bare `status IS NULL`, which
 would spuriously flag every legitimate control row.
+
+## 2026-08-23 — Archive parent-sampling temperature simulation (input to a future decision, not a change)
+
+**Question:** the audit found candidates 52+51 got ~61% of `parent_samples` draws under the
+current `SelectionConfig` (`temperature_initial=0.10, temperature_min=0.02,
+anneal_generations=12`) -- is this too greedy? Built `evolution/selection_simulation.py` to
+answer cheaply over the `archive` table's final fitness snapshot for
+7341a59e758b4522878fcc80cf9b0a9d (29 non-evicted, non-reference clusters), reusing the exact
+`_softmax_probs` function `Archive.sample_parents` calls (extracted from it, not reimplemented).
+
+**Result** (generation 9's fully-annealed temperature): current config top1=16.5%, top2=29.9%,
+gini=0.661; a flatter alternative (`temperature_initial=0.25, temperature_min=0.05`) roughly
+halves concentration: top1=8.4%, top2=16.2%, gini=0.393.
+
+**Honest caveat:** the simulation's top2 share (29.9%) is meaningfully lower than the audit's
+empirical draw share (~61%). This is the module's disclosed limitation, not a bug: the
+simulation replays ONE point-in-time snapshot (the final, most-diluted archive state with all 29
+clusters already present), not the live-evolving state the real run's RNG actually sampled
+against generation-by-generation -- early generations had far fewer competing clusters, so the
+same softmax pressure concentrated draws much more heavily on whichever cluster led at the time.
+A directional check, not a bit-exact replay, as designed.
+
+**Conclusion:** no config change made here -- this is input to a human decision, not a
+recommendation. If `configs/selection.yaml` is ever revisited for being too exploitative, the
+flatter config above is a reasonable starting alternative to test live.
