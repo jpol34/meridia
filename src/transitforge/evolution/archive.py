@@ -54,6 +54,12 @@ class SelectionConfig(BaseModel):
     # realistic candidate counts at current budgets -- exists so the softmax stays meaningful if
     # the budget is ever raised.
     archive_capacity: int = 32
+    # A promoted candidate whose legacy FPR (context.py::false_positive_rate) exceeds champion
+    # FPR + this value is flagged for review in promotion_attempts.fpr_regression_flagged and
+    # logged loudly -- this never blocks promotion, which still runs purely on F(q)/significance;
+    # default 0.0 flags any regression at all, since picking a nonzero noise tolerance is itself
+    # a threshold guess we don't have the data to justify yet.
+    fpr_regression_tolerance: float = 0.0
 
 
 def load_selection_config(path: Path) -> SelectionConfig:

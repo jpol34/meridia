@@ -214,6 +214,15 @@ def _hash_funnel_config(funnel_config: FunnelConfig) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _hash_selection_config(selection: SelectionConfig) -> str:
+    """Content fingerprint of the archive-selection config (q, temperature schedule,
+    fpr_regression_tolerance, ...), alongside _hash_manifest/_hash_funnel_config -- a change here
+    (e.g. q) makes prior fitness/threshold values not directly comparable, so resume/cache lookups
+    should not silently span a config change. SelectionConfig is already a pydantic BaseModel, so
+    (unlike _hash_funnel_config) no extra payload beyond model_dump_json is needed."""
+    return hashlib.sha256(selection.model_dump_json().encode("utf-8")).hexdigest()
+
+
 @dataclass
 class GenerationRecord:
     generation: int
@@ -845,6 +854,7 @@ def run_evolution(
 
     manifest_hash = _hash_manifest(manifest)
     funnel_config_hash = _hash_funnel_config(funnel_config)
+    selection_config_hash = _hash_selection_config(selection_config or SelectionConfig())
 
     if resume:
         resume_target = store.get_last_completed_generation(manifest_hash, seed, funnel_config_hash)
@@ -885,6 +895,7 @@ def run_evolution(
             seed,
             manifest_hash,
             funnel_config_hash,
+            selection_config_hash,
         )
 
     with _run_lock(cache_dir, run_id):
@@ -1160,6 +1171,10 @@ def _run_evolution_locked(
         # Holm across the family -- never just the argmax.
         promoted = False
         champion_fitness_before = champion_fitness
+        # Legacy FPR (a second, different axis from F(q) -- see archive.py::SelectionConfig.
+        # fpr_regression_tolerance) computed against the CURRENT champion, before any promotion
+        # this generation reassigns champion_val_rows below.
+        champion_fpr_before = false_positive_rate(champion_val_rows)
         if challengers:
             with ThreadPoolExecutor(
                 max_workers=max(1, budgets.max_concurrent_candidates)
@@ -1199,9 +1214,21 @@ def _run_evolution_locked(
                 key=lambda entry: (entry[1], -(entry[0].candidate_id or 0)),
                 default=None,
             )
+            winner_fpr_flagged: tuple[float, float] | None = None
 
             for r, f, _b, p, adj_rejected in promotable:
                 is_winner = winner is not None and r.candidate_id == winner[0].candidate_id
+                candidate_fpr = false_positive_rate(r.stage3_raw_rows)
+                # None-handling: false_positive_rate() returns None when a row set has no control
+                # rows, or never recovered an injected case (no floor to compare against) --
+                # plausible early in a run. Store the raw None as-is (visible in the DB that the
+                # comparison was skipped) and treat as not-flagged rather than raising on
+                # None + float / None > float.
+                fpr_regression_flagged = (
+                    candidate_fpr is not None
+                    and champion_fpr_before is not None
+                    and candidate_fpr > champion_fpr_before + selection.fpr_regression_tolerance
+                )
                 store.insert_promotion_attempt(
                     run_id,
                     gen,
@@ -1218,12 +1245,17 @@ def _run_evolution_locked(
                     is_winner,
                     p_value_adjusted=p * len(p_values) if p is not None else None,
                     test_kind="paired_bootstrap_holm",
+                    fpr=candidate_fpr,
+                    champion_fpr_before=champion_fpr_before,
+                    fpr_regression_flagged=fpr_regression_flagged,
                 )
                 if not adj_rejected:
                     _log(
                         f"  candidate {r.candidate_id}: F +{f - champion_fitness_before:.4f} over champion "
                         f"but not significant under Holm (p={p:.3f}, family={len(p_values)}) -- not promoting"
                     )
+                if is_winner and fpr_regression_flagged:
+                    winner_fpr_flagged = (candidate_fpr, champion_fpr_before)
 
             if winner is not None:
                 r, f, b, p, _adj = winner
@@ -1235,10 +1267,16 @@ def _run_evolution_locked(
                 if r.dev_score is not None:
                     champion_dev_score = r.dev_score
                 promoted = True
-                _log(
+                promo_log = (
                     f"  PROMOTED candidate {r.candidate_id}: F {champion_fitness_before:.3f} -> {f:.3f} "
                     f"(dF={b.delta_observed:.4f}, p={p:.4f}, Holm family={len(p_values)})"
                 )
+                if winner_fpr_flagged is not None:
+                    cand_fpr, champ_fpr = winner_fpr_flagged
+                    promo_log += (
+                        f"  [FPR REGRESSION: {champ_fpr:.1%} -> {cand_fpr:.1%}, FLAGGED FOR REVIEW]"
+                    )
+                _log(promo_log)
 
         history.append(
             GenerationRecord(gen, champion_candidate_id, champion_score, promoted, candidates_tried)

@@ -14,6 +14,7 @@ import pytest
 from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from transitforge.data.splits import SplitName, SplitRatios
 from transitforge.evolution import loop as loop_module
+from transitforge.evolution.archive import SelectionConfig
 from transitforge.evolution.budgets import Budgets
 from transitforge.evolution.funnel import CandidateFunnelResult, FunnelConfig
 from transitforge.evolution.loop import run_evolution
@@ -890,6 +891,49 @@ def test_run_generation_and_promotion_records_persisted_on_promotion(monkeypatch
     ]  # both generations had a passing candidate
 
 
+def test_run_persists_selection_config_hash_and_changes_with_q(monkeypatch, store):
+    """Mirrors manifest_hash/funnel_config_hash: a run's selection_config_hash must be populated,
+    and must differ when SelectionConfig.q differs -- otherwise a resume/cache lookup could
+    silently span a q change that makes prior fitness values not comparable."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.0))
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        selection_config=SelectionConfig(q=0.10),
+    )
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=2,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        selection_config=SelectionConfig(q=0.20),
+    )
+
+    rows = store._conn.execute(
+        "SELECT seed, selection_config_hash FROM runs ORDER BY seed"
+    ).fetchall()
+    assert rows[0]["selection_config_hash"] is not None
+    assert rows[1]["selection_config_hash"] is not None
+    assert rows[0]["selection_config_hash"] != rows[1]["selection_config_hash"]
+
+
 def test_promotion_attempt_records_not_significant_as_near_miss(monkeypatch, store):
     """A candidate whose F beats the champion's but whose paired-bootstrap p-value fails the
     Holm-corrected test must still get a promotion_attempts row (promoted=0,
@@ -925,6 +969,81 @@ def test_promotion_attempt_records_not_significant_as_near_miss(monkeypatch, sto
     assert row["promoted"] == 0
     assert row["test_kind"] == "paired_bootstrap_holm"
     assert row["p_value"] > 0.05
+
+
+def _stage3_result_with_control_score(
+    score: float, control_top_score: float
+) -> CandidateFunnelResult:
+    """Like `_passing_funnel_result`, but with a caller-controlled (rather than always-low)
+    control-row top_score -- needed to make a candidate's OWN legacy FPR (context.py::
+    false_positive_rate, computed against its own recovery floor) come out high or low on
+    purpose, independent of its F(q)."""
+    result = _passing_funnel_result(score)
+    rows = [
+        {**row, "top_score": control_top_score} if row["case"] == "control" else row
+        for row in result.stage3_raw_rows
+    ]
+    return CandidateFunnelResult(
+        stage_reached=result.stage_reached,
+        passed=result.passed,
+        recall_by_case=result.recall_by_case,
+        recall_score=result.recall_score,
+        error=result.error,
+        runtime_exceeded=result.runtime_exceeded,
+        static_violations=result.static_violations,
+        stage3_raw_rows=rows,
+    )
+
+
+def test_fpr_regression_flags_but_does_not_block_promotion(monkeypatch, store):
+    """A candidate with a strictly better F(q) than the champion but a worse legacy FPR must
+    still win promotion (the flag never gates eligibility -- only F(q)/Holm-significance does),
+    while persisting fpr_regression_flagged=True so the regression is visible for review."""
+    _patch_baseline(monkeypatch)
+
+    # Gen 1: recovered rows score 50.0, control top_score pinned well below that floor -> a
+    # well-defined, low legacy FPR (0.0) for the new champion; F(q) tau (~1.0) sits well below
+    # 50.0 too, so the recovered rows still clear F(q)'s threshold.
+    # Gen 2: recovered rows ALSO score 50.0 (same F(q) tau boundary case, still recovered since
+    # the threshold comparison is inclusive -- fitness.py::_row_recovered's `>=`), but the
+    # control top_score is pinned to that SAME 50.0 -- F(q) is unaffected (tau == recovered score,
+    # still passes), while legacy FPR's recovery floor is now tied by every control row -> every
+    # control row counts as a false positive (legacy FPR = 1.0). This is deliberately the boundary
+    # case, not just "worse" -- it isolates that the two metrics disagree even when nothing about
+    # F(q)'s own pass/fail changes.
+    results = iter(
+        [
+            _stage3_result_with_control_score(0.5, control_top_score=1.0),
+            _stage3_result_with_control_score(0.99, control_top_score=50.0),
+        ]
+    )
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=2,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    gen2_row = store._conn.execute(
+        "SELECT promoted, fpr, champion_fpr_before, fpr_regression_flagged "
+        "FROM promotion_attempts WHERE generation = 2"
+    ).fetchone()
+    assert gen2_row is not None
+    assert gen2_row["promoted"] == 1  # still won -- the flag never blocks
+    assert gen2_row["fpr"] == pytest.approx(1.0)
+    assert gen2_row["champion_fpr_before"] == pytest.approx(0.0)
+    assert gen2_row["fpr_regression_flagged"] == 1
 
 
 def test_cache_hit_skips_run_baseline_benchmark_call(monkeypatch, store):

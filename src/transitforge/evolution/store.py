@@ -80,9 +80,10 @@ CREATE TABLE IF NOT EXISTS generations (
     created_at TEXT NOT NULL
 );
 
--- Persists context.py::paired_significance_test results for every promotion attempt, including
--- near-misses (margin met but not significant, or margin not even met) -- previously only a log
--- line in loop.py, unrecoverable after the fact.
+-- Persists statistics.py::paired_bootstrap_delta + holm_reject results for every promotion
+-- attempt, including near-misses (margin met but not significant, or margin not even met) --
+-- previously only a log line in loop.py, unrecoverable after the fact. (context.py's older
+-- paired_significance_test is dead code, superseded by the bootstrap+Holm procedure below.)
 CREATE TABLE IF NOT EXISTS promotion_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -277,6 +278,20 @@ _MIGRATIONS = [
     # needs. NULL for non-crash rows and for legacy rows predating this column.
     "ALTER TABLE candidate_metrics ADD COLUMN stdout TEXT",
     "ALTER TABLE candidate_metrics ADD COLUMN stderr TEXT",
+    # Legacy FPR (context.py::false_positive_rate) is a second, different axis from F(q) -- it can
+    # regress even when F(q) improves (confirmed live: a promoted candidate's legacy FPR went
+    # 78.2% -> 96.3% while F(q) improved 0.199 -> 0.463). Nothing gates on it; these columns make
+    # it visible for every promotion attempt instead of requiring a by-hand re-derivation from
+    # stage3_raw_rows. fpr_regression_flagged never blocks promotion -- see SelectionConfig.
+    # fpr_regression_tolerance (archive.py) and loop.py's promotion block.
+    "ALTER TABLE promotion_attempts ADD COLUMN fpr REAL",
+    "ALTER TABLE promotion_attempts ADD COLUMN champion_fpr_before REAL",
+    "ALTER TABLE promotion_attempts ADD COLUMN fpr_regression_flagged INTEGER",
+    # Mirrors manifest_hash/funnel_config_hash: guards against silently reusing a champion/archive
+    # state across a SelectionConfig change (q, temperature schedule, fpr_regression_tolerance,
+    # ...) that would make prior fitness/threshold values not comparable. See
+    # loop.py::_hash_selection_config.
+    "ALTER TABLE runs ADD COLUMN selection_config_hash TEXT",
 ]
 
 
@@ -428,13 +443,14 @@ class EvolutionStore:
         seed: int,
         manifest_hash: str | None = None,
         funnel_config_hash: str | None = None,
+        selection_config_hash: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO runs "
                 "(run_id, started_at, generations_requested, population, model, dataset_name, seed, "
-                " manifest_hash, funnel_config_hash) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " manifest_hash, funnel_config_hash, selection_config_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     started_at,
@@ -445,6 +461,7 @@ class EvolutionStore:
                     seed,
                     manifest_hash,
                     funnel_config_hash,
+                    selection_config_hash,
                 ),
             )
             self._conn.commit()
@@ -525,14 +542,17 @@ class EvolutionStore:
         promoted: bool,
         p_value_adjusted: float | None = None,
         test_kind: str | None = None,
+        fpr: float | None = None,
+        champion_fpr_before: float | None = None,
+        fpr_regression_flagged: bool | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO promotion_attempts "
                 "(run_id, generation, candidate_id, champion_candidate_id_before, candidate_score, champion_score_before, "
                 " margin, margin_required, margin_met, significant, p_value, n_discordant, promoted, created_at, "
-                " p_value_adjusted, test_kind) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " p_value_adjusted, test_kind, fpr, champion_fpr_before, fpr_regression_flagged) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     generation,
@@ -550,6 +570,9 @@ class EvolutionStore:
                     datetime.now().isoformat(),
                     p_value_adjusted,
                     test_kind,
+                    fpr,
+                    champion_fpr_before,
+                    None if fpr_regression_flagged is None else int(fpr_regression_flagged),
                 ),
             )
             self._conn.commit()

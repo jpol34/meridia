@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import io
 import sqlite3
 import time
 from pathlib import Path
 
-from rich.console import Console, Group
+from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.panel import Panel
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeElapsedColumn
@@ -27,11 +28,23 @@ COLOR_WARNING = "#C62828"  # red -- crashed / error
 COLOR_ACCENT = "#1565C0"  # blue -- headers, secondary emphasis
 
 _N_INJECTED_CASES = sum(1 for c in DEFAULT_CASES if c.rp_rs is not None)
-# Widened 10 -> 40: with up to 4 concurrent candidates (max_concurrent_candidates) and rows now
-# grouped by candidate, 10 rows was often just 2-3 candidates' worth -- too little to see a
-# per-candidate pattern (e.g. "every `weak` case not_recovered") across a whole group. A taller
-# table is fine; the row count should track how much genuine signal fits, not a fixed screen guess.
-_EVENTS_FEED_ROWS = 40
+_CASE_LABEL_ORDER = [c.label for c in DEFAULT_CASES]
+
+
+def _side_by_side(
+    left: RenderableType, right: RenderableType, ratios: tuple[int, int] = (1, 1)
+) -> Table:
+    """Pairs two renderables in one row to reclaim horizontal space that narrow, full-width blocks
+    otherwise waste. Both sides must use border-embedded titles (i.e. `Panel(..., title=...)`, not
+    a bare `Table(title=...)`) -- a `Table`'s title renders as a separate line above its box while
+    a `Panel`'s title is embedded in the top border, so pairing a titled Table next to a titled
+    Panel staggers their borders by one line (verified by rendering the actual pairs at several
+    widths)."""
+    grid = Table.grid(expand=True)
+    grid.add_column(ratio=ratios[0])
+    grid.add_column(ratio=ratios[1])
+    grid.add_row(left, right)
+    return grid
 
 
 def expected_stage_evaluations(
@@ -103,7 +116,7 @@ def _candidate_recovery_summary(db_path: Path, candidate_ids: list[int]) -> dict
     """Cumulative (all stages, every evaluation so far) recovery-status counts + score range for
     each given candidate -- a pattern the raw per-evaluation log can't show at a glance without
     mentally tallying rows (e.g. "every `weak` case not_recovered so far"). Complementary to
-    `_events_feed`, not a duplicate of it: this is a synthesized rollup, not individual events."""
+    `_activity_feed`, not a duplicate of it: this is a synthesized rollup, not individual events."""
     if not candidate_ids:
         return {}
     conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
@@ -136,7 +149,7 @@ def _candidate_recovery_summary(db_path: Path, candidate_ids: list[int]) -> dict
 
 
 def _candidate_summary_table(summary: dict[int, dict], candidate_ids: list[int]) -> Table:
-    table = Table(title="Candidate summary (cumulative, all stages so far)", expand=True)
+    table = Table(expand=True)
     for col in (
         "candidate",
         "n_evals",
@@ -154,7 +167,7 @@ def _candidate_summary_table(summary: dict[int, dict], candidate_ids: list[int])
         entry = summary.get(cid, {"counts": {}, "min_score": None, "max_score": None, "n_total": 0})
         counts = entry["counts"]
         score_range = (
-            f"[{entry['min_score']:.1f}, {entry['max_score']:.1f}]"
+            f"{entry['min_score']:.1f}–{entry['max_score']:.1f}"
             if entry["min_score"] is not None and entry["max_score"] is not None
             else "n/a"
         )
@@ -167,6 +180,76 @@ def _candidate_summary_table(summary: dict[int, dict], candidate_ids: list[int])
             f"[{COLOR_WARNING}]{counts.get('crashed', 0)}[/{COLOR_WARNING}]",
             score_range,
         )
+    return table
+
+
+def _candidate_case_recovery(db_path: Path, candidate_ids: list[int]) -> dict[int, dict]:
+    """Cumulative (all stages so far) recovered/total counts per `(candidate, case_label)` --
+    surfaces which *kind* of case a candidate keeps failing (e.g. "candidate 51 fails every `weak`
+    case"), a pattern the flat `_candidate_summary_table` rollup can't show. `control` cases have
+    no injection (`rp_rs=None` in `evaluation/benchmark.py`) and `funnel.py` always writes
+    `status=None` for them -- there's no "recovered" concept, so control is tracked as a bare
+    `n_total` with no recovered count, never a `recovered/total` ratio."""
+    if not candidate_ids:
+        return {}
+    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+    try:
+        placeholders = ",".join("?" for _ in candidate_ids)
+        rows = conn.execute(
+            f"SELECT candidate_id, case_label, status, COUNT(*) "
+            f"FROM evaluation_events WHERE candidate_id IN ({placeholders}) "
+            f"GROUP BY candidate_id, case_label, status",
+            candidate_ids,
+        ).fetchall()
+    finally:
+        conn.close()
+    summary: dict[int, dict] = {}
+    for candidate_id, case_label, status, n in rows:
+        by_case = summary.setdefault(candidate_id, {})
+        entry = by_case.setdefault(case_label, {"recovered": 0, "n_total": 0})
+        entry["n_total"] += n
+        if status in ("exact", "harmonic"):
+            entry["recovered"] += n
+    return summary
+
+
+def _recovery_matrix_table(summary: dict[int, dict], candidate_ids: list[int]) -> Table:
+    table = Table(expand=True)
+    table.add_column("candidate")
+    if not candidate_ids:
+        table.add_column("case")
+        table.add_row("-", "-")
+        return table
+    case_labels: list[str] = []
+    for cid in candidate_ids:
+        for label in summary.get(cid, {}):
+            if label not in case_labels:
+                case_labels.append(label)
+    ordered = [label for label in _CASE_LABEL_ORDER if label in case_labels]
+    ordered += sorted(label for label in case_labels if label not in _CASE_LABEL_ORDER)
+    for label in ordered:
+        table.add_column(label)
+    if not ordered:
+        table.add_column("case")
+        for cid in candidate_ids:
+            table.add_row(str(cid), "n/a")
+        return table
+    for cid in candidate_ids:
+        by_case = summary.get(cid, {})
+        cells = [str(cid)]
+        for label in ordered:
+            entry = by_case.get(label)
+            if entry is None:
+                cells.append("n/a")
+            elif label == "control":
+                cells.append(f"{entry['n_total']} runs")
+            elif entry["recovered"] == 0 and entry["n_total"] > 0:
+                cells.append(
+                    f"[{COLOR_NEUTRAL}]{entry['recovered']}/{entry['n_total']}[/{COLOR_NEUTRAL}]"
+                )
+            else:
+                cells.append(f"{entry['recovered']}/{entry['n_total']}")
+        table.add_row(*cells)
     return table
 
 
@@ -200,6 +283,13 @@ def _live_cost_usd(db_path: Path, run_id: str) -> float:
         conn.close()
 
 
+def _present(value) -> bool:
+    """True for a real value; False for both `None` and pandas' float NaN (a missing DB value
+    read back through a numeric-dtype DataFrame column comes back as NaN, not None) -- `x == x`
+    is False only for NaN, so this needs no pandas import in a module that otherwise avoids one."""
+    return value is not None and value == value
+
+
 def _format_elapsed(seconds: float) -> str:
     total = int(seconds)
     h, rem = divmod(total, 3600)
@@ -213,6 +303,7 @@ def _header_panel(
     in_flight_df,
     live_cost_usd: float,
     gen_elapsed_seconds: float | None,
+    promo_df=None,
 ) -> Panel:
     if run_summary is None:
         body = "No `evolve` runs recorded yet in this database."
@@ -237,6 +328,30 @@ def _header_panel(
                 f"{f'{recall:.3f}' if recall is not None else 'n/a'}  "
                 f"fpr={f'{fpr:.3f}' if fpr is not None else 'n/a'}"
             )
+        promoted_rows = (
+            promo_df[promo_df["promoted"].astype(bool)]
+            if promo_df is not None and not promo_df.empty
+            else None
+        )
+        if promoted_rows is not None and not promoted_rows.empty:
+            last = promoted_rows.iloc[-1]
+            f_before = last["champion_score_before"]
+            f_after = last["candidate_score"]
+            line = "\n[dim]last promotion:[/dim]"
+            if _present(f_before) and _present(f_after):
+                line += f"  F {f_before:.3f}->{f_after:.3f}"
+            cand_fpr = last.get("fpr")
+            champ_fpr = last.get("champion_fpr_before")
+            # `fpr_regression_flagged` is stored as int 1/0/NULL; a missing value comes back as
+            # NaN (not None) once mixed into a numeric pandas column, and bool(nan) is True -- an
+            # explicit `== 1` avoids treating "not evaluated" as "flagged".
+            flagged = last.get("fpr_regression_flagged") == 1
+            if _present(cand_fpr) and _present(champ_fpr):
+                delta_pp = (cand_fpr - champ_fpr) * 100
+                line += f"  Δfpr {delta_pp:+.1f}pp"
+            if flagged:
+                line = f"[{COLOR_WARNING}]{line}  [FLAGGED][/{COLOR_WARNING}]"
+            body += line
     return Panel(body, title="transitforge watch", border_style=COLOR_ACCENT)
 
 
@@ -254,18 +369,41 @@ def _best_promotion_attempt_by_generation(promo_df) -> dict:
     return best
 
 
-def _generations_table(gen_df, promo_df, running_generation: int | None) -> Table:
+_GENERATIONS_LINES_LIMIT = 12
+
+
+def _generations_table(
+    gen_df, promo_df, running_generation: int | None, running_generation_best=None
+) -> Table:
     """`running_generation`, when given, is the generation currently being worked on (per
-    in-flight candidates) -- its row hasn't closed out yet, so "promoted=no" would misreport an
-    in-progress generation as a finished negative result. Render it as "(running)" instead."""
+    in-flight candidates). Its `generations` row is only written once the WHOLE population has
+    finished and the promotion decision is made (loop.py: `insert_generation` runs after the
+    ThreadPoolExecutor gathering every candidate's result) -- so in the live/common case,
+    `running_generation` has NO matching row in `gen_df` yet, and the loop below never renders it
+    at all. `running_generation_best`, when given as `(candidate_id, recall_score)`, synthesizes
+    a provisional row from already-finished (non-rejected) candidates in that generation instead
+    of leaving it invisible until it closes out. This is raw `recall_score`, deliberately NOT
+    F(q) -- F(q) is only computed once the whole generation's results are gathered (same
+    `insert_generation` timing), so it isn't available yet either; labeled "recall" to avoid
+    conflating it with the metric that actually decides promotion (see fitness.py's docstring).
+
+    Tail-capped at `_GENERATIONS_LINES_LIMIT` (mirrors `_rejected_candidates_panel`'s existing
+    truncation pattern) so this table's height stays bounded over a long run -- otherwise it grows
+    without limit and the activity feed below it (sized by actually measuring everything above it,
+    see `_measured_line_count`) would keep shrinking to zero rows as the run goes on."""
     table = Table(title="Generations (vs. baseline)", expand=True)
     for col in ("gen", "best_candidate", "margin", "p_adj", "promoted", "candidates_tried"):
         table.add_column(col)
     body_rows = gen_df[gen_df["generation"] > 0] if not gen_df.empty else gen_df
-    if body_rows.empty:
+    closed_out_gens = set(int(g) for g in body_rows["generation"]) if not body_rows.empty else set()
+    if body_rows.empty and running_generation is None:
         table.add_row("-", "-", "-", "-", "-", "-")
         return table
+    n_omitted = max(0, len(body_rows) - _GENERATIONS_LINES_LIMIT)
+    body_rows = body_rows.tail(_GENERATIONS_LINES_LIMIT)
     best_by_gen = _best_promotion_attempt_by_generation(promo_df)
+    if n_omitted:
+        table.add_row(f"[dim]...and {n_omitted} earlier[/dim]", "", "", "", "", "")
     for _, row in body_rows.iterrows():
         gen = int(row["generation"])
         is_running = gen == running_generation
@@ -296,6 +434,20 @@ def _generations_table(gen_df, promo_df, running_generation: int | None) -> Tabl
             promoted_text,
             str(row["candidates_tried"]),
         )
+    if running_generation is not None and running_generation not in closed_out_gens:
+        if running_generation_best is not None:
+            cand_id, recall = running_generation_best
+            best_candidate = f"{cand_id} [dim](recall={recall:.3f})[/dim]"
+        else:
+            best_candidate = "[dim]none finished yet[/dim]"
+        table.add_row(
+            str(running_generation),
+            best_candidate,
+            "[dim]running[/dim]",
+            "[dim]running[/dim]",
+            "[dim](running)[/dim]",
+            "-",
+        )
     return table
 
 
@@ -324,7 +476,15 @@ def _rejected_candidates_panel(rejected_df) -> Panel:
         rows = rejected_df.tail(_REJECTED_LINES_LIMIT).iloc[::-1]
         lines = []
         for _, row in rows.iterrows():
-            detail = f": {_one_line_error(row['error'])}" if row["error"] else ""
+            if row["error"]:
+                detail = f": {_one_line_error(row['error'])}"
+            elif _present(row.get("fitness")):
+                # Passed the funnel but scored below the champion, so never became a promotion
+                # challenger -- the common case, previously rendered with zero information past
+                # the status.
+                detail = f" F={row['fitness']:.3f}"
+            else:
+                detail = ""
             lines.append(
                 f"gen{int(row['generation'])} cand={int(row['candidate_id'])} "
                 f"{row['status']}{detail}"
@@ -424,13 +584,18 @@ def _update_progress_task(
         progress.update(task.id, total=total, completed=completed, **fields)
 
 
-def _events_feed(events_df) -> Table:
-    table = Table(title="Recent evaluations", expand=True, show_lines=False)
-    for col in ("candidate", "stage", "tic_id", "case", "status", "score", "runtime"):
+def _activity_feed(events_df) -> Table:
+    """Chronological per-event log -- the only place showing per-event `tic_id`, so it's what
+    confirms the process is actually alive, complementary to the rolled-up recovery matrix and
+    candidate summary above it. `events_df` is already capped to the caller's dynamic row budget
+    (see `render`'s `console_height` handling), so the feed fills whatever vertical space is
+    actually left instead of a fixed row count."""
+    table = Table(title="Activity feed", expand=True, show_lines=False)
+    for col in ("candidate", "stage", "tic_id", "case", "status", "runtime"):
         table.add_column(col)
     rows = events_df
     if rows.empty:
-        table.add_row("-", "-", "-", "-", "-", "-", "-")
+        table.add_row("-", "-", "-", "-", "-", "-")
         return table
     # Grouped by candidate (most-recently-active candidate's group first, original order preserved
     # within a group) rather than raw chronological order -- interleaved rows from several
@@ -455,10 +620,38 @@ def _events_feed(events_df) -> Table:
             str(row["tic_id"]),
             str(row["case_label"]),
             status_text,
-            f"{row['score']:.3f}" if row["score"] is not None else "n/a",
             f"{row['elapsed_seconds']:.1f}s" if row["elapsed_seconds"] is not None else "n/a",
         )
     return table
+
+
+_ACTIVITY_FEED_FRAME_LINES = 5
+"""The activity feed's OWN fixed rendering overhead, independent of row count: the table's title
+line (rendered separately above the box, not embedded in the border -- see `_side_by_side`'s
+docstring on this rich quirk), top border, header row, header/body separator, and bottom border.
+Unlike the chrome above the feed (measured directly, see `_measured_line_count`), this is safe to
+hardcode: it's fixed by `Table`'s own rendering rules for a given column set, not by how much
+content any panel happens to contain."""
+
+
+def _measured_line_count(renderable, width: int) -> int:
+    """Actual rendered height (in terminal rows) of `renderable` at `width`, by rendering it to a
+    throwaway recording Console and counting output lines -- replaces guessing the combined height
+    of every panel above the activity feed by hand. That guess (a single hardcoded constant) had
+    already drifted stale twice from unrelated changes elsewhere in this file each adding one more
+    conditional line to a panel above the feed, silently causing the feed to over-fetch rows past
+    what the terminal could actually show (the reported cut-off feed and jitter/flicker on it and
+    the recovery matrix -- Rich's in-place `Live` redraw destabilizes once content overflows the
+    terminal by a varying amount frame to frame). Measuring the real render is exact and can't
+    drift the same way; only the feed's OWN fixed frame overhead below is still a hand count, since
+    that part genuinely is fixed by `Table`'s rendering rules rather than by panel content.
+    `file=io.StringIO()` is required, not cosmetic -- `record=True` alone does NOT suppress
+    Console's normal write to its `file` (default `sys.stdout`); without redirecting it, this
+    measurement pass would print the chrome a second time into the real live terminal every
+    single frame."""
+    console = Console(record=True, width=width, height=10_000, file=io.StringIO())
+    console.print(renderable)
+    return len(console.export_text().splitlines())
 
 
 def render(
@@ -470,21 +663,30 @@ def render(
     slot_state: dict[int, int | None],
     max_concurrent_candidates: int,
     gen_timers: dict[int, float],
+    console_height: int = 50,
+    console_width: int = 200,
 ) -> Group:
     """Builds one frame of the live view. `progress`/`slot_state`/`gen_timers` are owned by the
     caller (`run_watch`) and mutated in place across ticks -- see `_build_progress`'s docstring for
     why `Progress` must never be (re)constructed as its own context manager here. `gen_timers` maps
     generation number -> the `time.monotonic()` value when this watch process first observed a
     candidate in flight for it; there's no "generation started" timestamp in the schema, so this is
-    watch-session-local (resets if `watch` itself restarts) rather than the true wall-clock start."""
+    watch-session-local (resets if `watch` itself restarts) rather than the true wall-clock start.
+    `console_height`/`console_width` are the live terminal size (`Console.size`); the activity feed
+    at the bottom sizes its row count to whatever's actually left after everything above it, by
+    RENDERING that chrome and measuring it (see `_measured_line_count` below) rather than guessing
+    a fixed line count -- a prior fixed-constant version of this (`_ESTIMATED_CHROME_LINES`) drifted
+    stale the moment any panel above the feed grew by even one conditional line (confirmed live: the
+    header's "last promotion" line and the generations table's synthesized running-generation row
+    both do this), silently causing the feed to over-fetch rows past what the terminal can show --
+    which is what produced the reported cut-off/truncated feed and the jitter/flicker on it and on
+    the recovery matrix (Rich's in-place `Live` redraw destabilizes once content exceeds the
+    terminal's actual height and that overflow amount varies frame to frame)."""
     run_summary = queries.load_run_summary(db_path)
     gen_df = queries.load_generation_history(db_path, run_id)
     promo_df = queries.load_promotion_attempts(db_path, run_id)
     in_flight_df = queries.load_in_flight_candidates(db_path, run_id)
     rejected_df = queries.load_rejected_candidates(db_path, run_id)
-    events_df = queries.load_recent_evaluation_events(
-        db_path, run_id, since_id=0, limit=_EVENTS_FEED_ROWS
-    )
 
     totals = None
     if run_summary is not None:
@@ -510,9 +712,14 @@ def render(
         _update_progress_task(progress, slot, candidate_id, stage, completed, total)
 
     running_generation = None
+    running_generation_best = None
     if not in_flight_df.empty:
         running_generation = int(in_flight_df["generation"].max())
         gen_timers.setdefault(running_generation, time.monotonic())
+        if run_id is not None:
+            running_generation_best = queries.load_running_generation_best(
+                db_path, run_id, running_generation
+            )
 
     gen_elapsed_seconds = None
     if running_generation is not None:
@@ -532,18 +739,44 @@ def render(
         slot_state[s] for s in range(max_concurrent_candidates) if slot_state.get(s) is not None
     ]
     recovery_summary = _candidate_recovery_summary(db_path, summary_candidate_ids)
+    case_recovery_summary = _candidate_case_recovery(db_path, summary_candidate_ids)
 
-    renderables = [
-        _header_panel(run_summary, gen_df, in_flight_df, live_cost_usd, gen_elapsed_seconds),
-        _generations_table(gen_df, promo_df, running_generation),
-        _rejected_candidates_panel(rejected_df),
-        Panel(
-            live_panel_body, title="Live candidates", border_style=COLOR_ACCENT, title_align="left"
+    chrome = Group(
+        _side_by_side(
+            _header_panel(
+                run_summary, gen_df, in_flight_df, live_cost_usd, gen_elapsed_seconds, promo_df
+            ),
+            _rejected_candidates_panel(rejected_df),
+            ratios=(1, 1),
         ),
-        _candidate_summary_table(recovery_summary, summary_candidate_ids),
-        _events_feed(events_df),
-    ]
-    return Group(*renderables)
+        _generations_table(gen_df, promo_df, running_generation, running_generation_best),
+        _side_by_side(
+            Panel(
+                live_panel_body,
+                title="Live candidates",
+                border_style=COLOR_ACCENT,
+                title_align="left",
+            ),
+            Panel(
+                _candidate_summary_table(recovery_summary, summary_candidate_ids),
+                title="Candidate summary (cumulative, all stages so far)",
+                border_style=COLOR_ACCENT,
+                title_align="left",
+            ),
+            ratios=(2, 3),
+        ),
+        Panel(
+            _recovery_matrix_table(case_recovery_summary, summary_candidate_ids),
+            title="Recovery by case type (cumulative, all stages so far)",
+            border_style=COLOR_ACCENT,
+            title_align="left",
+        ),
+    )
+    chrome_lines = _measured_line_count(chrome, console_width)
+    max_rows = max(3, console_height - chrome_lines - _ACTIVITY_FEED_FRAME_LINES)
+    events_df = queries.load_recent_evaluation_events(db_path, run_id, since_id=0, limit=max_rows)
+
+    return Group(chrome, _activity_feed(events_df))
 
 
 def run_watch(
@@ -574,6 +807,8 @@ def run_watch(
                     slot_state,
                     max_concurrent_candidates,
                     gen_timers,
+                    console_height=live.console.size.height,
+                    console_width=live.console.size.width,
                 )
                 live.update(group)
                 time.sleep(interval)
