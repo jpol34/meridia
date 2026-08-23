@@ -505,12 +505,26 @@ def test_kill_process_tree_kills_grandchildren_not_just_direct_child():
 
         _kill_process_tree(grandparent.pid)
 
-        deadline = _time.monotonic() + 5.0
+        # A killed process is "dead" for this test's purposes once it's gone OR a zombie -- on
+        # POSIX, a grandchild killed via psutil (not through this test's own subprocess.Popen)
+        # gets re-parented to init once its immediate parent is also killed, and briefly shows
+        # up as a zombie (still SIGKILL'd, consuming no CPU/memory, just not yet reaped by its
+        # new parent) rather than vanishing from the process table instantly. Windows has no
+        # zombie concept -- pid_exists() alone already goes False there.
+        def _effectively_dead(pid: int) -> bool:
+            if not _psutil.pid_exists(pid):
+                return True
+            try:
+                return _psutil.Process(pid).status() == _psutil.STATUS_ZOMBIE
+            except _psutil.NoSuchProcess:
+                return True
+
+        deadline = _time.monotonic() + 10.0
         while _time.monotonic() < deadline:
-            if not any(_psutil.pid_exists(pid) for pid in all_pids):
+            if all(_effectively_dead(pid) for pid in all_pids):
                 break
             _time.sleep(0.2)
-        still_alive = [pid for pid in all_pids if _psutil.pid_exists(pid)]
+        still_alive = [pid for pid in all_pids if not _effectively_dead(pid)]
         assert still_alive == [], f"process(es) survived _kill_process_tree: {still_alive}"
     finally:
         if grandparent.poll() is None:
