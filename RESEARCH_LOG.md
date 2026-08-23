@@ -1283,3 +1283,28 @@ A directional check, not a bit-exact replay, as designed.
 **Conclusion:** no config change made here -- this is input to a human decision, not a
 recommendation. If `configs/selection.yaml` is ever revisited for being too exploitative, the
 flatter config above is a reasonable starting alternative to test live.
+
+## 2026-08-23 — Two data-quality one-off investigations closed (no code changes)
+
+**I.1 -- `recovered_period_days` NULL for candidates 51/52/63/64/65 (and more):** verified via a
+`snapshot_once()` query that NULL `recovered_period_days` on an `exact`/`harmonic`-classified
+injected stage-3 row (internally the suspicious case -- a classified recovery with no recorded
+period) is present for candidates 50-69 ONLY, all timestamped 2026-08-22 -- and zero for any
+candidate from 70 onward. This exactly matches `scripts/backfill_evaluation_event_periods.py`'s
+own documented scope: `recovered_period_days` is "the actual detector output from the original
+sandboxed run," genuinely unrecoverable after the fact for rows that predate the per-evaluation
+resume migration, and deliberately left NULL by the backfill rather than guessed. Candidates
+70+ (created after the migration/live-path fix landed the same day) have zero such NULL rows --
+confirming the live write path captures it correctly going forward, as the backfill script's
+docstring claims. Working as designed; no code change.
+
+**I.2 -- candidate 57's 240-fewer stage-3 evaluations than peers (300 vs 524/540 for
+candidates 56/58):** `candidate_metrics` shows candidate 57's stage3 row has
+`error='candidate runtime budget exceeded'`, `n_evaluations=0` (the aggregate metrics row itself
+never completed), while its raw `evaluation_events` show 110 NULL-status (control) + 36 crashed +
+39 exact + 39 harmonic + 76 not_recovered = 300 real rows before the kill. Candidate 56 hit the
+identical error. Both are the exact failure mode already documented in this log's 2026-08-22
+`max_candidate_runtime_seconds` entries (doubled 4800 -> 9600 that same day after candidates
+55/56 were lost to this budget) -- candidate 57 was simply caught by the same not-yet-raised
+budget just before the fix landed, not an unexplained data gap. Working as designed (a real,
+already-diagnosed budget miss); no code change, no `replay-candidate` escalation needed.
