@@ -451,7 +451,7 @@ def _generations_table(
     return table
 
 
-_REJECTED_LINES_LIMIT = 5
+_REJECTED_LINES_LIMIT = 3
 _REJECTED_ERROR_MAX_CHARS = 88
 
 
@@ -681,7 +681,12 @@ def render(
     both do this), silently causing the feed to over-fetch rows past what the terminal can show --
     which is what produced the reported cut-off/truncated feed and the jitter/flicker on it and on
     the recovery matrix (Rich's in-place `Live` redraw destabilizes once content exceeds the
-    terminal's actual height and that overflow amount varies frame to frame)."""
+    terminal's actual height and that overflow amount varies frame to frame). The measurement
+    alone wasn't sufficient, though: this used to floor the feed's row count at 3, which forced
+    overflow (and the same jitter) on any terminal too short for chrome + a 3-row feed table --
+    common, since chrome alone commonly runs 35-45 lines. Below, a negative/zero row budget now
+    falls back to a single fixed-height notice instead of a truncated table, since a real table
+    can't be rendered smaller than its own frame overhead."""
     run_summary = queries.load_run_summary(db_path)
     gen_df = queries.load_generation_history(db_path, run_id)
     promo_df = queries.load_promotion_attempts(db_path, run_id)
@@ -773,9 +778,23 @@ def render(
         ),
     )
     chrome_lines = _measured_line_count(chrome, console_width)
-    max_rows = max(3, console_height - chrome_lines - _ACTIVITY_FEED_FRAME_LINES)
-    events_df = queries.load_recent_evaluation_events(db_path, run_id, since_id=0, limit=max_rows)
+    max_rows = console_height - chrome_lines - _ACTIVITY_FEED_FRAME_LINES
+    if max_rows < 1:
+        # No room for even a 1-row table (title + borders + header alone cost
+        # `_ACTIVITY_FEED_FRAME_LINES`) -- forcing rows here is what used to guarantee overflow
+        # every frame (Rich's `Live` crops with an ellipsis once content exceeds the terminal,
+        # and the overflow amount shifts frame to frame as chrome content changes size, which is
+        # what produced the reported strobing/cut-off feed). A single fixed-height notice instead
+        # of a truncated table can't overflow the same way and tells the user how to get it back.
+        shortfall = 1 - max_rows
+        row_word = "row" if shortfall == 1 else "rows"
+        notice = (
+            f"[{COLOR_NEUTRAL}]Activity feed hidden -- enlarge the terminal by {shortfall} more "
+            f"{row_word} to show it.[/{COLOR_NEUTRAL}]"
+        )
+        return Group(chrome, notice)
 
+    events_df = queries.load_recent_evaluation_events(db_path, run_id, since_id=0, limit=max_rows)
     return Group(chrome, _activity_feed(events_df))
 
 
