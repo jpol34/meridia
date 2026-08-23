@@ -408,3 +408,50 @@ def test_sandbox_subprocess_sees_single_threaded_blas_env(small_curve):
     assert result.error is None
     assert result.detection_result.metadata["omp"] == "1"
     assert result.detection_result.metadata["openblas"] == "1"
+
+
+def test_sandbox_subprocess_is_set_below_normal_priority(small_curve, monkeypatch):
+    """The worker process gets below-normal priority right after spawn (keeps the dev machine
+    usable while sandboxes saturate cores). Recorded via a wrapper rather than asserting the OS
+    state of the short-lived real process."""
+    import transitforge.sandbox.runner as runner_module
+
+    nice_calls: list[tuple[int, object]] = []
+    real_process_cls = runner_module.psutil.Process
+
+    class RecordingProcess(real_process_cls):
+        def nice(self, value=None):
+            if value is not None:
+                nice_calls.append((self.pid, value))
+            return super().nice(value)
+
+    monkeypatch.setattr(runner_module.psutil, "Process", RecordingProcess)
+
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_VALID_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert len(nice_calls) == 1
+    expected = getattr(runner_module.psutil, "BELOW_NORMAL_PRIORITY_CLASS", 5)
+    assert nice_calls[0][1] == expected
+
+
+def test_priority_call_failure_does_not_fail_the_evaluation(small_curve, monkeypatch):
+    """A refused/raced priority call is swallowed -- the evaluation must proceed normally."""
+    import psutil as psutil_module
+
+    import transitforge.sandbox.runner as runner_module
+
+    real_process_cls = runner_module.psutil.Process
+
+    class NiceRaises(real_process_cls):
+        def nice(self, value=None):
+            raise psutil_module.NoSuchProcess(self.pid)
+
+    monkeypatch.setattr(runner_module.psutil, "Process", NiceRaises)
+
+    time, flux, flux_err = small_curve
+    result = run_candidate_in_sandbox(_VALID_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.error is None
+    assert result.detection_result is not None
