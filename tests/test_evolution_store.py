@@ -712,3 +712,37 @@ def test_store_open_sets_a_busy_timeout(tmp_path):
         assert timeout_ms > 0
     finally:
         store.close()
+
+
+def test_insert_evaluation_event_checkpoints_periodically(tmp_path):
+    """The startup TRUNCATE checkpoint (see test above) only ever runs once, at open -- it does
+    nothing for a long-lived `evolve` process's own WAL, which otherwise grows unboundedly for the
+    life of the run. `insert_evaluation_event` is this store's highest-frequency write, so it
+    triggers a TRUNCATE checkpoint every `_CHECKPOINT_EVERY_N_WRITES` calls, keeping the WAL file
+    itself small instead of letting it grow for hours unchecked."""
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    try:
+        store.init_schema()
+        store.insert_candidate(1, None, "hyp", "code", "pending")
+        n = store._CHECKPOINT_EVERY_N_WRITES
+        for i in range(n - 1):
+            store.insert_evaluation_event(
+                "run1", 1, 1, "TIC1", "weak", i, "stage3", "exact", 1.0, 0.5
+            )
+        wal_path = db_path.with_suffix(".db-wal")
+        size_before_trigger = wal_path.stat().st_size
+        assert size_before_trigger > 0, "writes should have landed in the WAL before the trigger"
+
+        # The N-th write should trigger the checkpoint and shrink the WAL back down.
+        store.insert_evaluation_event(
+            "run1", 1, 1, "TIC1", "weak", n - 1, "stage3", "exact", 1.0, 0.5
+        )
+        assert store._writes_since_checkpoint == 0
+        assert wal_path.stat().st_size < size_before_trigger
+
+        # Every committed row survived the checkpoint.
+        (count,) = store._conn.execute("SELECT COUNT(*) FROM evaluation_events").fetchone()
+        assert count == n
+    finally:
+        store.close()

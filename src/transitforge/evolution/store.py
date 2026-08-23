@@ -349,6 +349,11 @@ class EvolutionStore:
     an internal lock for its full read-modify-write -- a single writer at a time, but callable
     from any thread."""
 
+    # See __init__'s periodic-checkpoint comment. 50 evaluation events is a few seconds to low
+    # tens-of-seconds of wall clock at typical per-star timeouts -- frequent enough that the WAL
+    # never gets far from empty, cheap enough (PASSIVE, on an already-small WAL) to not matter.
+    _CHECKPOINT_EVERY_N_WRITES = 50
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -374,6 +379,25 @@ class EvolutionStore:
         # in-flight hang into, worst case, an immediate and legible startup failure instead.
         self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self._lock = threading.Lock()
+        # Periodic in-run checkpoint (2026-08-23, part 2 of the WAL investigation): the startup
+        # TRUNCATE above only ever runs once, at process open -- it cleans up whatever a PRIOR
+        # instance left behind, but does nothing for a long-lived `evolve` process's own WAL,
+        # which otherwise grows unboundedly for the entire run (nothing else ever checkpoints it).
+        # A live run stalled again tonight with the exact same signature PR #28 diagnosed --
+        # sandbox subprocesses spawning fine, zero new `evaluation_events` rows landing for 5+
+        # hours -- despite starting AFTER #28's startup fix, proving the startup-only checkpoint
+        # doesn't prevent the WAL from reaching the same bad state mid-run. `insert_evaluation_event`
+        # (this store's highest-frequency write by two orders of magnitude) now triggers a PASSIVE
+        # checkpoint every `_CHECKPOINT_EVERY_N_WRITES` calls. TRUNCATE (not PASSIVE): a PASSIVE
+        # checkpoint merges WAL frames into the main db file but leaves the WAL file's ON-DISK SIZE
+        # at its high-water mark forever (SQLite reuses the space internally, it just never shrinks
+        # the file) -- useless for keeping the file itself small, which is what the failure mode
+        # this is guarding against is keyed on. TRUNCATE actually shrinks the file back down. Like
+        # PASSIVE, it never blocks waiting on readers/writers -- it does as much as it safely can
+        # right now (a still-open reader snapshot just means a partial, non-erroring checkpoint,
+        # same as the readers already routinely opened/closed by dashboard/queries.py) and returns,
+        # so this can't reintroduce the kind of indefinite hang it exists to prevent.
+        self._writes_since_checkpoint = 0
 
     def init_schema(self) -> None:
         with self._lock:
@@ -695,6 +719,10 @@ class EvolutionStore:
                 ),
             )
             self._conn.commit()
+            self._writes_since_checkpoint += 1
+            if self._writes_since_checkpoint >= self._CHECKPOINT_EVERY_N_WRITES:
+                self._writes_since_checkpoint = 0
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def prune_evaluation_events(self, keep_last_n_runs: int | None = None) -> None:
         """Defined-but-unwired retention seam for `evaluation_events` -- per explicit user
