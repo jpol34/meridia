@@ -671,6 +671,121 @@ def test_star_cache_get_or_prepare_raises_on_download_timeout(monkeypatch):
         release.set()  # let the abandoned background thread finish so it doesn't outlive the test
 
 
+def _star_entry(tic_id: str) -> DatasetStarEntry:
+    return DatasetStarEntry(
+        tic_id=tic_id, sector=1, resolved_sector=1, split=SplitName.VALIDATION, status="ok"
+    )
+
+
+def test_star_cache_same_key_racers_compute_once(monkeypatch, make_synthetic_light_curve):
+    """Two threads first-touching the SAME star concurrently must still result in exactly one
+    prepare (the per-key lock serializes them; the loser hits the cached fast path)."""
+    _patch_data_layer_with_prep_counter(monkeypatch, make_synthetic_light_curve)
+    started = threading.Event()
+    proceed = threading.Event()
+    calls: list[str] = []
+
+    def blocking_download(tic_id, cache_dir, sector=None):
+        calls.append(tic_id)
+        started.set()
+        proceed.wait(timeout=5.0)
+        return tic_id, None
+
+    monkeypatch.setattr(fn_module, "download_light_curve", blocking_download)
+
+    cache = _PreparedStarCache()
+    entry = _star_entry("race-star")
+    results: list[tuple] = []
+
+    threads = [
+        threading.Thread(target=lambda: results.append(cache.get_or_prepare(entry, ".", 1)))
+        for _ in range(2)
+    ]
+    for t in threads:
+        t.start()
+    assert started.wait(timeout=5.0)  # one racer is inside the (single) compute
+    proceed.set()
+    for t in threads:
+        t.join(timeout=10.0)
+
+    assert len(results) == 2
+    assert calls == ["race-star"]  # exactly one prepare despite two racers
+    assert results[0] is results[1]  # both got the identical cached tuple
+
+
+def test_star_cache_unrelated_stars_do_not_serialize(monkeypatch, make_synthetic_light_curve):
+    """The 500-star readiness property this change adds: star B's first-touch completes while
+    star A's download is still in flight. Under the old single global lock this would deadlock
+    the test (B could not start until A finished)."""
+    _patch_data_layer_with_prep_counter(monkeypatch, make_synthetic_light_curve)
+    a_started = threading.Event()
+    a_release = threading.Event()
+
+    def download(tic_id, cache_dir, sector=None):
+        if tic_id == "star-a":
+            a_started.set()
+            a_release.wait(timeout=10.0)
+        return tic_id, None
+
+    monkeypatch.setattr(fn_module, "download_light_curve", download)
+
+    cache = _PreparedStarCache()
+    b_done = threading.Event()
+
+    thread_a = threading.Thread(target=lambda: cache.get_or_prepare(_star_entry("star-a"), ".", 1))
+    thread_a.start()
+    try:
+        assert a_started.wait(timeout=5.0)  # A is mid-download, holding only ITS key lock
+
+        def prepare_b():
+            cache.get_or_prepare(_star_entry("star-b"), ".", 1)
+            b_done.set()
+
+        thread_b = threading.Thread(target=prepare_b)
+        thread_b.start()
+        assert b_done.wait(timeout=5.0), "star B serialized behind star A's in-flight download"
+        thread_b.join(timeout=5.0)
+    finally:
+        a_release.set()
+        thread_a.join(timeout=5.0)
+
+
+def test_star_cache_timeout_leaves_key_retryable_and_others_unblocked(monkeypatch):
+    """A timed-out star stays uncached (retryable) and does not block other stars -- the hang's
+    blast radius is confined to its own key."""
+    from transitforge.data.download import DownloadError
+
+    cache = _PreparedStarCache()
+    cache._PREPARE_TIMEOUT_SECONDS = 0.05
+
+    hang_release = threading.Event()
+    hang_mode = threading.Event()
+    hang_mode.set()
+
+    def download(tic_id, cache_dir, sector=None):
+        if tic_id == "hung-star" and hang_mode.is_set():
+            hang_release.wait(timeout=10.0)
+        raise RuntimeError("prepared far enough for this test")
+
+    monkeypatch.setattr(fn_module, "download_light_curve", download)
+
+    try:
+        with pytest.raises(DownloadError, match="timed out"):
+            cache.get_or_prepare(_star_entry("hung-star"), ".", 1)
+
+        # Another star proceeds immediately (its own key lock, its own compute).
+        with pytest.raises(RuntimeError, match="far enough"):
+            cache.get_or_prepare(_star_entry("healthy-star"), ".", 1)
+
+        # The hung key itself is retryable: nothing cached, next attempt runs the compute again
+        # (now un-hung, so its ordinary error surfaces instead of a timeout).
+        hang_mode.clear()
+        with pytest.raises(RuntimeError, match="far enough"):
+            cache.get_or_prepare(_star_entry("hung-star"), ".", 1)
+    finally:
+        hang_release.set()
+
+
 def test_concurrent_evaluations_produce_no_lost_or_duplicated_rows(
     monkeypatch, make_synthetic_light_curve
 ):
