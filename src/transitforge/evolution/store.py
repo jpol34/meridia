@@ -355,6 +355,24 @@ class EvolutionStore:
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        # busy_timeout before the checkpoint below, so the checkpoint itself gets the same
+        # retry-instead-of-immediate-fail behavior against any transient contention.
+        self._conn.execute("PRAGMA busy_timeout = 30000")
+        # Self-healing startup checkpoint (2026-08-23): the only way to stop `evolve` today is a
+        # hard kill (Windows TerminateProcess via Stop-Process -Force or equivalent) -- that gives
+        # zero chance for any in-process cleanup to run; no signal handler can intercept it, so a
+        # graceful-shutdown handler would not have prevented what this fixes. Live investigation
+        # traced a stalled `evolve --resume` to exactly this: several ungraceful kills across one
+        # session left the WAL bloated and never checkpointed, and the live writer connection
+        # could no longer commit (a checkpoint attempt against it failed with "disk I/O error" --
+        # Windows' signature for file-lock contention -- while a fresh connection opened right
+        # after killing that process succeeded instantly and truncated cleanly). TRUNCATE mode
+        # merges the WAL back into the main file and shrinks it to empty on every open, regardless
+        # of how the previous instance of this process died -- every restart now converges to a
+        # known-clean state instead of compounding whatever the last one left behind. Deliberately
+        # NOT wrapped in try/except: this is meant to turn what was previously a silent multi-hour
+        # in-flight hang into, worst case, an immediate and legible startup failure instead.
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self._lock = threading.Lock()
 
     def init_schema(self) -> None:
