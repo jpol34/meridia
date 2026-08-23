@@ -49,6 +49,45 @@ def test_llm_call_cost_aggregation(store):
     assert store.total_llm_calls() == 3
 
 
+def test_llm_call_totals_scoped_by_run_id(store):
+    """A resumed run gets a new run_id per invocation while the DB itself is shared/persistent
+    across all of them -- an unscoped total silently aggregates every past run/resume, not just
+    the one being summarized. Guards against regressing to that DB-wide aggregation bug."""
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.01, "run-a")
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.02, "run-a")
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.05, "run-b")
+
+    assert store.total_cost_usd(run_id="run-a") == pytest.approx(0.03)
+    assert store.total_llm_calls(run_id="run-a") == 2
+    assert store.total_cost_usd(run_id="run-b") == pytest.approx(0.05)
+    assert store.total_llm_calls(run_id="run-b") == 1
+    assert store.total_cost_usd() == pytest.approx(0.08)
+    assert store.total_llm_calls() == 3
+
+
+def test_llm_call_cache_token_fields_round_trip(store):
+    store.insert_llm_call(
+        None,
+        1,
+        "fake-model",
+        100,
+        50,
+        0.01,
+        "run-a",
+        cache_creation_input_tokens=200,
+        cache_read_input_tokens=1800,
+    )
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.01, "run-a")
+
+    rows = store._conn.execute(
+        "SELECT cache_creation_input_tokens, cache_read_input_tokens FROM llm_calls ORDER BY id"
+    ).fetchall()
+    assert rows[0]["cache_creation_input_tokens"] == 200
+    assert rows[0]["cache_read_input_tokens"] == 1800
+    assert rows[1]["cache_creation_input_tokens"] is None
+    assert rows[1]["cache_read_input_tokens"] is None
+
+
 def test_parent_id_lineage_round_trips(store):
     parent_id = store.insert_candidate(1, None, "gen1", "code1", "champion")
     child_id = store.insert_candidate(2, parent_id, "gen2", "code2", "pending")
@@ -428,18 +467,21 @@ def test_insert_promotion_attempt_round_trip_including_near_miss(store):
     )
 
     rows = store._conn.execute(
-        "SELECT generation, margin_met, significant, promoted FROM promotion_attempts WHERE run_id = ? ORDER BY generation",
+        "SELECT generation, margin_met, significant, promoted, n_discordant FROM promotion_attempts WHERE run_id = ? ORDER BY generation",
         ("run1",),
     ).fetchall()
     assert rows[0]["margin_met"] == 0
     assert rows[0]["significant"] is None
     assert rows[0]["promoted"] == 0
+    assert rows[0]["n_discordant"] is None
     assert rows[1]["margin_met"] == 1
     assert rows[1]["significant"] == 0
     assert rows[1]["promoted"] == 0
+    assert rows[1]["n_discordant"] == 2
     assert rows[2]["margin_met"] == 1
     assert rows[2]["significant"] == 1
     assert rows[2]["promoted"] == 1
+    assert rows[2]["n_discordant"] == 10
 
 
 def test_insert_promotion_attempt_persists_fpr_regression_fields(store):

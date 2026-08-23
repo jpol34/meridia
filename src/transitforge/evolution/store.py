@@ -311,6 +311,12 @@ _MIGRATIONS = [
     # always has slot), not this column, so a NULL here never causes a wrong answer -- it just
     # means a legacy candidate's original slot can't be recovered if it's ever orphaned.
     "ALTER TABLE candidates ADD COLUMN slot INTEGER",
+    # Prompt caching (anthropic_provider.py) was already enabled on the static system prompt, but
+    # cache effectiveness/cost was invisible -- response.usage's cache_creation_input_tokens/
+    # cache_read_input_tokens were never captured. NULL for all pre-migration llm_calls rows
+    # (forward-only, matches this file's established convention for new fields).
+    "ALTER TABLE llm_calls ADD COLUMN cache_creation_input_tokens INTEGER",
+    "ALTER TABLE llm_calls ADD COLUMN cache_read_input_tokens INTEGER",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -584,12 +590,15 @@ class EvolutionStore:
         output_tokens: int,
         estimated_cost_usd: float,
         run_id: str | None = None,
+        cache_creation_input_tokens: int | None = None,
+        cache_read_input_tokens: int | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO llm_calls "
-                "(candidate_id, generation, model, input_tokens, output_tokens, estimated_cost_usd, created_at, run_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(candidate_id, generation, model, input_tokens, output_tokens, estimated_cost_usd, created_at, run_id, "
+                " cache_creation_input_tokens, cache_read_input_tokens) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     candidate_id,
                     generation,
@@ -599,6 +608,8 @@ class EvolutionStore:
                     estimated_cost_usd,
                     datetime.now().isoformat(),
                     run_id,
+                    cache_creation_input_tokens,
+                    cache_read_input_tokens,
                 ),
             )
             self._conn.commit()
@@ -836,11 +847,21 @@ class EvolutionStore:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def total_cost_usd(self) -> float:
+    def total_cost_usd(self, run_id: str | None = None) -> float:
+        """Scoped to `run_id` when given -- the DB is shared/persistent across every `evolve`
+        invocation, so the unscoped total silently aggregates every past run/resume sharing this
+        DB file. Omit run_id only for legacy/introspection queries across the whole DB."""
         with self._lock:
-            row = self._conn.execute(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls"
-            ).fetchone()
+            if run_id is None:
+                row = self._conn.execute(
+                    "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls"
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS total FROM llm_calls "
+                    "WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
             return float(row["total"])
 
     def total_llm_calls_this_generation(self, generation: int, run_id: str | None = None) -> int:
@@ -862,9 +883,16 @@ class EvolutionStore:
                 ).fetchone()
             return int(row["n"])
 
-    def total_llm_calls(self) -> int:
+    def total_llm_calls(self, run_id: str | None = None) -> int:
+        """Scoped to `run_id` when given -- see `total_cost_usd` for why the unscoped default is
+        legacy/introspection-only, not what a per-run summary should call."""
         with self._lock:
-            row = self._conn.execute("SELECT COUNT(*) AS n FROM llm_calls").fetchone()
+            if run_id is None:
+                row = self._conn.execute("SELECT COUNT(*) AS n FROM llm_calls").fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM llm_calls WHERE run_id = ?", (run_id,)
+                ).fetchone()
             return int(row["n"])
 
     def get_all_source_code(self) -> list[str]:

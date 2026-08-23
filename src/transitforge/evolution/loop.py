@@ -332,8 +332,8 @@ def _evaluate_one_candidate(
         else None
     )
     budget_summary = (
-        f"${store.total_cost_usd():.4f} spent of ${budgets.max_external_spend_usd:.2f} total; "
-        f"{store.total_llm_calls_this_generation(gen)}/{budgets.max_llm_calls_per_generation} "
+        f"${store.total_cost_usd(run_id=run_id):.4f} spent of ${budgets.max_external_spend_usd:.2f} total; "
+        f"{store.total_llm_calls_this_generation(gen, run_id)}/{budgets.max_llm_calls_per_generation} "
         f"calls used this generation"
     )
     prompt = build_generation_prompt(
@@ -362,10 +362,23 @@ def _evaluate_one_candidate(
             tracker.release_reservation(gen, llm_provider.model, joined)
 
         cost = estimate_cost_usd(
-            response.model, response.input_tokens, response.output_tokens, pricing
+            response.model,
+            response.input_tokens,
+            response.output_tokens,
+            pricing,
+            response.cache_creation_input_tokens,
+            response.cache_read_input_tokens,
         )
         store.insert_llm_call(
-            None, gen, response.model, response.input_tokens, response.output_tokens, cost, run_id
+            None,
+            gen,
+            response.model,
+            response.input_tokens,
+            response.output_tokens,
+            cost,
+            run_id,
+            response.cache_creation_input_tokens,
+            response.cache_read_input_tokens,
         )
 
         last_response_text = response.text
@@ -1381,7 +1394,7 @@ def _run_evolution_locked(
             )
             winner_fpr_flagged: tuple[float, float] | None = None
 
-            for r, f, _b, p, adj_rejected in promotable:
+            for r, f, b, p, adj_rejected in promotable:
                 is_winner = winner is not None and r.candidate_id == winner[0].candidate_id
                 candidate_fpr = false_positive_rate(r.stage3_raw_rows)
                 # None-handling: false_positive_rate() returns None when a row set has no control
@@ -1406,7 +1419,7 @@ def _run_evolution_locked(
                     True,
                     adj_rejected,
                     p,
-                    None,
+                    b.n_discordant if b is not None else None,
                     is_winner,
                     p_value_adjusted=p * len(p_values) if p is not None else None,
                     test_kind="paired_bootstrap_holm",
@@ -1467,8 +1480,8 @@ def _run_evolution_locked(
             _log(f"Stopping: {stop_reason}")
             break
 
-    total_cost_usd = store.total_cost_usd()
-    total_llm_calls = store.total_llm_calls()
+    total_cost_usd = store.total_cost_usd(run_id=run_id)
+    total_llm_calls = store.total_llm_calls(run_id=run_id)
     generations_run = start_generation + len(history) - 1
     store.finish_run(
         run_id,

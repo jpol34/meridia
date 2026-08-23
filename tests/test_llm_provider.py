@@ -40,3 +40,56 @@ def test_estimate_cost_usd_arithmetic():
 def test_estimate_cost_usd_missing_model_raises_keyerror():
     with pytest.raises(KeyError):
         estimate_cost_usd("unknown-model", 100, 100, _PRICING)
+
+
+def test_estimate_cost_usd_cache_tokens_use_explicit_pricing_when_present():
+    pricing = {
+        "fake-model": {
+            "input_usd_per_1k": 1.0,
+            "output_usd_per_1k": 2.0,
+            "cache_write_usd_per_1k": 3.0,
+            "cache_read_usd_per_1k": 0.5,
+        }
+    }
+    cost = estimate_cost_usd(
+        "fake-model",
+        input_tokens=0,
+        output_tokens=0,
+        pricing=pricing,
+        cache_creation_input_tokens=1000,
+        cache_read_input_tokens=1000,
+    )
+    assert cost == pytest.approx(3.0 + 0.5)
+
+
+def test_estimate_cost_usd_cache_tokens_fall_back_to_multipliers_when_unpriced():
+    # _PRICING has no cache_write/cache_read keys -- falls back to Anthropic's documented
+    # 1.25x/0.1x-of-input multipliers rather than hard-failing on an unmigrated pricing file.
+    cost = estimate_cost_usd(
+        "fake-model",
+        input_tokens=0,
+        output_tokens=0,
+        pricing=_PRICING,
+        cache_creation_input_tokens=1000,
+        cache_read_input_tokens=1000,
+    )
+    assert cost == pytest.approx(1.0 * 1.25 + 1.0 * 0.1)
+    # A cache read must always be cheaper than an equivalent plain input token, cache write pricier.
+    plain_input_cost = estimate_cost_usd(
+        "fake-model", input_tokens=1000, output_tokens=0, pricing=_PRICING
+    )
+    read_only_cost = estimate_cost_usd(
+        "fake-model",
+        input_tokens=0,
+        output_tokens=0,
+        pricing=_PRICING,
+        cache_read_input_tokens=1000,
+    )
+    write_only_cost = estimate_cost_usd(
+        "fake-model",
+        input_tokens=0,
+        output_tokens=0,
+        pricing=_PRICING,
+        cache_creation_input_tokens=1000,
+    )
+    assert read_only_cost < plain_input_cost < write_only_cost

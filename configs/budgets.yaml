@@ -38,7 +38,13 @@ max_generation_runtime_minutes: 340.0
 # pattern and stalled the generation with no path to recover except raising the cap. User call:
 # cost is not the constraint here, getting starved out by a low call ceiling is.
 max_llm_calls_per_generation: 30
-llm_max_output_tokens: 8000
+# Raised 8000 -> 12000 on 2026-08-23: a post-run audit of 7341a59e's 98 LLM calls found 53
+# (54%) hit the 8000 cap exactly -- strong signal of truncation-driven repair/retry calls, not
+# malformed-output parsing failures. Anthropic prices output tokens by tokens actually
+# generated, not the cap, so this doesn't raise per-call cost unless a response genuinely needed
+# the room. Effect (does the truncation rate actually drop?) should be monitored via a future
+# live run's `transitforge analyze-run` truncation-rate metric, not assumed here.
+llm_max_output_tokens: 12000
 # Bumped from an implicit 1 -- even at the raised token cap, a subsequent live run still lost a
 # candidate slot to an unparseable response after a single repair attempt. Each extra attempt
 # costs one more LLM call (~$0.06-0.12), budgeted for via max_llm_calls_per_generation as before.

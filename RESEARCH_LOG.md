@@ -1236,3 +1236,75 @@ after this fix landed and had not been restarted as of this entry -- HANDOFF.md 
 instructions. The three stalls this session cost real wall-clock time to diagnose but zero
 evaluation work, thanks to the existing per-evaluation idempotent resume (2026-08-23 entry
 above) -- every restart picked candidates 72/73 up exactly where they left off.
+
+## 2026-08-23 — NULL-status `evaluation_events` verified as working-as-designed, not a bug
+
+**Question:** a post-run data audit of `7341a59e758b4522878fcc80cf9b0a9d` found 9,542 stage-3
+`evaluation_events` rows with `status IS NULL` alongside a populated `score`/`elapsed_seconds`.
+`funnel.py`'s `_emit_event` intentionally sets `event_status = None` when `case.rp_rs is None`
+(a control/no-injection case has nothing to classify), independent of whether the funnel still
+scored/timed it -- plausibly all legitimate, not a write-completeness bug.
+
+**Verified against a `snapshot_once()` copy of the real DB** (`evaluation_events` has a direct
+`run_id` column, no join needed):
+- `status IS NULL AND injected_rp_rs IS NULL AND (score IS NOT NULL OR elapsed_seconds IS NOT
+  NULL)` for this run's stage-3 rows: **9,542** -- exact match to the audit's figure.
+- `status IS NULL AND injected_rp_rs IS NOT NULL` (a genuinely-anomalous injected-but-
+  unclassified row): **0**.
+- Bare `status IS NULL` (no other predicate): also 9,542 -- confirms every NULL-status row in
+  this run is the legitimate control-case shape, none are unexplained.
+
+**Conclusion:** working as designed. No `funnel.py` change. Any future tooling that counts
+"anomalous NULL status" rows (analyze-run, watch TUI) must use the
+`status IS NULL AND injected_rp_rs IS NOT NULL` predicate, never bare `status IS NULL`, which
+would spuriously flag every legitimate control row.
+
+## 2026-08-23 — Archive parent-sampling temperature simulation (input to a future decision, not a change)
+
+**Question:** the audit found candidates 52+51 got ~61% of `parent_samples` draws under the
+current `SelectionConfig` (`temperature_initial=0.10, temperature_min=0.02,
+anneal_generations=12`) -- is this too greedy? Built `evolution/selection_simulation.py` to
+answer cheaply over the `archive` table's final fitness snapshot for
+7341a59e758b4522878fcc80cf9b0a9d (29 non-evicted, non-reference clusters), reusing the exact
+`_softmax_probs` function `Archive.sample_parents` calls (extracted from it, not reimplemented).
+
+**Result** (generation 9's fully-annealed temperature): current config top1=16.5%, top2=29.9%,
+gini=0.661; a flatter alternative (`temperature_initial=0.25, temperature_min=0.05`) roughly
+halves concentration: top1=8.4%, top2=16.2%, gini=0.393.
+
+**Honest caveat:** the simulation's top2 share (29.9%) is meaningfully lower than the audit's
+empirical draw share (~61%). This is the module's disclosed limitation, not a bug: the
+simulation replays ONE point-in-time snapshot (the final, most-diluted archive state with all 29
+clusters already present), not the live-evolving state the real run's RNG actually sampled
+against generation-by-generation -- early generations had far fewer competing clusters, so the
+same softmax pressure concentrated draws much more heavily on whichever cluster led at the time.
+A directional check, not a bit-exact replay, as designed.
+
+**Conclusion:** no config change made here -- this is input to a human decision, not a
+recommendation. If `configs/selection.yaml` is ever revisited for being too exploitative, the
+flatter config above is a reasonable starting alternative to test live.
+
+## 2026-08-23 — Two data-quality one-off investigations closed (no code changes)
+
+**I.1 -- `recovered_period_days` NULL for candidates 51/52/63/64/65 (and more):** verified via a
+`snapshot_once()` query that NULL `recovered_period_days` on an `exact`/`harmonic`-classified
+injected stage-3 row (internally the suspicious case -- a classified recovery with no recorded
+period) is present for candidates 50-69 ONLY, all timestamped 2026-08-22 -- and zero for any
+candidate from 70 onward. This exactly matches `scripts/backfill_evaluation_event_periods.py`'s
+own documented scope: `recovered_period_days` is "the actual detector output from the original
+sandboxed run," genuinely unrecoverable after the fact for rows that predate the per-evaluation
+resume migration, and deliberately left NULL by the backfill rather than guessed. Candidates
+70+ (created after the migration/live-path fix landed the same day) have zero such NULL rows --
+confirming the live write path captures it correctly going forward, as the backfill script's
+docstring claims. Working as designed; no code change.
+
+**I.2 -- candidate 57's 240-fewer stage-3 evaluations than peers (300 vs 524/540 for
+candidates 56/58):** `candidate_metrics` shows candidate 57's stage3 row has
+`error='candidate runtime budget exceeded'`, `n_evaluations=0` (the aggregate metrics row itself
+never completed), while its raw `evaluation_events` show 110 NULL-status (control) + 36 crashed +
+39 exact + 39 harmonic + 76 not_recovered = 300 real rows before the kill. Candidate 56 hit the
+identical error. Both are the exact failure mode already documented in this log's 2026-08-22
+`max_candidate_runtime_seconds` entries (doubled 4800 -> 9600 that same day after candidates
+55/56 were lost to this budget) -- candidate 57 was simply caught by the same not-yet-raised
+budget just before the fix landed, not an unexplained data gap. Working as designed (a real,
+already-diagnosed budget miss); no code change, no `replay-candidate` escalation needed.

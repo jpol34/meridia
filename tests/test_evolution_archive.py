@@ -169,6 +169,55 @@ def test_sampling_is_deterministic_and_pressure_favors_fitness(archive_env):
     assert hits > 120  # softmax at T=0.1 must clearly favor the best cluster over 3 clusters
 
 
+def test_softmax_probs_deterministic():
+    import numpy as np
+
+    from transitforge.evolution.archive import _softmax_probs
+
+    fitnesses = np.array([0.5, 0.3, 0.1])
+    p1 = _softmax_probs(fitnesses, 0.1)
+    p2 = _softmax_probs(fitnesses, 0.1)
+    assert np.array_equal(p1, p2)
+    assert p1.sum() == pytest.approx(1.0)
+
+
+def test_softmax_probs_lower_temperature_concentrates_on_best():
+    import numpy as np
+
+    from transitforge.evolution.archive import _softmax_probs
+
+    fitnesses = np.array([0.6, 0.5, 0.4])
+    p_low_temp = _softmax_probs(fitnesses, 0.05)
+    p_high_temp = _softmax_probs(fitnesses, 1.0)
+    # Lower temperature -> more concentrated on the best cluster (sanity-checks softmax direction).
+    assert p_low_temp[0] > p_high_temp[0]
+    top2_low = np.sort(p_low_temp)[-2:].sum()
+    top2_high = np.sort(p_high_temp)[-2:].sum()
+    assert top2_low > top2_high
+
+
+def test_sample_parents_and_softmax_probs_are_the_same_function(archive_env, monkeypatch):
+    """Load-bearing check: `sample_parents` must call the exact same `_softmax_probs` a
+    simulation would call, not an independently-drifting reimplementation."""
+    import transitforge.evolution.archive as archive_module
+
+    store, archive, _ = archive_env
+    for recovered, src in (({0, 1, 2, 3, 4, 5}, "a" * 10), ({0}, "b" * 10)):
+        cid = _insert_candidate(store, src)
+        archive.insert(cid, archive.score(_rows(recovered)), src, "h", 1, "run-1")
+
+    calls = []
+    original = archive_module._softmax_probs
+
+    def _spy(fitnesses, temp):
+        calls.append((tuple(fitnesses), temp))
+        return original(fitnesses, temp)
+
+    monkeypatch.setattr(archive_module, "_softmax_probs", _spy)
+    archive.sample_parents(1, 0)
+    assert len(calls) == 1
+
+
 def test_reference_entries_are_never_sampled(archive_env):
     store, archive, _ = archive_env
     cid = _insert_candidate(store, "tls" * 20)

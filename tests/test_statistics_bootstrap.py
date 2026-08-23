@@ -62,6 +62,11 @@ def test_detects_known_effect():
     assert result.delta_observed > 0.2
     assert result.p_value < 0.01
     assert result.ci_lower > 0
+    # p_value = min(1, 2*(n_discordant+1)/(n_resamples+1)) -- recompute n_discordant from the
+    # p_value to independently cross-check it, rather than trusting the field is self-consistent.
+    expected_n_discordant = round(result.p_value * (result.n_resamples + 1) / 2) - 1
+    assert result.n_discordant == expected_n_discordant
+    assert 0 <= result.n_discordant <= result.n_resamples
 
 
 def test_null_is_not_rejected():

@@ -18,6 +18,7 @@ from transitforge.data.dataset_manifest import DatasetManifest
 from transitforge.data.splits import SplitName
 from transitforge.evaluation.benchmark import DEFAULT_CASES
 from transitforge.evolution.funnel import FunnelConfig, load_funnel_config
+from transitforge.evolution.run_health import TRUNCATION_RATE_FLAG
 
 # Mirrors dashboard/theme.py's status palette (kept in sync by convention, not import) --
 # dashboard/theme.py imports streamlit/altair at module level, both of which are in the
@@ -283,6 +284,75 @@ def _live_cost_usd(db_path: Path, run_id: str) -> float:
         conn.close()
 
 
+def _anomalous_null_status_count(db_path: Path, run_id: str) -> int:
+    """Reuses run_health's verified predicate (injected-but-unclassified rows only, never bare
+    `status IS NULL` -- see its docstring for why that would spuriously flag every legitimate
+    control-case row)."""
+    from transitforge.evolution.run_health import count_anomalous_null_status
+
+    conn = queries._connect(db_path)
+    try:
+        return count_anomalous_null_status(conn, run_id)
+    finally:
+        conn.close()
+
+
+def _promotion_attempts_this_generation(promo_df, generation: int | None) -> int:
+    """Distinguishes "0 challengers tested this generation" from "N tested, none won" -- both
+    render identically in the generations table otherwise. `promo_df` is already loaded by
+    `render()` for the generations table, reused here rather than a second query."""
+    if generation is None or promo_df.empty:
+        return 0
+    return int((promo_df["generation"] == generation).sum())
+
+
+def _candidates_dispatched_this_generation(
+    db_path: Path, run_id: str, generation: int | None
+) -> int:
+    if generation is None:
+        return 0
+    conn = queries._connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM candidates WHERE run_id = ? AND generation = ?",
+            (run_id, generation),
+        ).fetchone()
+        return int(row[0])
+    finally:
+        conn.close()
+
+
+def _live_truncation_rate(db_path: Path, run_id: str, llm_max_output_tokens: int) -> float:
+    from transitforge.evolution.run_health import truncation_rate
+
+    conn = queries._connect(db_path)
+    try:
+        return truncation_rate(conn, run_id, llm_max_output_tokens)
+    finally:
+        conn.close()
+
+
+def _near_budget_slot_warnings(
+    candidate_created_at: dict, max_candidate_runtime_seconds: float | None, threshold: float = 0.8
+) -> list[str]:
+    """Per in-flight candidate, warn once its live elapsed time crosses `threshold` (default 80%)
+    of `max_candidate_runtime_seconds` -- gives visibility into a candidate about to hit
+    `candidate_runtime_budget_exceeded` before it actually happens."""
+    if not max_candidate_runtime_seconds:
+        return []
+    warnings = []
+    now = datetime.now()
+    for candidate_id, started_at in candidate_created_at.items():
+        started = started_at.to_pydatetime() if hasattr(started_at, "to_pydatetime") else started_at
+        elapsed = (now - started).total_seconds()
+        proximity = elapsed / max_candidate_runtime_seconds
+        if proximity >= threshold:
+            warnings.append(
+                f"candidate {candidate_id}: {proximity:.0%} of max_candidate_runtime_seconds"
+            )
+    return warnings
+
+
 def _present(value) -> bool:
     """True for a real value; False for both `None` and pandas' float NaN (a missing DB value
     read back through a numeric-dtype DataFrame column comes back as NaN, not None) -- `x == x`
@@ -306,6 +376,11 @@ def _header_panel(
     promo_df=None,
     n_running: int = 0,
     n_queued: int = 0,
+    anomalous_null_status_count: int = 0,
+    promotion_attempts_this_generation: int | None = None,
+    candidates_dispatched_this_generation: int | None = None,
+    truncation_rate: float | None = None,
+    near_budget_warnings: list[str] | None = None,
 ) -> Panel:
     if run_summary is None:
         body = "No `evolve` runs recorded yet in this database."
@@ -360,6 +435,31 @@ def _header_panel(
             if flagged:
                 line = f"[{COLOR_WARNING}]{line}  [FLAGGED][/{COLOR_WARNING}]"
             body += line
+        if (
+            promotion_attempts_this_generation is not None
+            or candidates_dispatched_this_generation is not None
+        ):
+            body += "\n[dim]this generation:[/dim]"
+            if candidates_dispatched_this_generation is not None:
+                body += f"  {candidates_dispatched_this_generation} candidates dispatched"
+            if promotion_attempts_this_generation is not None:
+                body += f"  {promotion_attempts_this_generation} promotion attempts"
+        if truncation_rate is not None and truncation_rate > 0:
+            line = f"\n[dim]truncation rate:[/dim] {truncation_rate:.1%}"
+            if truncation_rate > TRUNCATION_RATE_FLAG:
+                line = f"[{COLOR_WARNING}]{line} [FLAGGED][/{COLOR_WARNING}]"
+            body += line
+        if anomalous_null_status_count > 0:
+            body += (
+                f"\n[{COLOR_WARNING}]anomalous NULL-status rows (excludes control cases): "
+                f"{anomalous_null_status_count}[/{COLOR_WARNING}]"
+            )
+        if near_budget_warnings:
+            body += (
+                f"\n[{COLOR_WARNING}]near budget: "
+                + "; ".join(near_budget_warnings)
+                + (f"[/{COLOR_WARNING}]")
+            )
     return Panel(body, title="transitforge watch", border_style=COLOR_ACCENT)
 
 
@@ -613,6 +713,8 @@ def render(
     progress: Progress,
     slot_state: dict[int, int | None],
     max_concurrent_candidates: int,
+    llm_max_output_tokens: int | None = None,
+    max_candidate_runtime_seconds: float | None = None,
 ) -> Group:
     """Builds one frame of the live view. `progress`/`slot_state` are owned by the caller
     (`run_watch`) and mutated in place across ticks -- see `_build_progress`'s docstring for why
@@ -682,6 +784,29 @@ def render(
     n_running = min(len(in_flight_ids), max_concurrent_candidates)
     n_queued = max(0, len(in_flight_ids) - max_concurrent_candidates)
 
+    anomalous_null_status_count = 0
+    promotion_attempts_this_generation = None
+    candidates_dispatched_this_generation = None
+    truncation_rate_value = None
+    near_budget_warnings: list[str] = []
+    if run_summary is not None:
+        resolved_run_id = run_summary["run_id"]
+        anomalous_null_status_count = _anomalous_null_status_count(db_path, resolved_run_id)
+        if llm_max_output_tokens is not None:
+            truncation_rate_value = _live_truncation_rate(
+                db_path, resolved_run_id, llm_max_output_tokens
+            )
+        if running_generation is not None:
+            promotion_attempts_this_generation = _promotion_attempts_this_generation(
+                promo_df, running_generation
+            )
+            candidates_dispatched_this_generation = _candidates_dispatched_this_generation(
+                db_path, resolved_run_id, running_generation
+            )
+        near_budget_warnings = _near_budget_slot_warnings(
+            candidate_created_at, max_candidate_runtime_seconds
+        )
+
     live_panel_body = (
         Group(progress, *(f"[{COLOR_NEUTRAL}]{line}[/{COLOR_NEUTRAL}]" for line in extra_lines))
         if extra_lines
@@ -707,6 +832,11 @@ def render(
                 promo_df,
                 n_running,
                 n_queued,
+                anomalous_null_status_count,
+                promotion_attempts_this_generation,
+                candidates_dispatched_this_generation,
+                truncation_rate_value,
+                near_budget_warnings,
             ),
             _rejected_candidates_panel(rejected_df),
             ratios=(1, 1),
@@ -743,6 +873,7 @@ def run_watch(
     run_id: str | None,
     interval: float,
     max_concurrent_candidates: int,
+    budgets_config_path: Path = Path("configs/budgets.yaml"),
 ) -> None:
     """Read-only live terminal view of an `evolve` invocation -- no LLM calls, no writes to
     evolve.db. Redraws in place (rich.Live) rather than using the alternate screen, so scrollback
@@ -751,6 +882,15 @@ def run_watch(
     console = Console()
     progress = _build_progress()
     slot_state: dict[int, int | None] = {}
+
+    llm_max_output_tokens = None
+    max_candidate_runtime_seconds = None
+    if budgets_config_path.exists():
+        from transitforge.evolution.budgets import load_budgets
+
+        budgets = load_budgets(budgets_config_path)
+        llm_max_output_tokens = budgets.llm_max_output_tokens
+        max_candidate_runtime_seconds = budgets.max_candidate_runtime_seconds
 
     try:
         with Live(console=console, refresh_per_second=2) as live:
@@ -763,6 +903,8 @@ def run_watch(
                     progress,
                     slot_state,
                     max_concurrent_candidates,
+                    llm_max_output_tokens,
+                    max_candidate_runtime_seconds,
                 )
                 live.update(group)
                 time.sleep(interval)

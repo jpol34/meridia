@@ -17,6 +17,8 @@ class _FakeBlock:
 class _FakeUsage:
     input_tokens: int
     output_tokens: int
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
 
 
 @dataclass
@@ -85,3 +87,28 @@ def test_generate_returns_parsed_response(monkeypatch):
     assert response.input_tokens == 10
     assert response.output_tokens == 5
     assert response.model == "claude-sonnet-5"
+    assert response.cache_creation_input_tokens == 0
+    assert response.cache_read_input_tokens == 0
+
+
+def test_generate_captures_cache_token_usage(monkeypatch):
+    provider = _make_provider(monkeypatch)
+
+    def _create_with_cache(**kwargs):
+        provider._client.messages.calls.append(kwargs)
+        return _FakeMessage(
+            content=[_FakeBlock(type="text", text="ok")],
+            usage=_FakeUsage(
+                input_tokens=10,
+                output_tokens=5,
+                cache_creation_input_tokens=200,
+                cache_read_input_tokens=1800,
+            ),
+        )
+
+    monkeypatch.setattr(provider._client.messages, "create", _create_with_cache)
+
+    response = provider.generate("system", [{"role": "user", "content": "hi"}])
+
+    assert response.cache_creation_input_tokens == 200
+    assert response.cache_read_input_tokens == 1800

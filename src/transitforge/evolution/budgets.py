@@ -104,7 +104,7 @@ class BudgetTracker:
                 )
 
             worst_case_cost = self._worst_case_cost(model, prompt)
-            already_committed = self.store.total_cost_usd() + self._reserved_cost
+            already_committed = self.store.total_cost_usd(run_id=self.run_id) + self._reserved_cost
             if already_committed + worst_case_cost > self.budgets.max_external_spend_usd:
                 return BudgetViolation(
                     f"worst-case cost of next call (${worst_case_cost:.4f}) would push committed+"

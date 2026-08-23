@@ -76,6 +76,24 @@ def test_tracker_rejects_on_worst_case_cost_even_when_spent_so_far_is_low(tmp_pa
     assert "worst-case" in violation.reason
 
 
+def test_tracker_scopes_already_committed_spend_to_run_id(tmp_path):
+    """Regression test: a resumed run gets a new run_id per invocation but the DB is shared
+    across all of them -- checking unscoped total_cost_usd() would let a prior run's spend (or a
+    prior run sharing this DB) block/allow this run's very first call based on someone else's
+    spend instead of its own."""
+    store = _store(tmp_path)
+    budgets = Budgets(
+        max_external_spend_usd=0.05, max_llm_calls_per_generation=100, llm_max_output_tokens=10
+    )
+    tracker = BudgetTracker(budgets, store, _PRICING, run_id="run-b")
+
+    # A different run already spent right up against the budget -- must not count against run-b.
+    store.insert_llm_call(None, 1, "fake-model", 1000, 0, 0.04, "run-a")
+
+    violation = tracker.check_before_llm_call(1, "fake-model", "a short prompt")
+    assert violation is None
+
+
 def test_release_reservation_returns_to_zero_after_matching_reserve(tmp_path):
     store = _store(tmp_path)
     budgets = Budgets(max_external_spend_usd=1000.0, max_llm_calls_per_generation=100)
