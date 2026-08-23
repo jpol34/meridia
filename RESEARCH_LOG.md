@@ -1236,3 +1236,25 @@ after this fix landed and had not been restarted as of this entry -- HANDOFF.md 
 instructions. The three stalls this session cost real wall-clock time to diagnose but zero
 evaluation work, thanks to the existing per-evaluation idempotent resume (2026-08-23 entry
 above) -- every restart picked candidates 72/73 up exactly where they left off.
+
+## 2026-08-23 — NULL-status `evaluation_events` verified as working-as-designed, not a bug
+
+**Question:** a post-run data audit of `7341a59e758b4522878fcc80cf9b0a9d` found 9,542 stage-3
+`evaluation_events` rows with `status IS NULL` alongside a populated `score`/`elapsed_seconds`.
+`funnel.py`'s `_emit_event` intentionally sets `event_status = None` when `case.rp_rs is None`
+(a control/no-injection case has nothing to classify), independent of whether the funnel still
+scored/timed it -- plausibly all legitimate, not a write-completeness bug.
+
+**Verified against a `snapshot_once()` copy of the real DB** (`evaluation_events` has a direct
+`run_id` column, no join needed):
+- `status IS NULL AND injected_rp_rs IS NULL AND (score IS NOT NULL OR elapsed_seconds IS NOT
+  NULL)` for this run's stage-3 rows: **9,542** -- exact match to the audit's figure.
+- `status IS NULL AND injected_rp_rs IS NOT NULL` (a genuinely-anomalous injected-but-
+  unclassified row): **0**.
+- Bare `status IS NULL` (no other predicate): also 9,542 -- confirms every NULL-status row in
+  this run is the legitimate control-case shape, none are unexplained.
+
+**Conclusion:** working as designed. No `funnel.py` change. Any future tooling that counts
+"anomalous NULL status" rows (analyze-run, watch TUI) must use the
+`status IS NULL AND injected_rp_rs IS NOT NULL` predicate, never bare `status IS NULL`, which
+would spuriously flag every legitimate control row.
