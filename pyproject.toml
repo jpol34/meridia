@@ -20,6 +20,7 @@ dependencies = [
   "setuptools",
   "pyyaml",
   "anthropic",
+  "openai",
   "python-dotenv",
 ]
 

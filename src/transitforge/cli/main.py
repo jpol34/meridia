@@ -40,11 +40,23 @@ from transitforge.evolution.loop import (
 )
 from transitforge.evolution.store import EvolutionStore
 from transitforge.injection.inject import InjectionParams, inject_transit
-from transitforge.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
+from transitforge.llm.anthropic_provider import AnthropicProvider
+from transitforge.llm.openai_provider import OpenAIProvider
 from transitforge.preprocessing.clean import clean_light_curve
 from transitforge.utils.timing import Timer
 
 app = typer.Typer(help="TransitForge: LLM-driven exoplanet transit detector discovery.")
+
+# Registry of selectable LLM providers for `evolve --provider`. Adding a new provider (a
+# different vendor, or a self-hosted OpenAI-compatible endpoint) should require touching only:
+# a new `llm/<name>_provider.py` module, one entry here, and one pricing entry in
+# configs/llm_pricing.yaml -- no other CLI changes. Every provider's `MissingAPIKeyError` must be
+# a `RuntimeError` subclass (both existing ones are) since construction errors below are caught
+# generically as `RuntimeError`, not per-provider.
+_PROVIDERS: dict[str, type] = {
+    "anthropic": AnthropicProvider,
+    "openai": OpenAIProvider,
+}
 
 
 @app.command()
@@ -268,7 +280,16 @@ def evolve(
         Path(".cache/transitforge/datasets/smoke.json"), help="Manifest produced by prepare-data"
     ),
     cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
-    model: str = typer.Option("claude-sonnet-5", help="Anthropic model name"),
+    provider: str = typer.Option(
+        "anthropic",
+        "--provider",
+        help=f"LLM provider: {'|'.join(sorted(_PROVIDERS))}",
+    ),
+    model: str = typer.Option(
+        "claude-sonnet-5",
+        help="Model name (must match --provider: e.g. claude-sonnet-5 for anthropic, "
+        "gpt-5.2 for openai)",
+    ),
     budgets_config: Path = typer.Option(Path("configs/budgets.yaml"), help="Budget limits YAML"),
     funnel_config_path: Path = typer.Option(
         Path("configs/funnel.yaml"), "--funnel-config", help="Staged funnel config YAML"
@@ -303,9 +324,15 @@ def evolve(
 ) -> None:
     """Run the autonomous LLM research loop: propose detector variants, sandbox-execute them,
     benchmark through the staged funnel, and select each generation's champion. Never touches
-    the holdout split. Makes real, billed calls to the Anthropic API."""
+    the holdout split. Makes real, billed calls to the selected --provider's API (Anthropic or
+    OpenAI)."""
     if resume and fresh_start:
         raise typer.BadParameter("--resume and --fresh-start are mutually exclusive")
+    provider_cls = _PROVIDERS.get(provider)
+    if provider_cls is None:
+        raise typer.BadParameter(
+            f"--provider must be one of {sorted(_PROVIDERS)}, got {provider!r}"
+        )
     output_dir.mkdir(parents=True, exist_ok=True)
 
     budgets = load_budgets(budgets_config)
@@ -318,10 +345,8 @@ def evolve(
     pricing = yaml.safe_load(pricing_config.read_text())["models"]
 
     try:
-        llm_provider = AnthropicProvider(
-            model=model, max_output_tokens=budgets.llm_max_output_tokens
-        )
-    except MissingAPIKeyError as exc:
+        llm_provider = provider_cls(model=model, max_output_tokens=budgets.llm_max_output_tokens)
+    except RuntimeError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
 
@@ -332,12 +357,13 @@ def evolve(
     if resume:
         typer.echo(
             f"Resuming evolve: up to {generations} more generation(s) "
-            f"population={population} model={model} dataset='{manifest.dataset_name}'"
+            f"population={population} provider={provider} model={model} "
+            f"dataset='{manifest.dataset_name}'"
         )
     else:
         typer.echo(
             f"Starting evolve: generations={generations} population={population} "
-            f"model={model} dataset='{manifest.dataset_name}'"
+            f"provider={provider} model={model} dataset='{manifest.dataset_name}'"
         )
 
     try:
@@ -356,6 +382,7 @@ def evolve(
             on_progress=lambda msg: typer.echo(msg),
             fresh_start=fresh_start,
             resume=resume,
+            provider=provider,
         )
     except (ResumeTargetNotFoundError, RunAlreadyInProgressError, ResumeConfigMismatchError) as exc:
         store.close()

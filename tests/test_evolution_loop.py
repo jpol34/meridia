@@ -1673,6 +1673,95 @@ def test_resume_with_different_model_raises_config_mismatch(monkeypatch, store):
         )
 
 
+def test_resume_with_different_provider_raises_config_mismatch(monkeypatch, store):
+    """Same model string, different provider -- e.g. a hypothetical self-hosted endpoint that
+    happens to reuse a model name -- must still be rejected as a resume mismatch, since provider
+    identity (not just model) determines call semantics/cost."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        provider="anthropic",
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    with pytest.raises(loop_module.ResumeConfigMismatchError):
+        run_evolution(
+            generations=1,
+            population=1,
+            manifest=manifest,
+            cache_dir=Path("."),
+            seed=1,
+            llm_provider=FakeLLMProvider(),  # same model="fake-model" as the original run
+            store=store,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            resume=True,
+            provider="openai",  # differs from the original invocation's provider="anthropic"
+        )
+
+
+def test_resume_treats_legacy_null_provider_as_anthropic(monkeypatch, store):
+    """A run recorded before provider tracking existed has provider=NULL in the DB. Resuming it
+    with provider='anthropic' (the only provider that could have produced such a row) must NOT be
+    treated as a mismatch -- otherwise every pre-existing run becomes unresumable."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        # provider defaults to "anthropic" but simulate a legacy row below by nulling it out.
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+    store._conn.execute("UPDATE runs SET provider = NULL WHERE run_id = ?", (run_id,))
+    store._conn.commit()
+
+    # Should NOT raise -- provider="anthropic" matches the legacy NULL row's implied provider.
+    summary = run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        resume=True,
+        provider="anthropic",
+    )
+    assert summary is not None
+
+
 def test_resume_reuses_same_run_id_so_crashed_generations_llm_calls_count_toward_budget(
     monkeypatch, store
 ):
