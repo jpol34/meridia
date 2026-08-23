@@ -80,6 +80,13 @@ def test_render_shows_in_flight_candidate_with_exact_totals(seeded_db):
     # 4 dev stars x 3 pre-stage3 cases = 12 total for stage2; 2 events already recorded.
     assert "2/12" in text
     assert "candidates: 1 running, 0 queued" in text
+    # Totals resolved -- no unresolved-reason line should appear.
+    assert "stage totals: unresolved" not in text
+    # Idle slots (1-3 of 4) render with no bar/count/clock -- just "slot N ... idle", no numbers.
+    for idle_slot in (1, 2, 3):
+        idle_line = next(line for line in text.splitlines() if f"slot {idle_slot}" in line)
+        assert "idle" in idle_line
+        assert "/" not in idle_line
 
 
 def test_render_degrades_to_indeterminate_bar_without_manifest(seeded_db):
@@ -95,6 +102,25 @@ def test_render_degrades_to_indeterminate_bar_without_manifest(seeded_db):
     console.print(group)
     text = console.export_text()
     assert "stage2" in text
+    assert "stage totals: unresolved -- not found: dataset manifest" in text
+
+
+def test_render_names_funnel_config_when_manifest_present_but_funnel_config_missing(seeded_db):
+    db_path, cache_dir = seeded_db
+    _manifest(cache_dir)  # manifest present this time
+    missing_funnel_config_path = cache_dir / "nonexistent_funnel.yaml"
+
+    progress = watch._build_progress()
+    slot_state: dict[int, int | None] = {}
+    group = watch.render(
+        db_path, "run1", cache_dir, missing_funnel_config_path, progress, slot_state, 4
+    )
+
+    console = Console(record=True, width=200)
+    console.print(group)
+    text = console.export_text()
+    assert "stage totals: unresolved -- not found: --funnel-config" in text
+    assert "dataset manifest" not in text.split("stage totals")[1].split("\n")[0]
 
 
 def test_gen_elapsed_derived_from_candidate_created_at_not_watch_session(tmp_path):
@@ -359,6 +385,163 @@ def test_generations_table_shows_provisional_best_for_running_generation():
     assert "7" in text
     assert "0.625" in text
     assert "(running)" in text
+
+
+def _ansi_fg(hex_color: str) -> str:
+    """The truecolor ANSI escape `export_text(styles=True)` renders for a `[#RRGGBB]` markup
+    span -- used to assert on cell color without depending on plain-text-only `export_text()`,
+    which strips all styling (see `test_control_case_never_colored_red_in_matrix`'s comment)."""
+    hex_color = hex_color.lstrip("#")
+    r, g, b = (int(hex_color[i : i + 2], 16) for i in (0, 2, 4))
+    return f"\x1b[38;2;{r};{g};{b}m"
+
+
+def test_generations_table_fallback_shows_best_finished_candidate_when_no_promotion_attempt():
+    """A generation whose candidates all closed out without a promotion_attempts row (e.g. every
+    candidate was score-rejected before a comparison) previously rendered a bare '-'/'n/a' even
+    when real recall data existed -- `best_finished_by_generation` fills it in instead."""
+    import pandas as pd
+
+    gen_df = pd.DataFrame(
+        [
+            {
+                "generation": 1,
+                "candidates_tried": 4,
+                "promoted": False,
+                "champion_recall_score": 0.5,
+                "champion_fpr": 0.1,
+            }
+        ]
+    )
+    promo_df = pd.DataFrame(
+        columns=["generation", "candidate_id", "candidate_score", "margin", "p_value"]
+    )
+
+    table = watch._generations_table(
+        gen_df,
+        promo_df,
+        running_generation=None,
+        best_finished_by_generation={1: (42, 0.625)},
+    )
+
+    console = Console(record=True, width=200)
+    console.print(table)
+    text = console.export_text()
+    assert "42" in text
+    assert "0.625" in text
+    assert "n/a" in text  # margin/p_adj stay n/a -- no real promotion comparison exists
+
+
+def test_generations_table_colors_margin_row_by_sign():
+    import pandas as pd
+
+    gen_df = pd.DataFrame(
+        [
+            {
+                "generation": g,
+                "candidates_tried": 1,
+                "promoted": False,
+                "champion_recall_score": 0.5,
+                "champion_fpr": 0.1,
+            }
+            for g in (1, 2)
+        ]
+    )
+    promo_df = pd.DataFrame(
+        [
+            {
+                "generation": 1,
+                "candidate_id": 10,
+                "candidate_score": 0.6,
+                "margin": 0.1,
+                "p_value": 0.02,
+            },
+            {
+                "generation": 2,
+                "candidate_id": 20,
+                "candidate_score": 0.4,
+                "margin": -0.1,
+                "p_value": 0.5,
+            },
+        ]
+    )
+
+    table = watch._generations_table(gen_df, promo_df, running_generation=None)
+
+    console = Console(record=True, width=200)
+    console.print(table)
+    text = console.export_text(styles=True)
+    assert _ansi_fg(watch.COLOR_CHAMPION) in text
+    assert _ansi_fg(watch.COLOR_WARNING) in text
+
+
+def test_generations_table_colors_fallback_row_vs_baseline_recall():
+    import pandas as pd
+
+    gen_df = pd.DataFrame(
+        [
+            {
+                "generation": 0,
+                "candidates_tried": 0,
+                "promoted": False,
+                "champion_recall_score": 0.5,
+                "champion_fpr": 0.1,
+            },
+            {
+                "generation": 1,
+                "candidates_tried": 1,
+                "promoted": False,
+                "champion_recall_score": None,
+                "champion_fpr": None,
+            },
+        ]
+    )
+    promo_df = pd.DataFrame(
+        columns=["generation", "candidate_id", "candidate_score", "margin", "p_value"]
+    )
+
+    table = watch._generations_table(
+        gen_df,
+        promo_df,
+        running_generation=None,
+        best_finished_by_generation={1: (99, 0.7)},  # beats the 0.5 baseline
+    )
+
+    console = Console(record=True, width=200)
+    console.print(table)
+    text = console.export_text(styles=True)
+    assert _ansi_fg(watch.COLOR_CHAMPION) in text
+
+
+def test_generations_table_running_row_colored_vs_baseline_recall():
+    import pandas as pd
+
+    gen_df = pd.DataFrame(
+        [
+            {
+                "generation": 0,
+                "candidates_tried": 0,
+                "promoted": False,
+                "champion_recall_score": 0.5,
+                "champion_fpr": 0.1,
+            }
+        ]
+    )
+    promo_df = pd.DataFrame(
+        columns=["generation", "candidate_id", "candidate_score", "margin", "p_value"]
+    )
+
+    table = watch._generations_table(
+        gen_df,
+        promo_df,
+        running_generation=1,
+        running_generation_best=(7, 0.3),  # below the 0.5 baseline
+    )
+
+    console = Console(record=True, width=200)
+    console.print(table)
+    text = console.export_text(styles=True)
+    assert _ansi_fg(watch.COLOR_WARNING) in text
 
 
 def test_generations_table_running_generation_with_no_finished_candidates_yet():

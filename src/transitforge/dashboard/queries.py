@@ -482,23 +482,31 @@ def load_rejected_candidates(db_path: Path, run_id: str | None = None) -> pd.Dat
 def load_running_generation_best(
     db_path: Path, run_id: str, generation: int
 ) -> tuple[int, float] | None:
-    """Best (candidate_id, recall_score) among candidates in `generation` that have already
-    finished (status != 'pending') and were not rejected (status in ('stage1','stage2','stage3'))
-    -- a live, provisional readout for a generation still in progress, when the true
-    promotion-driving metric (F(q), only computed once the whole population's results are
-    gathered -- see loop.py's post-ThreadPoolExecutor archive-insertion loop) isn't available yet.
-    This is raw `recall_score`, NOT F(q) -- deliberately not conflated with it (see
-    evolution/fitness.py's module docstring on why the two can disagree). Returns None if no
-    candidate in this generation has finished yet."""
+    """Best (candidate_id, recall_score) among candidates in `generation` with any recorded
+    `candidate_metrics.recall_score` -- a live, provisional readout for a generation still in
+    progress, when the true promotion-driving metric (F(q), only computed once the whole
+    population's results are gathered -- see loop.py's post-ThreadPoolExecutor archive-insertion
+    loop) isn't available yet. This is raw `recall_score`, NOT F(q) -- deliberately not conflated
+    with it (see evolution/fitness.py's module docstring on why the two can disagree). Returns
+    None if no candidate in this generation has any recall_score yet.
+
+    Uses MAX(recall_score) per candidate, not "latest row by id": a candidate that scored
+    normally at stage2 then crashed at stage3 gets a second, None-score terminal-marker row
+    inserted after its real one (loop.py:541-561), which a naive "latest row" read would wrongly
+    surface instead of the real score. No status filter -- `candidates.status` only ever reads
+    'stageN' for a full stage3 PASS or 'rejected_at_stageN' otherwise (loop.py:563-568), so
+    filtering on 'stage1'/'stage2'/'stage3' literally excluded every legitimately-scored but
+    rejected candidate (e.g. a stage2 score rejection, which still records a real recall_score),
+    which is exactly the data this readout exists to surface."""
     conn = _connect(db_path)
     try:
         row = conn.execute(
             """
             SELECT c.id AS candidate_id,
-                   (SELECT m.recall_score FROM candidate_metrics m WHERE m.candidate_id = c.id
-                    ORDER BY m.id DESC LIMIT 1) AS recall_score
+                   (SELECT MAX(m.recall_score) FROM candidate_metrics m
+                    WHERE m.candidate_id = c.id) AS recall_score
             FROM candidates c
-            WHERE c.run_id = ? AND c.generation = ? AND c.status IN ('stage1', 'stage2', 'stage3')
+            WHERE c.run_id = ? AND c.generation = ?
             ORDER BY recall_score DESC
             LIMIT 1
             """,
@@ -509,6 +517,42 @@ def load_running_generation_best(
         return int(row["candidate_id"]), float(row["recall_score"])
     finally:
         conn.close()
+
+
+def load_best_finished_candidate_by_generation(
+    db_path: Path, run_id: str
+) -> dict[int, tuple[int, float]]:
+    """Best (candidate_id, recall_score) per generation -- same MAX(recall_score)-per-candidate
+    approach as `load_running_generation_best` (see its docstring for why: no status filter, and
+    MAX not "latest row", both needed to actually include score-rejected candidates instead of
+    silently excluding them) -- but for every generation in one query. Used as a fallback readout
+    for a generation that closed out with NO promotion_attempts row (e.g. every candidate crashed
+    or was score-rejected before reaching a promotion comparison), so the watch TUI's Generations
+    table doesn't have to show a bare '-' for a generation that actually produced usable results."""
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT c.generation AS generation, c.id AS candidate_id,
+                   (SELECT MAX(m.recall_score) FROM candidate_metrics m
+                    WHERE m.candidate_id = c.id) AS recall_score
+            FROM candidates c
+            WHERE c.run_id = ?
+            """,
+            (run_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    best: dict[int, tuple[int, float]] = {}
+    for row in rows:
+        if row["recall_score"] is None:
+            continue
+        gen = int(row["generation"])
+        candidate_id, recall = int(row["candidate_id"]), float(row["recall_score"])
+        current = best.get(gen)
+        if current is None or recall > current[1]:
+            best[gen] = (candidate_id, recall)
+    return best
 
 
 def load_in_flight_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
