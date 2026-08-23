@@ -10,6 +10,11 @@ class LLMResponse:
     input_tokens: int
     output_tokens: int
     model: str
+    # Anthropic's cache_creation_input_tokens/cache_read_input_tokens are separate counts, not a
+    # subset of input_tokens (confirmed via the anthropic SDK's Usage type) -- default 0 so a
+    # provider that doesn't support caching needs no changes.
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
 
 
 @runtime_checkable
@@ -23,11 +28,27 @@ class LLMProvider(Protocol):
     def generate(self, system: str, messages: list[dict[str, str]]) -> LLMResponse: ...
 
 
-def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int, pricing: dict) -> float:
+def estimate_cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    pricing: dict,
+    cache_creation_input_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+) -> float:
     """`pricing` is the `models` mapping loaded from configs/llm_pricing.yaml. Raises KeyError
     if `model` has no pricing entry -- callers should fail loudly rather than silently under-
-    counting spend against an unpriced model."""
+    counting spend against an unpriced model.
+
+    Cache write/read pricing falls back to Anthropic's documented multipliers (1.25x / 0.1x of
+    plain input) via `.get(...)` when a pricing entry hasn't been migrated to carry the two new
+    keys yet -- see configs/llm_pricing.yaml."""
     entry = pricing[model]
-    input_cost = (input_tokens / 1000.0) * entry["input_usd_per_1k"]
+    input_usd_per_1k = entry["input_usd_per_1k"]
+    input_cost = (input_tokens / 1000.0) * input_usd_per_1k
     output_cost = (output_tokens / 1000.0) * entry["output_usd_per_1k"]
-    return input_cost + output_cost
+    cache_write_usd_per_1k = entry.get("cache_write_usd_per_1k", input_usd_per_1k * 1.25)
+    cache_read_usd_per_1k = entry.get("cache_read_usd_per_1k", input_usd_per_1k * 0.1)
+    cache_write_cost = (cache_creation_input_tokens / 1000.0) * cache_write_usd_per_1k
+    cache_read_cost = (cache_read_input_tokens / 1000.0) * cache_read_usd_per_1k
+    return input_cost + output_cost + cache_write_cost + cache_read_cost

@@ -311,6 +311,12 @@ _MIGRATIONS = [
     # always has slot), not this column, so a NULL here never causes a wrong answer -- it just
     # means a legacy candidate's original slot can't be recovered if it's ever orphaned.
     "ALTER TABLE candidates ADD COLUMN slot INTEGER",
+    # Prompt caching (anthropic_provider.py) was already enabled on the static system prompt, but
+    # cache effectiveness/cost was invisible -- response.usage's cache_creation_input_tokens/
+    # cache_read_input_tokens were never captured. NULL for all pre-migration llm_calls rows
+    # (forward-only, matches this file's established convention for new fields).
+    "ALTER TABLE llm_calls ADD COLUMN cache_creation_input_tokens INTEGER",
+    "ALTER TABLE llm_calls ADD COLUMN cache_read_input_tokens INTEGER",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -584,12 +590,15 @@ class EvolutionStore:
         output_tokens: int,
         estimated_cost_usd: float,
         run_id: str | None = None,
+        cache_creation_input_tokens: int | None = None,
+        cache_read_input_tokens: int | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO llm_calls "
-                "(candidate_id, generation, model, input_tokens, output_tokens, estimated_cost_usd, created_at, run_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(candidate_id, generation, model, input_tokens, output_tokens, estimated_cost_usd, created_at, run_id, "
+                " cache_creation_input_tokens, cache_read_input_tokens) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     candidate_id,
                     generation,
@@ -599,6 +608,8 @@ class EvolutionStore:
                     estimated_cost_usd,
                     datetime.now().isoformat(),
                     run_id,
+                    cache_creation_input_tokens,
+                    cache_read_input_tokens,
                 ),
             )
             self._conn.commit()

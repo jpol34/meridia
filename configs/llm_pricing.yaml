@@ -2,13 +2,23 @@
 # These are placeholder figures -- verify against current Anthropic published pricing before
 # relying on them for anything beyond a rough budget guard. Not used for billing; Anthropic's
 # actual invoice is the source of truth for real spend.
+#
+# cache_write_usd_per_1k / cache_read_usd_per_1k (added 2026-08-23): Anthropic's documented cache
+# write/read multipliers are 1.25x / 0.1x of input_usd_per_1k -- `estimate_cost_usd` falls back to
+# those multipliers if a model entry omits these keys, so they're optional here too.
 models:
   claude-sonnet-5:
     input_usd_per_1k: 0.003
     output_usd_per_1k: 0.015
+    cache_write_usd_per_1k: 0.00375
+    cache_read_usd_per_1k: 0.0003
   claude-opus-5:
     input_usd_per_1k: 0.015
     output_usd_per_1k: 0.075
+    cache_write_usd_per_1k: 0.01875
+    cache_read_usd_per_1k: 0.0015
   claude-haiku-4-5-20251001:
     input_usd_per_1k: 0.0008
     output_usd_per_1k: 0.004
+    cache_write_usd_per_1k: 0.001
+    cache_read_usd_per_1k: 0.00008

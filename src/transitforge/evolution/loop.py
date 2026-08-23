@@ -362,10 +362,23 @@ def _evaluate_one_candidate(
             tracker.release_reservation(gen, llm_provider.model, joined)
 
         cost = estimate_cost_usd(
-            response.model, response.input_tokens, response.output_tokens, pricing
+            response.model,
+            response.input_tokens,
+            response.output_tokens,
+            pricing,
+            response.cache_creation_input_tokens,
+            response.cache_read_input_tokens,
         )
         store.insert_llm_call(
-            None, gen, response.model, response.input_tokens, response.output_tokens, cost, run_id
+            None,
+            gen,
+            response.model,
+            response.input_tokens,
+            response.output_tokens,
+            cost,
+            run_id,
+            response.cache_creation_input_tokens,
+            response.cache_read_input_tokens,
         )
 
         last_response_text = response.text

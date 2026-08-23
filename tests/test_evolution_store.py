@@ -65,6 +65,29 @@ def test_llm_call_totals_scoped_by_run_id(store):
     assert store.total_llm_calls() == 3
 
 
+def test_llm_call_cache_token_fields_round_trip(store):
+    store.insert_llm_call(
+        None,
+        1,
+        "fake-model",
+        100,
+        50,
+        0.01,
+        "run-a",
+        cache_creation_input_tokens=200,
+        cache_read_input_tokens=1800,
+    )
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.01, "run-a")
+
+    rows = store._conn.execute(
+        "SELECT cache_creation_input_tokens, cache_read_input_tokens FROM llm_calls ORDER BY id"
+    ).fetchall()
+    assert rows[0]["cache_creation_input_tokens"] == 200
+    assert rows[0]["cache_read_input_tokens"] == 1800
+    assert rows[1]["cache_creation_input_tokens"] is None
+    assert rows[1]["cache_read_input_tokens"] is None
+
+
 def test_parent_id_lineage_round_trips(store):
     parent_id = store.insert_candidate(1, None, "gen1", "code1", "champion")
     child_id = store.insert_candidate(2, parent_id, "gen2", "code2", "pending")
