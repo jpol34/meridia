@@ -50,6 +50,51 @@ from transitforge.utils.timing import Timer
 app = typer.Typer(help="TransitForge: LLM-driven exoplanet transit detector discovery.")
 
 
+def _resolved_source_info() -> str:
+    """One line identifying exactly which on-disk copy of transitforge's source actually loaded
+    for this invocation, and what git commit it's at -- printed at CLI startup so a launch from
+    the "wrong" working directory (e.g. a git worktree) silently running a DIFFERENT checkout's
+    possibly-stale code is visible immediately, not only discoverable later by cross-referencing
+    persisted DB totals against what the intended code should have computed.
+
+    This exact failure mode burned real API budget once (2026-08-23): `evolve` was launched from
+    a worktree via `python -m transitforge.cli.main` with no explicit `PYTHONPATH` override, so
+    Python's `-m` module resolution picked up the venv's editable-installed package -- which
+    points at the MAIN checkout's `src`, not the worktree's, regardless of the process's cwd. The
+    main checkout's local `master` branch was 2 commits behind at the time and still had the
+    unscoped `total_cost_usd()`/`total_llm_calls()` bug this project's own run_id-scoping fix
+    (PR #32) was meant to close, so the run's budget enforcement silently summed spend across
+    every run sharing the DB instead of just its own, and stopped roughly 7x too early. Always
+    set `PYTHONPATH` to the intended checkout's `src` directory explicitly when running any
+    `transitforge` CLI command from a worktree -- this diagnostic exists to catch it immediately
+    if that's ever forgotten again, instead of silently mis-tracking a live run's budget."""
+    import subprocess
+
+    import transitforge
+
+    pkg_root = Path(transitforge.__file__).resolve().parents[2]
+    commit = "unknown (not a git checkout, or git unavailable)"
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(pkg_root), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            commit = result.stdout.strip()
+    except Exception:  # noqa: BLE001 -- diagnostic only, must never block a real command
+        pass
+    return f"[env] transitforge loaded from {pkg_root} @ {commit}"
+
+
+@app.callback()
+def _startup_diagnostic() -> None:
+    """Runs before every subcommand (Typer's app-level callback) -- see
+    `_resolved_source_info`'s docstring for why this exists."""
+    typer.echo(_resolved_source_info(), err=True)
+
+
 def _sigint_handler(signum, frame) -> None:
     """Ctrl-C (2026-08-23 investigation): `evolve`'s worker threads spend most of their time
     blocked inside `proc.communicate(timeout=...)` (sandbox/runner.py) -- a native wait that only
