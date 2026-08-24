@@ -150,9 +150,15 @@ TLS-like detector already exists and is already computed.
    README's Limitations: nothing currently stops a candidate from gaming `recall_score` by being
    trigger-happy on the no-injection control. Independent of the plateau work; can proceed in
    parallel once someone has bandwidth.
-6. **`evaluate-holdout`** — the final sealed-holdout comparison command, not started. Blocked on
-   nothing technical, but should follow (not precede) items 1-4 so the holdout run reflects a
-   selection process that's actually been validated, not the pre-redesign plateau-prone one.
+6. **`evaluate-holdout`** — the final sealed-holdout comparison command.
+
+   **DONE (built) — 2026-08-24.** Shipped in #45: `evaluate-holdout` CLI command, gated behind
+   `--allow-holdout`, samples the archive's best entrant via `select_entrant`, runs it through the
+   sandboxed `_run_stage` path (not `run_funnel`, which structurally can't reach `SplitName.HOLDOUT`)
+   against the preregistered K=8/16 battery (`holdout_funnel_config`), and computes the paired-
+   bootstrap primary decision vs. BLS. Built, not yet *run* — running it starts the holdout window
+   (`ENDPOINT.md`'s own rule), so it correctly waits on item 4's decision below, not on any
+   remaining implementation work.
 7. **Dataset scale-up (~200-500 stars)** — only once there's a clear reason (per the original
    spec's stop/go criteria). Item 1's pilot result is itself possible evidence either way: if the
    pilot produces real diversity/improvement on the current dataset, scale-up is not urgently
