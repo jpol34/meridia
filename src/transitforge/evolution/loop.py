@@ -172,10 +172,20 @@ def _hash_source(source_code: str) -> str:
     return hashlib.sha256(source_code.strip().encode("utf-8")).hexdigest()
 
 
-def _joined(messages: list[dict[str, str]]) -> str:
+def _joined(messages: list[dict]) -> str:
     """Flattens a conversation into one string for the budget tracker's length-based worst-case
-    cost estimate -- it only needs "roughly how much text," not the real wire format."""
-    return "\n".join(m["content"] for m in messages)
+    cost estimate -- it only needs "roughly how much text," not the real wire format. `content`
+    is usually a plain string, but the first user message uses a list of content blocks (to place
+    a `cache_control` breakpoint on the shared archive-digest prefix -- see
+    `build_generation_prompt`), so both shapes need handling here."""
+    parts = []
+    for m in messages:
+        content = m["content"]
+        if isinstance(content, str):
+            parts.append(content)
+        else:
+            parts.append("\n".join(block["text"] for block in content))
+    return "\n".join(parts)
 
 
 def _hash_manifest(manifest: DatasetManifest) -> str:
@@ -336,7 +346,7 @@ def _evaluate_one_candidate(
         f"{store.total_llm_calls_this_generation(gen, run_id)}/{budgets.max_llm_calls_per_generation} "
         f"calls used this generation"
     )
-    prompt = build_generation_prompt(
+    cached_prefix, rest = build_generation_prompt(
         parent_block, inspiration_block, archive_digest, budget_summary, diverge=diverge
     )
 
@@ -347,7 +357,19 @@ def _evaluate_one_candidate(
     parsed = None
     stop_reason: str | None = None
     last_response_text: str | None = None
-    messages: list[dict[str, str]] = [{"role": "user", "content": prompt}]
+    # First user message is split into two content blocks so the archive-digest prefix (shared
+    # across this generation's concurrently-sampled candidates, and across a candidate's own
+    # repair-retry continuations) sits behind its own `cache_control` breakpoint -- see
+    # `build_generation_prompt`'s docstring for why it has to be the prefix, not `rest`.
+    messages: list[dict] = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": cached_prefix, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": rest},
+            ],
+        }
+    ]
     for _attempt in range(1 + budgets.llm_max_repair_attempts):
         joined = _joined(messages)
 

@@ -571,6 +571,37 @@ def test_repair_retries_continue_the_conversation_instead_of_resending_the_promp
     assert "could not be parsed" in second_call_messages[2]["content"]
 
 
+def test_initial_prompt_puts_archive_digest_behind_a_cache_control_breakpoint(monkeypatch, store):
+    """The archive digest is identical across every candidate a generation samples concurrently
+    (and across a candidate's own repair-retry continuations), unlike the parent/inspiration
+    blocks or the budget summary -- it needs its own `cache_control` breakpoint, as the first
+    content block of the first user message, so those calls can share a cache read on it instead
+    of reprocessing it from scratch every time."""
+    _patch_baseline(monkeypatch)
+    provider = _MessageRecordingLLMProvider()
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    first_call_messages = provider.received_messages[0]
+    content = first_call_messages[0]["content"]
+    assert isinstance(content, list)
+    assert len(content) == 2
+    assert content[0]["cache_control"] == {"type": "ephemeral"}
+    assert "Archive digest" in content[0]["text"]
+    assert "cache_control" not in content[1]
+
+
 def test_champion_promotes_only_on_significant_fitness_improvement(monkeypatch, store):
     # Gen 1's candidate recovers 4/8 items (F=0.5 vs baseline's 0.0), gen 2's recovers 8/8 (a
     # strict superset of gen 1's recoveries, so every paired-bootstrap resample is positive) --
