@@ -54,10 +54,12 @@ from transitforge.llm.prompts import (
     SYSTEM_PROMPT,
     build_generation_prompt,
     build_program_block,
+    build_validation_repair_message,
     extract_hypothesis_and_code,
 )
 from transitforge.llm.provider import LLMProvider, estimate_cost_usd
 from transitforge.sandbox.pool import CandidateWorkerPool
+from transitforge.sandbox.validate import validate_candidate_source
 
 BASELINE_SOURCE_DESCRIPTION = (
     "BLS baseline (astropy.timeseries.BoxLeastSquares) -- see "
@@ -357,6 +359,12 @@ def _evaluate_one_candidate(
     parsed = None
     stop_reason: str | None = None
     last_response_text: str | None = None
+    # Set only when the LAST attempt parsed but still failed validate_candidate_source -- lets a
+    # candidate whose static-safety violations survive every repair attempt short-circuit straight
+    # to the same rejected_at_stage0 outcome run_funnel's own stage0 would produce, without paying
+    # for a CandidateWorkerPool spin-up on code already known to fail. Reset to None on every parse
+    # failure so a parse-failure-then-give-up sequence can't be misread as a validation failure.
+    final_violations: list[str] | None = None
     # First user message is split into two content blocks so the archive-digest prefix (shared
     # across this generation's concurrently-sampled candidates, and across a candidate's own
     # repair-retry continuations) sits behind its own `cache_control` breakpoint -- see
@@ -405,11 +413,21 @@ def _evaluate_one_candidate(
 
         last_response_text = response.text
         parsed = extract_hypothesis_and_code(response.text)
-        if parsed is not None:
+        if parsed is None:
+            final_violations = None
+            messages.append({"role": "assistant", "content": response.text})
+            messages.append({"role": "user", "content": _REPAIR_SUFFIX})
+            continue
+
+        _, candidate_source = parsed
+        final_violations = validate_candidate_source(candidate_source)
+        if not final_violations:
             break
 
         messages.append({"role": "assistant", "content": response.text})
-        messages.append({"role": "user", "content": _REPAIR_SUFFIX})
+        messages.append(
+            {"role": "user", "content": build_validation_repair_message(final_violations)}
+        )
 
     if stop_reason:
         return _CandidateEvalResult(None, False, None, None, None, None, None, stop_reason)
@@ -476,6 +494,17 @@ def _evaluate_one_candidate(
         inspiration_ids=inspiration_ids,
         slot=slot,
     )
+
+    if final_violations:
+        # Every repair attempt still failed validate_candidate_source -- this is the identical
+        # terminal shape run_funnel's own stage0 check (funnel.py) would produce, constructed
+        # directly so we skip spinning up a CandidateWorkerPool for code already known to fail.
+        funnel_result = CandidateFunnelResult(
+            "stage0", False, {}, None, "; ".join(final_violations), False, final_violations
+        )
+        return _finalize_candidate_result(
+            candidate_id, source_code, hypothesis, funnel_result, store, baseline_val_recall, log
+        )
 
     def _on_evaluation(event: EvaluationEvent) -> None:
         store.insert_evaluation_event(
