@@ -20,7 +20,7 @@ accounting) — most of that is **not yet built**; see Limitations below.
 
 This repository implements the first four milestones: a `transitforge demo` command proving the
 scientific harness works end-to-end on real data (Milestone 1); `transitforge prepare-data` (a
-curated, reproducible 100-star smoke dataset with deterministic dev/validation/holdout splits by
+curated, reproducible ~150-star smoke dataset with deterministic dev/validation/holdout splits by
 TIC ID) and `transitforge benchmark-baseline` (BLS baseline recall-by-difficulty metrics and
 throughput measurement across that dataset) (Milestone 2); `transitforge evolve` — an
 autonomous LLM research loop that proposes detector variants, executes them in a subprocess
@@ -130,9 +130,10 @@ src/transitforge/
                         fetch for the viewer's click-to-inspect panel), static/particles.html
                         (live Three.js particle viewer — see "Live particle viewer" below)
     cli/              main.py (typer CLI: `demo`, `prepare-data`, `benchmark-baseline`, `evolve`,
-                        `serve`, `dashboard`)
+                        `benchmark-reference`, `evaluate-holdout`, `replay-candidate`, `replay`,
+                        `analyze-run`, `watch`, `serve`, `dashboard`)
 configs/
-    smoke_dataset.yaml (curated ~24-star smoke dataset), budgets.yaml, funnel.yaml,
+    smoke_dataset.yaml (curated ~150-star smoke dataset), budgets.yaml, funnel.yaml,
     llm_pricing.yaml (approximate, user-verify pricing for budget estimation)
 ```
 
@@ -186,7 +187,15 @@ transitforge benchmark-baseline [--dataset-manifest PATH] [--cache-dir PATH] [--
 
 transitforge evolve [--generations INT] [--population INT] [--dataset-manifest PATH]
     [--cache-dir PATH] [--model TEXT] [--budgets-config PATH] [--funnel-config PATH]
-    [--pricing-config PATH] [--seed INT] [--output-dir PATH] [--fresh-start]
+    [--pricing-config PATH] [--seed INT] [--output-dir PATH] [--fresh-start] [--resume]
+
+transitforge evaluate-holdout [--dataset-manifest PATH] [--cache-dir PATH] [--funnel-config PATH]
+    [--selection-config PATH] [--budgets-config PATH] [--seed INT] [--workers INT]
+    [--include-secondary-tls-like / --exclude-secondary-tls-like] [--allow-holdout]
+
+transitforge analyze-run --run-id TEXT [--cache-dir PATH]
+
+transitforge watch --run-id TEXT [--cache-dir PATH]
 
 transitforge serve [--cache-dir PATH] [--host TEXT] [--port INT] [--poll-interval-ms INT]
 
@@ -194,19 +203,21 @@ transitforge dashboard [--cache-dir PATH]
 ```
 
 `benchmark-baseline` refuses to include the `holdout` split unless `--allow-holdout` is passed —
-this is the spec's "prevent leakage in code, not merely by convention" requirement, enforced now
-ahead of the full `evaluate-holdout` command. `evolve` goes further: the holdout split is
-structurally unreachable from its staged funnel — no parameter anywhere in the `evolve` code path
-accepts or can express `SplitName.HOLDOUT`, so there's no flag to guard because there's no way to
-ask for it in the first place.
+this is the spec's "prevent leakage in code, not merely by convention" requirement. `evolve` goes
+further: the holdout split is structurally unreachable from its staged funnel — no parameter
+anywhere in the `evolve` code path accepts or can express `SplitName.HOLDOUT`, so there's no flag
+to guard because there's no way to ask for it in the first place. `evaluate-holdout` (built, see
+`docs/ENDPOINT.md` for the preregistered procedure) is the one place holdout IS reachable, gated
+behind its own `--allow-holdout` safety flag — it selects the archive's best entrant, evaluates it
+and BLS on identical sealed-holdout items, and reports the paired-bootstrap primary decision plus
+(by default, since 2026-08-24) a non-primary entrant-vs-TLS-like contextual comparison. Not yet run
+for real as of this writing.
 
 Command names are flat (`prepare-data`, `benchmark-baseline`, `evolve`), not the spec's
 illustrative nested `benchmark baseline` — Typer collapses a Typer sub-app with exactly one
 registered command the same way it collapses the top-level app when only `demo` existed, which
 would break the spec's literal two-word invocation; the spec explicitly allows syntax to differ
 from its examples.
-
-Future milestones will add `evaluate-holdout` and `storage-report`.
 
 ## Live particle viewer
 
@@ -452,7 +463,8 @@ Three dials cut this without changing `recall_score`'s definition or the promoti
 
 ### Statistical resolution of the promotion decision
 
-The 100-star smoke dataset (42 dev / 27 validation / 31 holdout) bounds how finely `evolve` can
+The smoke dataset (currently ~150 stars: 73 dev / 46 validation / 31 holdout, expanded from 100 on
+2026-08-24 — see `docs/ROADMAP.md` item 7) bounds how finely `evolve` can
 resolve "did this candidate actually get better" — `min_champion_margin` is literally the smallest
 net-recall change the current design can express. A deeper issue than raw star count: every
 generation was evaluated against the exact same fixed injection seed, so a candidate was tested
@@ -558,13 +570,38 @@ smoke dataset — **7.88 → 54.24 evals/sec (6.9x)**, wall time 342.6s → 49.8
 timeouts either side, recall-by-case byte-identical between the two runs (confirming the change
 moved timing only, never correctness).
 
+**Post-retune pilot (archive redesign, F(q) fitness)** — `evolve --generations 8 --population 4
+--resume`, run `2653328920604e3da8bb597c86363a0c`, 100-star dataset: confirmed the temperature
+retune fixed over-exploitation (`top2_parent_share` 41.7% → 21.9%, clear of the 40% flag), but the
+champion plateau itself persisted — 0 promotions across all 8 generations. This separated two
+previously-conflated problems (see `docs/ROADMAP.md` for the full writeup): over-exploitation is
+now closed as a cause; the plateau's real driver is still open.
+
+**First run on the expanded 150-star dataset** — `evolve --generations 8 --population 4`, run
+`e16f168e5f5940d38a4d015b77df9e61`: **1 promotion** (generation 1, candidate 166, F(q)
+0.128→0.318 — a genuine detrend + normalized-SDE-score + harmonic-aware-peak-selection
+improvement), champion held unchanged through generations 2-8. The same candidate lineage (172 and
+its descendants) hit the FPR-regression gate 8 times across the run — a real, root-caused waste
+pattern (archived-but-gated candidates kept getting resampled as parents/inspiration, re-deriving
+the same score-inflation trick) fixed after this run finished; see "FPR gating" under Limitations
+below. Total cost: $6.22, 32 LLM calls, `stop_reason=completed all generations`.
+
 ## Limitations
 
-- No dataset-scale download/caching beyond the 100-star smoke dataset yet; the ~200-500 star
-  "default" dataset is unpopulated (schema already supports it with zero code changes).
-- FPR is computed and shown in the dashboard (Milestone 4) but does not gate promotion —
-  `recall_score` is still the sole promotion metric. Wiring FPR into the promotion decision is a
-  deferred follow-up, not yet scoped.
+- No dataset-scale download/caching beyond the current ~150-star smoke dataset yet (expanded
+  100→150 on 2026-08-24, DEV/VALIDATION only — HOLDOUT stays sealed at 31 stars); the ~200-500
+  star "default" dataset is unpopulated (schema already supports it with zero code changes).
+- **FPR gating (2026-08-24, PR #43 + #48): a challenger whose legacy FPR (`context.py::
+  false_positive_rate`) regresses more than `fpr_regression_tolerance` (default 0.05) beyond the
+  champion's is blocked from becoming champion.** This closed the "trigger-happy gaming" gap
+  described below for promotion specifically. A related gap remained and was also fixed: a gated
+  candidate was still archived as a normal, fully sampleable representative (archive insertion ran
+  before the gate), so it kept getting resampled as a parent/inspiration and re-deriving the same
+  already-blocked trick — confirmed live (one lineage hit the gate 8 times in one run). Fixed by
+  tagging gated archive entries and surfacing the gate outcome directly in the prompt when such an
+  entry is sampled, while deliberately keeping it fully sampleable (FPR is a separate axis from
+  F(q); excluding it risks losing a genuinely good structural idea along with the bad scoring
+  choice) — see `RESEARCH_LOG.md`'s 2026-08-24 entries for the full root-cause and design tradeoff.
 - Holdout-leakage prevention: `benchmark-baseline` has a CLI-level gate (`--allow-holdout`);
   `evolve`'s staged funnel goes further and has no code path that can express the holdout split at
   all. Neither is full code-level enforcement across *every* future command that might read the
@@ -573,21 +610,19 @@ moved timing only, never correctness).
 - No full spec SQLite entity list (`evolve`'s DB is deliberately scoped to candidate lineage/
   metrics/LLM-call cost plus the Milestone 4 runs/generations/promotion_attempts tables —
   dataset/star/injection state stays in the existing JSON manifest+cache).
-- **"Better than BLS" currently means "higher recall on weak+moderate cases within a runtime
-  budget" — not "controls false positives," despite that being half of the project's own stated
-  primary objective.** `recall_score` (the sole promotion metric) is computed only from the
-  injected-transit cases; the no-injection control case's top BLS score is recorded as raw
-  diagnostic data but never compared against a threshold or folded into the score. Concretely,
-  nothing currently stops a candidate from gaming `recall_score` by becoming more "trigger-happy"
-  (reporting a high-confidence candidate on every light curve, signal or not) — that would show
-  up as a pure recall win with zero visible cost under the current metric. Runtime is a hard
+- **"Better than BLS" no longer means an ungated recall-only claim (see FPR gating above).**
+  Promotion is driven by F(q) — recall at a threshold self-calibrated against each candidate's OWN
+  control-score distribution at a target false-positive quantile (`evolution/fitness.py`) — which
+  is structurally harder to game via raw trigger-happiness than the old unthresholded
+  `recall_score` ever was, since a uniform inflation of all scores (signal and noise alike) shifts
+  the candidate's own quantile threshold along with it. The separate legacy FPR-regression gate is
+  a second, independent check using a different definition (recovery-floor relative, not
+  quantile-based) — it's what actually caught candidate 172's un-trials-corrected scoring change
+  live (2026-08-24), not F(q) gaming per se; F(q)'s own resistance to more targeted (non-uniform)
+  manipulation hasn't been specifically tested and shouldn't be assumed. Runtime is a hard
   pass/fail gate (`per_star_timeout_seconds`, `max_candidate_runtime_seconds`), not a graded
   dimension either — a 2-second and a 590-second candidate score identically as long as both
-  finish. Any "champion beat baseline" result from `evolve` today should be read narrowly as
-  "recovered more weak/moderate transits," not as "is a better detector" — FPR is now computed and
-  displayed (Milestone 4), but gating promotion on it is still an open follow-up (see above). (FPR
-  itself is computed relative to each candidate's own demonstrated recovery floor, not as a raw
-  existence check — see RESEARCH_LOG.md's "FPR metric-definition bug found and fixed" entry.)
+  finish.
 - Sandbox security is subprocess-based, not container-based (per the spec's explicit Windows
   fallback allowance). What it does NOT cover: (1) no code-level network-egress blocking — a
   candidate could still make outbound network calls if it found an allowed-library code path that
@@ -610,9 +645,13 @@ moved timing only, never correctness).
   the same fixed, small set of injection seeds (2 by default), not a true random distribution of
   scenarios. Treat any "the champion beat baseline" result as a hypothesis a larger/differently-
   seeded run could still overturn, not a settled finding.
-- Two LLM calls per candidate maximum (one generation call + one bounded repair retry on malformed
-  output); no further retries. A high formatting-failure rate would burn budget on
-  `llm_invalid_output` candidates without ever reaching the funnel.
+- Up to `1 + llm_max_repair_attempts` LLM calls per candidate (default 2 repair attempts,
+  `configs/budgets.yaml`), bounded, no further retries. Originally just unparseable-output repair;
+  since 2026-08-24 the same repair budget also covers a candidate whose code parsed fine but failed
+  the static safety check (`sandbox/validate.py`) — the specific violation is fed back for a retry
+  instead of the candidate being rejected outright with zero repair chance, same idea as the
+  parse-failure path. A high failure rate on either path still burns budget without reaching the
+  funnel.
 - BLS baseline uses one fixed period/duration grid; not yet tuned against a broader benchmark.
 - `download_light_curve` always performs a `lightkurve.search_lightcurve` MAST query even on a
   cache hit (only the actual file download is cached) — `benchmark-baseline` is therefore not
@@ -629,29 +668,13 @@ moved timing only, never correctness).
 
 ## Next experiments
 
-Milestone 4 (Streamlit dashboard, expanded SQLite schema, FPR/bootstrap-CI metrics, Docker
-packaging) is complete as of 2026-08-21 — see "Current status" above. Remaining open items:
-
-1. **Wire FPR into promotion (gating, not just display)** — the piece of Milestone 4's own
-   motivation that's still undone (see Limitations above): `recall_score` today has no mechanism
-   stopping a candidate from gaming it by becoming more "trigger-happy" on the no-injection control
-   case. FPR is now computed and shown in the dashboard, but promotion still ignores it.
-2. `evaluate-holdout` — the explicit, user-triggered final comparison (baseline vs. best
-   conventional optimizer vs. autonomous champion) against the sealed holdout split, per the
-   spec's "Final holdout evaluation" section. Not automatic, not part of `evolve`.
-3. The ~200-500 star "default" dataset, once there's a clear reason to scale past the smoke
-   dataset (per the spec's stop/go criteria — not just because more data is available).
-4. A grazing-transit difficulty tier (impact parameter b > 0.8 — V-shaped, short-duration
-   transits that plausibly mimic stellar variability) — a real, currently-untested failure mode
-   directly relevant to the core hypothesis, surfaced by an external review. Needs real rework of
-   `injection/sampling.py`'s validity-check/rejection-sampling logic (currently hard-restricts b
-   to [0, 0.5] to avoid ambiguous/zero-depth geometry), not just widening a bound.
-5. **Strengthen novelty-pressure on the LLM's proposals** — flagged during Milestone 4 work as a
-   real weakness: duplicate detection today is exact-hash only (a trivial rewrite of the same idea
-   goes completely undetected), the "recently tried" context the LLM sees is a 5-candidate sliding
-   window, and there's no adaptive feedback loop (e.g. forcing explore-mode after repeated
-   near-duplicates) — see RESEARCH_LOG.md's "Open concern: novelty-pressure on the LLM is weak"
-   entry for the full assessment and candidate directions. Not scoped or started.
-
-(The multi-seed/larger-validation item that used to be here is done — see "Statistical resolution
-of the promotion decision" above.)
+**Authoritative, kept current: `docs/ROADMAP.md`.** It superseded this section's hand-maintained
+list on 2026-08-23 (its own header explains why: scattered "next steps" mentions across
+README/RESEARCH_LOG/HANDOFF drift out of sync with each other, so there's now exactly one ordered,
+dated-entry plan). As of 2026-08-24: items 1-6 are DONE/CLOSED (archive-redesign pilot, temperature
+retune, structural-diversity fallback ruled unnecessary, TLS-like disclosure decision, FPR
+promotion gating, `evaluate-holdout` built); item 7 (dataset scale-up) executed its cheapest option
+(100→150 stars, DEV/VALIDATION only); item 8 (grazing-transit difficulty tier, b > 0.8) remains
+open with no blocker. Read `docs/ROADMAP.md` directly rather than trusting a summary here to stay
+current — this paragraph itself will drift the same way the old list did if not re-verified against
+the real file before being taken at face value.
