@@ -86,6 +86,69 @@ class AlwaysUnparseableLLMProvider:
         )
 
 
+_FORBIDDEN_RESPONSE_TEXT = """
+<hypothesis>
+Try a dynamic-import based approach.
+</hypothesis>
+
+```python
+from transitforge.detectors.base import DetectionResult
+
+class Dummy:
+    name = "dummy"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        mod = __import__("time")
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = Dummy()
+```
+"""
+
+
+class _ForbiddenThenCleanLLMProvider:
+    """First response parses but fails validate_candidate_source (a live __import__ call, not
+    dead code -- irrelevant to the static check, which flags it either way); second response is
+    clean. Models a candidate that successfully self-repairs a static-safety violation."""
+
+    model = "fake-model"
+
+    def __init__(self):
+        self.calls = 0
+        self.received_messages = []
+        self._lock = threading.Lock()
+
+    def generate(self, system, messages):
+        with self._lock:
+            self.calls += 1
+            n = self.calls
+        self.received_messages.append(list(messages))
+        text = _FORBIDDEN_RESPONSE_TEXT if n == 1 else _CANNED_RESPONSE_TEXT
+        return LLMResponse(text=text, input_tokens=10, output_tokens=10, model=self.model)
+
+
+class _AlwaysForbiddenLLMProvider:
+    """Every response parses but always fails validate_candidate_source -- models a candidate
+    whose static-safety violation survives every repair attempt."""
+
+    model = "fake-model"
+
+    def __init__(self):
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    def generate(self, system, messages):
+        with self._lock:
+            self.calls += 1
+        return LLMResponse(
+            text=_FORBIDDEN_RESPONSE_TEXT, input_tokens=10, output_tokens=10, model=self.model
+        )
+
+
 class _MessageRecordingLLMProvider:
     """Always unparseable, but records every `messages` argument it receives so repair-retry
     tests can assert the conversation is built incrementally (multi-turn), not reconstructed as a
@@ -571,6 +634,117 @@ def test_repair_retries_continue_the_conversation_instead_of_resending_the_promp
     assert second_call_messages[1]["content"] == "not the expected format at all"
     assert second_call_messages[2]["role"] == "user"
     assert "could not be parsed" in second_call_messages[2]["content"]
+
+
+def test_stage0_violation_repairs_successfully_on_retry(monkeypatch, store):
+    """A candidate whose first response fails validate_candidate_source (forbidden __import__
+    call) should get a repair message naming the violation and, if its next attempt is clean,
+    proceed to the normal funnel path instead of being rejected outright."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+
+    provider = _ForbiddenThenCleanLLMProvider()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, llm_max_repair_attempts=1
+    )
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    assert provider.calls == 2
+    second_call_messages = provider.received_messages[1]
+    assert second_call_messages[-1]["role"] == "user"
+    assert "forbidden call: __import__" in second_call_messages[-1]["content"]
+
+    row = store._conn.execute("SELECT status FROM candidates ORDER BY id DESC LIMIT 1").fetchone()
+    assert row["status"] != "rejected_at_stage0"
+
+
+def test_stage0_violation_falls_through_to_rejection_after_repairs_exhausted(monkeypatch, store):
+    """If every repair attempt still violates validate_candidate_source, the candidate must land
+    at the same rejected_at_stage0 outcome run_funnel's own stage0 check would produce -- and
+    run_funnel must never actually be invoked, since the violation is already known."""
+    _patch_baseline(monkeypatch)
+
+    def _fail_if_called(*a, **kw):
+        raise AssertionError("run_funnel must not run on a candidate that already failed stage0")
+
+    monkeypatch.setattr(loop_module, "run_funnel", _fail_if_called)
+
+    provider = _AlwaysForbiddenLLMProvider()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, llm_max_repair_attempts=1
+    )
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    assert provider.calls == 2
+
+    candidate_row = store._conn.execute(
+        "SELECT status FROM candidates ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert candidate_row["status"] == "rejected_at_stage0"
+
+    metrics_row = store._conn.execute(
+        "SELECT stage, error FROM candidate_metrics ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert metrics_row["stage"] == "stage0"
+    assert metrics_row["error"] == "forbidden call: __import__(...)"
+
+
+def test_clean_candidate_costs_no_extra_calls_from_the_validation_check(monkeypatch, store):
+    """Regression guard: a candidate whose first response is already clean must cost exactly one
+    LLM call -- validate_candidate_source passing on the first attempt must not itself trigger a
+    repair round, and run_funnel must actually run (proving the new stage0 short-circuit doesn't
+    fire for clean code)."""
+    _patch_baseline(monkeypatch)
+    funnel_calls = {"n": 0}
+
+    def _counting_pass(*a, **kw):
+        funnel_calls["n"] += 1
+        return _passing_funnel_result(0.5)
+
+    monkeypatch.setattr(loop_module, "run_funnel", _counting_pass)
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    assert provider.calls == 1
+    assert funnel_calls["n"] == 1
 
 
 def test_initial_prompt_puts_archive_digest_behind_a_cache_control_breakpoint(monkeypatch, store):

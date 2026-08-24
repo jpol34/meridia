@@ -80,6 +80,24 @@ nothing else.
 """
 
 
+def build_validation_repair_message(violations: list[str]) -> str:
+    """Feedback for a parseable candidate whose code failed the static safety check
+    (`sandbox.validate.validate_candidate_source`) -- a function, not a plain constant like
+    `_REPAIR_SUFFIX`, because the specific violations are dynamic per attempt and naming them
+    lets the model see exactly what it did wrong instead of guessing."""
+    violation_lines = "\n".join(f"- {v}" for v in violations)
+    return f"""
+Your previous response's code failed a static safety check and cannot run. Specific problem(s):
+{violation_lines}
+
+Fix ALL of the above and reply again with EXACTLY the format: <hypothesis>...</hypothesis>
+followed by a single ```python ... ``` fenced code block, and nothing else. Remove any
+dead/unreachable code that still contains a forbidden construct (e.g. inside an `if False:`
+branch or unused helper) rather than just working around it -- leaving it in place will fail
+the same check again.
+"""
+
+
 def build_program_block(
     label: str,
     source_text: str,
