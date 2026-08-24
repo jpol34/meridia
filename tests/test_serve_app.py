@@ -1,0 +1,71 @@
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from transitforge.evolution.store import EvolutionStore
+from transitforge.serve.app import create_app
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    path = tmp_path / "evolve.db"
+    store = EvolutionStore(path)
+    store.init_schema()
+    store.insert_run("run1", "2026-08-23T00:00:00", 5, 4, "claude-sonnet-5", "smoke", 0)
+    candidate_id = store.insert_candidate(1, None, "hyp1", "code1", "pending", run_id="run1")
+    store.insert_evaluation_event(
+        "run1", 1, candidate_id, "TIC1", "easy", 0, "stage1", "exact", 1.0, 0.5
+    )
+    store.close()
+    return path
+
+
+@pytest.fixture
+def client(db_path):
+    app = create_app(db_path)
+    return TestClient(app)
+
+
+def test_list_runs(client):
+    resp = client.get("/runs")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body) == 1
+    assert body[0]["run_id"] == "run1"
+
+
+def test_snapshot_known_run(client):
+    resp = client.get("/runs/run1/snapshot")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["run"]["run_id"] == "run1"
+    assert len(body["candidates"]) == 1
+    assert body["candidates"][0]["state"] == "evaluating"
+
+
+def test_snapshot_unknown_run_404(client):
+    resp = client.get("/runs/nope/snapshot")
+    assert resp.status_code == 404
+
+
+def test_candidate_evaluation_events(client, db_path):
+    store = EvolutionStore(db_path)
+    candidate_id = store.get_recent_candidates(1)[0]["id"]
+    store.close()
+    resp = client.get(f"/candidates/{candidate_id}/evaluation_events")
+    assert resp.status_code == 200
+    events = resp.json()
+    assert len(events) == 1
+    assert events[0]["stage"] == "stage1"
+
+
+def test_ws_stream_replays_then_live_tails(client):
+    with client.websocket_connect("/runs/run1/stream?after_state_id=0&after_eval_id=0") as ws:
+        messages = []
+        # First poll tick should replay the fixture's candidate insert + evaluation event.
+        for _ in range(3):
+            messages.append(ws.receive_json())
+        types = [m["type"] for m in messages]
+        assert "candidate_state" in types
+        assert "evaluation_events" in types

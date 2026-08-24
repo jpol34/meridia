@@ -6,6 +6,12 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from transitforge.evolution.state import (
+    CandidateState,
+    assert_valid_transition,
+    derive_state_from_status,
+)
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS candidates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -197,6 +203,28 @@ CREATE TABLE IF NOT EXISTS evaluation_events (
     FOREIGN KEY (candidate_id) REFERENCES candidates (id)
 );
 CREATE INDEX IF NOT EXISTS idx_evaluation_events_run_id ON evaluation_events (run_id, id);
+
+-- Append-only candidate/generation/promotion lifecycle log (evolution/state.py::CandidateState),
+-- appended in the SAME lock/commit as the write it accompanies (see
+-- `_append_state_event_locked`) -- gives a `transitforge serve` tailer a single ordered,
+-- replay-by-id stream to poll instead of re-deriving lifecycle transitions from `candidates.status`
+-- (which was already shown to lose information -- see run-health-audit's Generations-table bug).
+-- Deliberately does NOT get a row from insert_evaluation_event -- that stays the hot,
+-- per-evaluation-fidelity stream a consumer reads directly; duplicating it here would just be a
+-- second, driftable copy of the same data.
+CREATE TABLE IF NOT EXISTS state_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    generation INTEGER,
+    from_state TEXT,
+    to_state TEXT NOT NULL,
+    stage TEXT,
+    payload_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_state_events_run_id ON state_events (run_id, id);
 """
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
@@ -506,6 +534,38 @@ class EvolutionStore:
         with self._lock:
             self._conn.close()
 
+    def _append_state_event_locked(
+        self,
+        run_id: str | None,
+        entity_type: str,
+        entity_id: str,
+        generation: int | None,
+        from_state: CandidateState | str | None,
+        to_state: CandidateState | str,
+        stage: str | None,
+        payload: dict | None = None,
+    ) -> None:
+        """Append one row to `state_events`. Caller MUST already hold `self._lock` and be inside
+        the same transaction as the write this event describes -- this method does not commit.
+        `from_state`/`to_state` accept a raw string for non-candidate entities (generation,
+        promotion), which have no formal CandidateState transition table."""
+        self._conn.execute(
+            "INSERT INTO state_events "
+            "(run_id, entity_type, entity_id, generation, from_state, to_state, stage, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                entity_type,
+                entity_id,
+                generation,
+                from_state.value if isinstance(from_state, CandidateState) else from_state,
+                to_state.value if isinstance(to_state, CandidateState) else to_state,
+                stage,
+                json.dumps(payload) if payload is not None else None,
+                datetime.now().isoformat(),
+            ),
+        )
+
     def insert_candidate(
         self,
         generation: int,
@@ -536,14 +596,44 @@ class EvolutionStore:
                     slot,
                 ),
             )
+            candidate_id = int(cur.lastrowid)
+            try:
+                to_state, stage = derive_state_from_status(status)
+            except ValueError:
+                pass  # unrecognized status (e.g. a test fixture value) -- no state_events row
+            else:
+                self._append_state_event_locked(
+                    run_id, "candidate", str(candidate_id), generation, None, to_state, stage
+                )
             self._conn.commit()
-            return int(cur.lastrowid)
+            return candidate_id
 
     def update_candidate_status(self, candidate_id: int, status: str) -> None:
         with self._lock:
+            row = self._conn.execute(
+                "SELECT status, generation, run_id FROM candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
             self._conn.execute(
                 "UPDATE candidates SET status = ? WHERE id = ?", (status, candidate_id)
             )
+            if row is not None:
+                old_status, generation, run_id = row
+                try:
+                    from_state, _ = derive_state_from_status(old_status)
+                    to_state, stage = derive_state_from_status(status)
+                except ValueError:
+                    pass  # unrecognized status on either side -- no state_events row
+                else:
+                    assert_valid_transition(from_state, to_state)
+                    self._append_state_event_locked(
+                        run_id,
+                        "candidate",
+                        str(candidate_id),
+                        generation,
+                        from_state,
+                        to_state,
+                        stage,
+                    )
             self._conn.commit()
 
     def insert_metrics(
@@ -705,6 +795,20 @@ class EvolutionStore:
                     datetime.now().isoformat(),
                 ),
             )
+            self._append_state_event_locked(
+                run_id,
+                "generation",
+                str(generation),
+                generation,
+                None,
+                "promoted" if promoted else "not_promoted",
+                None,
+                payload={
+                    "champion_candidate_id": champion_candidate_id,
+                    "promoted": promoted,
+                    "candidates_tried": candidates_tried,
+                },
+            )
             self._conn.commit()
 
     def insert_promotion_attempt(
@@ -756,6 +860,22 @@ class EvolutionStore:
                     champion_fpr_before,
                     None if fpr_regression_flagged is None else int(fpr_regression_flagged),
                 ),
+            )
+            self._append_state_event_locked(
+                run_id,
+                "promotion",
+                str(candidate_id) if candidate_id is not None else f"gen{generation}",
+                generation,
+                None,
+                "promoted" if promoted else "not_promoted",
+                None,
+                payload={
+                    "candidate_id": candidate_id,
+                    "margin": margin,
+                    "margin_met": margin_met,
+                    "significant": significant,
+                    "p_value": p_value,
+                },
             )
             self._conn.commit()
 
