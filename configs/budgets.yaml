@@ -24,11 +24,20 @@ max_storage_gb: 10.0
 # been raised three times in one day chasing the same failure mode and local compute isn't
 # constrained. NOTE: this does not affect an already-running `evolve` process (budgets are loaded
 # once at process start, cli/main.py's load_budgets call) -- only takes effect on the next run.
-max_candidate_runtime_seconds: 9600.0
+# Raised 9600 -> 16500 on 2026-08-24, ahead of the first evolve run on the expanded 150-star
+# dataset (ROADMAP.md item 7): DEV+VALIDATION grew 69 -> 119 stars (~1.7x), and per-candidate
+# evaluation time scales with that count, so 9600s -- already twice-raised chasing this exact
+# failure mode on the smaller set -- was judged too likely to repeat the candidates-55/56 loss.
+# Scaled proportionally (9600 * 1.7 ~= 16500) rather than re-measuring throughput on the new
+# dataset size first, matching this budget's established "bump generously, local compute isn't
+# constrained" precedent above -- still owed a real measurement before the rented-CPU/500-star run.
+max_candidate_runtime_seconds: 16500.0
 # Doubled 170 -> 340 alongside max_candidate_runtime_seconds above, same reasoning: at 9600s
 # (160min) per candidate under max_concurrent_candidates=4 contention, keep the same ~2x headroom
 # ratio over the per-candidate budget rather than leaving it thin again.
-max_generation_runtime_minutes: 340.0
+# Raised 340 -> 550 on 2026-08-24 alongside max_candidate_runtime_seconds's bump to 16500s (~275min),
+# same ~2x headroom ratio.
+max_generation_runtime_minutes: 550.0
 # Raised from 4000 after a live run: a full Python detector module + hypothesis routinely hit
 # the 4000-token cap mid-code-block, causing 5 of 9 candidates in that run to fail parsing (even
 # after the one bounded repair retry) and waste their LLM call for zero benchmark value.
