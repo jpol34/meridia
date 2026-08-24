@@ -292,6 +292,12 @@ function applyMessage(msg) {
     geometry.attributes.aColor.needsUpdate = true;
     geometry.attributes.aSize.needsUpdate = true;
     geometry.attributes.aBorn.needsUpdate = true;
+    // THREE.Points.raycast() lazily computes geometry.boundingSphere ONCE and caches it forever
+    // -- as the ring buffer keeps accumulating particles well past whatever was written at that
+    // first raycast, the cached sphere goes stale and click-to-inspect silently stops hitting
+    // anything outside it. Recomputing per batch (not per frame) keeps raycasting correct without
+    // paying the cost every animation tick.
+    geometry.computeBoundingSphere();
   } else if (msg.type === "candidate_state") {
     if (msg.to_state === "passed") recolorCandidate(msg.candidate_id, [1.0, 1.0, 1.0], 5.0);
     else if (msg.to_state === "rejected") recolorCandidate(msg.candidate_id, [0.5, 0.1, 0.1], null);
