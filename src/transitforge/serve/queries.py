@@ -101,11 +101,18 @@ def get_snapshot(db_path: Path, run_id: str) -> dict | None:
         conn.close()
 
 
+_EVALUATION_EVENT_COLUMNS = (
+    "id, candidate_id, generation, stage, tic_id, case_label, seed, status, score, created_at, "
+    "injected_rp_rs, true_period_days, recovered_period_days, "
+    "inclination_deg, a_rs, duration_days"
+)
+
+
 def get_evaluation_events_for_candidate(db_path: Path, candidate_id: int) -> list[dict]:
     conn = connect(db_path)
     try:
         rows = conn.execute(
-            "SELECT id, candidate_id, stage, tic_id, case_label, seed, status, score, created_at "
+            f"SELECT {_EVALUATION_EVENT_COLUMNS} "
             "FROM evaluation_events WHERE candidate_id = ? ORDER BY id",
             (candidate_id,),
         ).fetchall()
@@ -132,7 +139,7 @@ def get_new_evaluation_events(db_path: Path, run_id: str, after_id: int) -> list
     conn = connect(db_path)
     try:
         rows = conn.execute(
-            "SELECT id, candidate_id, stage, tic_id, case_label, seed, status, score, created_at "
+            f"SELECT {_EVALUATION_EVENT_COLUMNS} "
             "FROM evaluation_events WHERE run_id = ? AND id > ? ORDER BY id",
             (run_id, after_id),
         ).fetchall()

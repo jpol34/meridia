@@ -207,6 +207,46 @@ def test_insert_evaluation_event_round_trip(store):
     assert row["elapsed_seconds"] == pytest.approx(1.5)
 
 
+def test_insert_evaluation_event_round_trips_orbital_fields(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_evaluation_event(
+        "run-1",
+        1,
+        candidate_id,
+        "tic1",
+        "weak",
+        42,
+        "stage3",
+        "exact",
+        0.9,
+        1.5,
+        inclination_deg=87.3,
+        a_rs=12.1,
+        duration_days=0.09,
+    )
+
+    row = store._conn.execute(
+        "SELECT * FROM evaluation_events WHERE candidate_id = ?", (candidate_id,)
+    ).fetchone()
+    assert row["inclination_deg"] == pytest.approx(87.3)
+    assert row["a_rs"] == pytest.approx(12.1)
+    assert row["duration_days"] == pytest.approx(0.09)
+
+
+def test_insert_evaluation_event_orbital_fields_default_to_none(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_evaluation_event(
+        "run-1", 1, candidate_id, "tic1", "control", 7, "stage3", None, None, 1.0
+    )
+
+    row = store._conn.execute(
+        "SELECT * FROM evaluation_events WHERE candidate_id = ?", (candidate_id,)
+    ).fetchone()
+    assert row["inclination_deg"] is None
+    assert row["a_rs"] is None
+    assert row["duration_days"] is None
+
+
 def test_insert_evaluation_event_concurrent_writes_are_not_lost(store):
     candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
     n_threads = 16

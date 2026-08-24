@@ -168,13 +168,13 @@ class CandidateWorkerPool:
         timeout_seconds: float,
     ) -> Future:
         """`item`: a (star_entry, case, sd) work item, opaque to the pool. `prepare_fn(item)` must
-        return `(time_arr, case_flux, flux_err, true_period)`, raising on infra failure (mirrors
-        `_PreparedStarCache.get_or_prepare_case_flux` -- called lazily inside the dispatcher
-        thread that actually claims this item, NOT here, so submitting hundreds of items up front
-        doesn't serialize their flux preparation onto the calling thread before dispatch can
-        overlap. Resolves to `(entry, case, sd, true_period, sandbox_result)` on success/crash, or
-        `None` on a prepare failure (skip -- same contract `_eval_one` used to return) or if the
-        item never dispatches (pool shutting down)."""
+        return `(time_arr, case_flux, flux_err, case_flux_result)`, raising on infra failure
+        (mirrors `_PreparedStarCache.get_or_prepare_case_flux` -- called lazily inside the
+        dispatcher thread that actually claims this item, NOT here, so submitting hundreds of
+        items up front doesn't serialize their flux preparation onto the calling thread before
+        dispatch can overlap. Resolves to `(entry, case, sd, case_flux_result, sandbox_result)` on
+        success/crash, or `None` on a prepare failure (skip -- same contract `_eval_one` used to
+        return) or if the item never dispatches (pool shutting down)."""
         self.start()  # lazy -- first real submit() is what actually spawns worker subprocesses
         with self._id_lock:
             self._next_id += 1
@@ -217,7 +217,7 @@ class CandidateWorkerPool:
 
             entry, case, sd = pending.item
             try:
-                time_arr, case_flux, flux_err, true_period = pending.prepare_fn(pending.item)
+                time_arr, case_flux, flux_err, case_flux_result = pending.prepare_fn(pending.item)
             except Exception:  # noqa: BLE001 -- infra failure, skip this item (matches _eval_one)
                 if not pending.future.done():
                     pending.future.set_result(None)
@@ -248,7 +248,7 @@ class CandidateWorkerPool:
                 continue
 
             if not pending.future.done():
-                pending.future.set_result((entry, case, sd, true_period, sandbox_result))
+                pending.future.set_result((entry, case, sd, case_flux_result, sandbox_result))
 
     def _dispatch_to_worker(
         self, slot: _WorkerSlot, pending: _PendingItem, npz_path: Path
@@ -502,7 +502,7 @@ class _InlineSandboxPool:
                 return
             entry_obj, case, sd = pending.item
             try:
-                time_arr, case_flux, flux_err, true_period = pending.prepare_fn(pending.item)
+                time_arr, case_flux, flux_err, case_flux_result = pending.prepare_fn(pending.item)
             except Exception:  # noqa: BLE001 -- infra failure, skip
                 if not pending.future.done():
                     pending.future.set_result(None)
@@ -516,7 +516,7 @@ class _InlineSandboxPool:
                 tmp_dir_root=self._tmp_dir_root,
             )
             if not pending.future.done():
-                pending.future.set_result((entry_obj, case, sd, true_period, sandbox_result))
+                pending.future.set_result((entry_obj, case, sd, case_flux_result, sandbox_result))
 
     def shutdown(self) -> None:
         for _ in self._threads:

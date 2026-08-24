@@ -3,7 +3,9 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from transitforge.data.download import DownloadError
 from transitforge.evolution.store import EvolutionStore
+from transitforge.serve import light_curve as light_curve_module
 from transitforge.serve.app import create_app
 
 
@@ -22,8 +24,8 @@ def db_path(tmp_path):
 
 
 @pytest.fixture
-def client(db_path):
-    app = create_app(db_path)
+def client(db_path, tmp_path):
+    app = create_app(db_path, cache_dir=tmp_path / "cache")
     return TestClient(app)
 
 
@@ -58,6 +60,30 @@ def test_candidate_evaluation_events(client, db_path):
     events = resp.json()
     assert len(events) == 1
     assert events[0]["stage"] == "stage1"
+
+
+def test_star_light_curve_returns_cleaned_arrays(client, monkeypatch):
+    def _fake_get_light_curve(cache_dir, tic_id, sector=None):
+        return {"tic_id": tic_id, "sector": 7, "time": [0.0, 1.0], "flux": [1.0, 0.99]}
+
+    monkeypatch.setattr(light_curve_module, "get_light_curve", _fake_get_light_curve)
+
+    resp = client.get("/stars/TIC1/light_curve")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["tic_id"] == "TIC1"
+    assert body["sector"] == 7
+    assert body["time"] == [0.0, 1.0]
+
+
+def test_star_light_curve_maps_download_error_to_502(client, monkeypatch):
+    def _fake_get_light_curve(cache_dir, tic_id, sector=None):
+        raise DownloadError("MAST search failed")
+
+    monkeypatch.setattr(light_curve_module, "get_light_curve", _fake_get_light_curve)
+
+    resp = client.get("/stars/TIC1/light_curve")
+    assert resp.status_code == 502
 
 
 def test_ws_stream_replays_then_live_tails(client):

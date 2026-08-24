@@ -1,0 +1,488 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>transitforge serve -- live particle view (PoC)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font-family: monospace; overflow: hidden; }
+  #canvas-holder { position: absolute; inset: 0; }
+  #hud { position: absolute; top: 8px; left: 8px; z-index: 2; font-size: 12px; }
+  #hud select { background: #111; color: #ddd; border: 1px solid #444; }
+  #status { margin-top: 4px; opacity: 0.7; }
+  #panel {
+    position: absolute; top: 8px; right: 8px; width: 320px; max-height: 90vh; overflow-y: auto;
+    background: rgba(10, 10, 10, 0.9); border: 1px solid #333; padding: 10px; font-size: 12px;
+    z-index: 2; display: none;
+  }
+  #panel h3 { margin: 0 0 6px 0; font-size: 13px; color: #fff; }
+  #panel .row { margin: 2px 0; }
+  #panel canvas { background: #000; border: 1px solid #222; margin-top: 6px; }
+  #panel .label { color: #888; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <select id="run-picker"><option value="">-- select a run --</option></select>
+  <div id="status">not connected</div>
+</div>
+<div id="panel"></div>
+<div id="canvas-holder"></div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.169.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from "three";
+
+// ---- Config -----------------------------------------------------------------
+const MAX_PARTICLES = 20000;
+const CLUSTER_RADIUS = 40;
+const GENERATION_SPACING = 12;
+const RECONNECT_BASE_MS = 500;
+const RECONNECT_MAX_MS = 8000;
+
+// ---- DOM ----------------------------------------------------------------
+const statusEl = document.getElementById("status");
+const runPicker = document.getElementById("run-picker");
+const panelEl = document.getElementById("panel");
+const canvasHolder = document.getElementById("canvas-holder");
+
+function setStatus(text) { statusEl.textContent = text; }
+
+// ---- Deterministic per-candidate cluster placement -----------------------
+// mulberry32: small, fast, seeded PRNG -- deterministic layout across reconnects/reloads for the
+// same candidate_id, with no shared cross-language code path to a "real" hash (this is a from-
+// scratch client-side reimplementation, not ported from anywhere in the Python codebase).
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hashToUnit(n) {
+  // Simple integer hash -> uint32 seed, stable across a session for the same input.
+  let h = 2166136261 >>> 0;
+  const s = String(n);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+const clusterCenterCache = new Map(); // candidate_id -> {x,y,z}
+function clusterCenterFor(candidateId) {
+  let c = clusterCenterCache.get(candidateId);
+  if (c) return c;
+  const rand = mulberry32(hashToUnit(candidateId));
+  // Uniform point in a sphere of radius CLUSTER_RADIUS (not just the surface).
+  const u = rand(), v = rand(), r = CLUSTER_RADIUS * Math.cbrt(rand());
+  const theta = 2 * Math.PI * u;
+  const phi = Math.acos(2 * v - 1);
+  c = {
+    x: r * Math.sin(phi) * Math.cos(theta),
+    y: r * Math.sin(phi) * Math.sin(theta),
+    z: r * Math.cos(phi),
+  };
+  clusterCenterCache.set(candidateId, c);
+  return c;
+}
+
+// ---- Three.js scene -------------------------------------------------------
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(
+  60, window.innerWidth / window.innerHeight, 0.1, 5000
+);
+camera.position.set(0, 0, 260);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+canvasHolder.appendChild(renderer.domElement);
+
+window.addEventListener("resize", () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// Slow auto-orbit so generational depth structure reads as 3D without requiring drag input --
+// a user can still override by dragging (see pointer handlers below).
+let autoRotate = true;
+let cameraAngle = 0;
+let cameraDrag = { active: false, lastX: 0, lastY: 0 };
+renderer.domElement.addEventListener("pointerdown", (e) => {
+  cameraDrag.active = true; cameraDrag.lastX = e.clientX; cameraDrag.lastY = e.clientY;
+  autoRotate = false;
+});
+window.addEventListener("pointerup", () => { cameraDrag.active = false; });
+window.addEventListener("pointermove", (e) => {
+  if (!cameraDrag.active) return;
+  const dx = e.clientX - cameraDrag.lastX;
+  cameraAngle -= dx * 0.005;
+  cameraDrag.lastX = e.clientX; cameraDrag.lastY = e.clientY;
+});
+
+// ---- Ring-buffer particle system -------------------------------------------
+const positions = new Float32Array(MAX_PARTICLES * 3);
+const colors = new Float32Array(MAX_PARTICLES * 3);
+const sizes = new Float32Array(MAX_PARTICLES);
+const borns = new Float32Array(MAX_PARTICLES); // uTime at write, drives birth-flash fade
+
+const geometry = new THREE.BufferGeometry();
+geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3).setUsage(THREE.DynamicDrawUsage));
+geometry.setAttribute("aColor", new THREE.BufferAttribute(colors, 3).setUsage(THREE.DynamicDrawUsage));
+geometry.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1).setUsage(THREE.DynamicDrawUsage));
+geometry.setAttribute("aBorn", new THREE.BufferAttribute(borns, 1).setUsage(THREE.DynamicDrawUsage));
+geometry.setDrawRange(0, 0);
+
+const material = new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 } },
+  vertexShader: `
+    attribute vec3 aColor;
+    attribute float aSize;
+    attribute float aBorn;
+    uniform float uTime;
+    varying vec3 vColor;
+    varying float vAge;
+    void main() {
+      vColor = aColor;
+      vAge = uTime - aBorn;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      // Birth flash: pop to ~2.5x size at write, settle to steady-state over ~1.2s.
+      float flash = 1.0 + 1.5 * exp(-vAge * 3.0);
+      gl_PointSize = aSize * flash * (300.0 / -mv.z);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vColor;
+    varying float vAge;
+    void main() {
+      vec2 d = gl_PointCoord - vec2(0.5);
+      float r = length(d);
+      if (r > 0.5) discard;
+      float soft = smoothstep(0.5, 0.0, r);
+      float flashBrightness = 1.0 + 2.0 * exp(-vAge * 3.0);
+      gl_FragColor = vec4(vColor * soft * flashBrightness, 1.0);
+    }
+  `,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  transparent: true,
+});
+
+const points = new THREE.Points(geometry, material);
+scene.add(points);
+
+// Ring-buffer bookkeeping: write cursor, how many slots are filled so far (saturates at
+// MAX_PARTICLES), which candidate currently occupies each slot (for eviction), the event
+// metadata behind each slot (for click-to-inspect), and per-candidate -> occupied-slot-indices.
+let writeCursor = 0;
+let filledCount = 0;
+const slotCandidateId = new Array(MAX_PARTICLES).fill(null);
+const slotMeta = new Array(MAX_PARTICLES).fill(null);
+const candidateIndices = new Map(); // candidate_id -> Set<slot index>
+
+function evictSlot(i) {
+  const oldCandidate = slotCandidateId[i];
+  if (oldCandidate == null) return;
+  const set = candidateIndices.get(oldCandidate);
+  if (set) {
+    set.delete(i);
+    if (set.size === 0) candidateIndices.delete(oldCandidate);
+  }
+}
+
+function scoreToColor(score) {
+  // null/undefined score (e.g. a crashed evaluation) reads as dim red; otherwise white-hot
+  // additive glow scaled by confidence, matching Shimryn's white-on-black look server-side.
+  if (score == null) return [0.6, 0.15, 0.15];
+  const s = Math.max(0, Math.min(1, score));
+  return [s, s, s];
+}
+
+function scoreToJitterRadius(score) {
+  // Inverse of Shimryn's defocus_radii idea, reimplemented independently here: high confidence
+  // -> tight cluster around the candidate's center; low/unknown confidence -> wider scatter.
+  const s = score == null ? 0 : Math.max(0, Math.min(1, score));
+  return 2.0 + 10.0 * Math.pow(1 - s, 1.5);
+}
+
+function writeEventParticle(ev, uTime) {
+  const i = writeCursor;
+  evictSlot(i);
+
+  const center = clusterCenterFor(ev.candidate_id);
+  const jitterSeed = hashToUnit(`${ev.candidate_id}:${ev.id}`);
+  const rand = mulberry32(jitterSeed);
+  const jitterR = scoreToJitterRadius(ev.score);
+  const jt = 2 * Math.PI * rand();
+  const jp = Math.acos(2 * rand() - 1);
+  const jx = jitterR * Math.sin(jp) * Math.cos(jt);
+  const jy = jitterR * Math.sin(jp) * Math.sin(jt);
+  const jz = jitterR * Math.cos(jp);
+
+  const depth = (ev.generation || 0) * GENERATION_SPACING;
+
+  positions[i * 3 + 0] = center.x + jx;
+  positions[i * 3 + 1] = center.y + jy;
+  positions[i * 3 + 2] = center.z + jz - depth;
+
+  const [r, g, b] = scoreToColor(ev.score);
+  colors[i * 3 + 0] = r; colors[i * 3 + 1] = g; colors[i * 3 + 2] = b;
+  sizes[i] = 3.0;
+  borns[i] = uTime;
+
+  slotCandidateId[i] = ev.candidate_id;
+  slotMeta[i] = ev;
+  let set = candidateIndices.get(ev.candidate_id);
+  if (!set) { set = new Set(); candidateIndices.set(ev.candidate_id, set); }
+  set.add(i);
+
+  writeCursor = (writeCursor + 1) % MAX_PARTICLES;
+  filledCount = Math.min(filledCount + 1, MAX_PARTICLES);
+  geometry.setDrawRange(0, filledCount);
+}
+
+function recolorCandidate(candidateId, rgb, sizeBoost) {
+  const set = candidateIndices.get(candidateId);
+  if (!set) return;
+  for (const i of set) {
+    colors[i * 3 + 0] = rgb[0]; colors[i * 3 + 1] = rgb[1]; colors[i * 3 + 2] = rgb[2];
+    if (sizeBoost) sizes[i] = sizeBoost;
+    borns[i] = clockTime(); // re-trigger the birth flash so a lifecycle change is visible
+  }
+  geometry.attributes.aColor.needsUpdate = true;
+  geometry.attributes.aSize.needsUpdate = true;
+  geometry.attributes.aBorn.needsUpdate = true;
+}
+
+// ---- Generation markers (a faint ring at each generation's depth plane) --------------------
+const generationMarkers = new Map(); // generation -> THREE.Mesh
+function markGeneration(generation, promoted) {
+  if (generationMarkers.has(generation)) {
+    const mesh = generationMarkers.get(generation);
+    mesh.material.color.set(promoted ? 0xffd700 : 0x555555);
+    return;
+  }
+  const ringGeo = new THREE.RingGeometry(CLUSTER_RADIUS * 1.6, CLUSTER_RADIUS * 1.65, 64);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: promoted ? 0xffd700 : 0x555555, side: THREE.DoubleSide,
+    transparent: true, opacity: 0.35,
+  });
+  const mesh = new THREE.Mesh(ringGeo, ringMat);
+  mesh.position.z = -(generation || 0) * GENERATION_SPACING;
+  scene.add(mesh);
+  generationMarkers.set(generation, mesh);
+}
+
+// ---- Clock (avoids Date.now() churn; a simple incrementing clock is enough for shader fades) --
+let _clock = 0;
+function clockTime() { return _clock; }
+
+// ---- WS message dispatch ---------------------------------------------------
+function applyMessage(msg) {
+  if (msg.type === "evaluation_events") {
+    for (const ev of msg.events) writeEventParticle(ev, clockTime());
+    geometry.attributes.position.needsUpdate = true;
+    geometry.attributes.aColor.needsUpdate = true;
+    geometry.attributes.aSize.needsUpdate = true;
+    geometry.attributes.aBorn.needsUpdate = true;
+  } else if (msg.type === "candidate_state") {
+    if (msg.to_state === "passed") recolorCandidate(msg.candidate_id, [1.0, 1.0, 1.0], 5.0);
+    else if (msg.to_state === "rejected") recolorCandidate(msg.candidate_id, [0.5, 0.1, 0.1], null);
+  } else if (msg.type === "generation_complete") {
+    markGeneration(msg.generation, !!msg.promoted);
+  } else if (msg.type === "promotion_attempt") {
+    if (msg.promoted && msg.candidate_id != null) {
+      recolorCandidate(msg.candidate_id, [1.0, 0.85, 0.0], 6.0);
+    }
+  }
+}
+
+// ---- Run picker + connection lifecycle --------------------------------------
+let ws = null;
+let reconnectDelay = RECONNECT_BASE_MS;
+let currentRunId = null;
+
+async function loadRuns() {
+  const resp = await fetch("/runs?limit=20");
+  const runs = await resp.json();
+  runPicker.innerHTML = '<option value="">-- select a run --</option>';
+  for (const r of runs) {
+    const opt = document.createElement("option");
+    opt.value = r.run_id;
+    opt.textContent = `${r.run_id} (${r.dataset_name || "?"}, gen ${r.generations_run ?? "?"})`;
+    runPicker.appendChild(opt);
+  }
+}
+
+runPicker.addEventListener("change", () => {
+  if (runPicker.value) connectToRun(runPicker.value);
+});
+
+async function connectToRun(runId) {
+  currentRunId = runId;
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  reconnectDelay = RECONNECT_BASE_MS;
+  setStatus(`loading snapshot for ${runId}...`);
+
+  const resp = await fetch(`/runs/${encodeURIComponent(runId)}/snapshot`);
+  if (!resp.ok) { setStatus(`snapshot fetch failed (${resp.status})`); return; }
+  const snap = await resp.json();
+  for (const g of snap.generations) markGeneration(g.generation, !!g.promoted);
+
+  openStream(runId, snap.last_state_event_id, snap.last_evaluation_event_id);
+}
+
+function openStream(runId, afterStateId, afterEvalId) {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${location.host}/runs/${encodeURIComponent(runId)}/stream`
+    + `?after_state_id=${afterStateId}&after_eval_id=${afterEvalId}`;
+  ws = new WebSocket(url);
+  let lastAfterState = afterStateId;
+  let lastAfterEval = afterEvalId;
+
+  ws.onopen = () => { reconnectDelay = RECONNECT_BASE_MS; setStatus(`connected: ${runId}`); };
+  ws.onmessage = (evt) => {
+    const msg = JSON.parse(evt.data);
+    if (msg.id != null) {
+      if (msg.type === "candidate_state" || msg.type === "generation_complete" || msg.type === "promotion_attempt") {
+        lastAfterState = Math.max(lastAfterState, msg.id);
+      }
+    }
+    if (msg.type === "evaluation_events" && msg.events.length) {
+      lastAfterEval = Math.max(lastAfterEval, msg.events[msg.events.length - 1].id);
+    }
+    applyMessage(msg);
+  };
+  ws.onclose = () => {
+    setStatus(`disconnected -- reconnecting in ${reconnectDelay}ms...`);
+    // Always re-fetch a fresh snapshot rather than trusting an in-memory cursor across a
+    // reconnect -- the run itself may have finished or the DB may have moved on.
+    setTimeout(() => { if (currentRunId === runId) connectToRun(runId); }, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
+  };
+  ws.onerror = () => { setStatus("stream error"); };
+}
+
+// ---- Click-to-inspect: raycast -> event meta -> side panel -----------------
+const raycaster = new THREE.Raycaster();
+raycaster.params.Points.threshold = 4;
+const pointer = new THREE.Vector2();
+
+renderer.domElement.addEventListener("click", (e) => {
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObject(points);
+  if (!hits.length) return;
+  const idx = hits[0].index;
+  const meta = slotMeta[idx];
+  if (meta) showPanel(meta);
+});
+
+function showPanel(ev) {
+  panelEl.style.display = "block";
+  panelEl.innerHTML = `
+    <h3>Candidate ${ev.candidate_id} / gen ${ev.generation}</h3>
+    <div class="row"><span class="label">star:</span> ${ev.tic_id}</div>
+    <div class="row"><span class="label">case:</span> ${ev.case_label} (seed ${ev.seed})</div>
+    <div class="row"><span class="label">stage:</span> ${ev.stage}</div>
+    <div class="row"><span class="label">status:</span> ${ev.status ?? "n/a"}</div>
+    <div class="row"><span class="label">score:</span> ${ev.score ?? "n/a"}</div>
+    <div class="row"><button id="fetch-lc">fetch light curve</button></div>
+    <canvas id="lc-canvas" width="300" height="100"></canvas>
+    <div id="orbit-holder"></div>
+  `;
+  document.getElementById("fetch-lc").addEventListener("click", () => fetchLightCurve(ev));
+  if (ev.inclination_deg != null && ev.a_rs != null && ev.true_period_days != null) {
+    renderOrbitAnimation(ev);
+  }
+}
+
+async function fetchLightCurve(ev) {
+  const canvas = document.getElementById("lc-canvas");
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#888"; ctx.fillText("loading...", 8, 50);
+  try {
+    const resp = await fetch(`/stars/${encodeURIComponent(ev.tic_id)}/light_curve`);
+    if (!resp.ok) throw new Error(`status ${resp.status}`);
+    const lc = await resp.json();
+    drawSparkline(canvas, lc.time, lc.flux);
+  } catch (err) {
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#a55"; ctx.fillText(`fetch failed: ${err.message}`, 4, 50);
+  }
+}
+
+function drawSparkline(canvas, time, flux) {
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (!time.length) return;
+  const minF = Math.min(...flux), maxF = Math.max(...flux);
+  const span = Math.max(maxF - minF, 1e-9);
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 1; ctx.beginPath();
+  time.forEach((_, i) => {
+    const x = (i / (time.length - 1)) * canvas.width;
+    const y = canvas.height - ((flux[i] - minF) / span) * canvas.height;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+// ---- Orbital animation panel (reimplements Shimryn's circular-orbit projection, JS-side) ----
+function renderOrbitAnimation(ev) {
+  const holder = document.getElementById("orbit-holder");
+  const canvas = document.createElement("canvas");
+  canvas.width = 300; canvas.height = 150;
+  holder.appendChild(canvas);
+  const ctx = canvas.getContext("2d");
+  const cx = canvas.width / 2, cy = canvas.height / 2;
+  const scale = Math.min(cx, cy) * 0.8 / Math.max(ev.a_rs, 1);
+  const incRad = (ev.inclination_deg * Math.PI) / 180;
+  const rpRs = ev.injected_rp_rs || 0.05;
+  let t = 0;
+
+  function frame() {
+    if (!document.body.contains(canvas)) return; // panel replaced -- stop animating
+    t += 0.01;
+    const theta = (2 * Math.PI * t) / Math.max(ev.true_period_days * 0.05, 0.5);
+    const x = ev.a_rs * Math.sin(theta) * scale;
+    const y = -ev.a_rs * Math.cos(theta) * Math.cos(incRad) * scale;
+
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = "#333"; ctx.beginPath(); ctx.ellipse(cx, cy, ev.a_rs * scale, ev.a_rs * scale * Math.cos(incRad), 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = "#ffcc55"; ctx.beginPath(); ctx.arc(cx, cy, Math.max(6, scale * 0.15), 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#8ab4ff"; ctx.beginPath();
+    ctx.arc(cx + x, cy + y, Math.max(2, scale * rpRs), 0, Math.PI * 2); ctx.fill();
+
+    requestAnimationFrame(frame);
+  }
+  frame();
+}
+
+// ---- Render loop ------------------------------------------------------------
+function animate() {
+  requestAnimationFrame(animate);
+  _clock += 1 / 60;
+  material.uniforms.uTime.value = _clock;
+  if (autoRotate) cameraAngle += 0.0015;
+  const camR = 260;
+  camera.position.x = camR * Math.sin(cameraAngle);
+  camera.position.z = camR * Math.cos(cameraAngle);
+  camera.lookAt(0, 0, -((generationMarkers.size || 1) * GENERATION_SPACING) / 2);
+  renderer.render(scene, camera);
+}
+animate();
+
+loadRuns().then(() => setStatus("pick a run above"));
+</script>
+</body>
+</html>

@@ -848,7 +848,9 @@ def serve(
         typer.echo(f"No evolve.db found at {db_path}", err=True)
         raise typer.Exit(code=1)
 
-    fastapi_app = create_app(db_path, poll_interval_seconds=poll_interval_ms / 1000)
+    fastapi_app = create_app(
+        db_path, cache_dir=cache_dir, poll_interval_seconds=poll_interval_ms / 1000
+    )
     uvicorn.run(fastapi_app, host=host, port=port)
 
 

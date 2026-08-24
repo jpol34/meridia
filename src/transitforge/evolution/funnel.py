@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable
 from concurrent.futures import as_completed
@@ -7,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import yaml
 from pydantic import BaseModel
@@ -19,13 +21,31 @@ from transitforge.evaluation.benchmark import DEFAULT_CASES, BenchmarkCase
 from transitforge.evaluation.controls import control_realization_seeds, scramble_control_flux
 from transitforge.evaluation.recovery import RecoveryStatus, classify_recovery
 from transitforge.injection.inject import inject_transit
-from transitforge.injection.sampling import sample_base_params
+from transitforge.injection.sampling import _transit_duration_days, sample_base_params
 from transitforge.preprocessing.clean import clean_light_curve
 from transitforge.sandbox.pool import CandidateWorkerPool, _InlineSandboxPool
 from transitforge.sandbox.runner import (
     run_candidate_in_sandbox,  # noqa: F401 -- re-exported; tests monkeypatch this module-level name
 )
 from transitforge.sandbox.validate import validate_candidate_source
+
+
+@dataclass
+class CaseFluxResult:
+    """Return type of `_PreparedStarCache.get_or_prepare_case_flux`. Beyond the flux array a
+    candidate is actually scored against, carries the injected orbital geometry
+    (inclination_deg/a_rs/duration_days) behind it -- previously computed and discarded once
+    `case_flux` was produced. `transitforge serve`'s live particle-viewer PoC needs these to
+    animate the actual star+planet orbit for a clicked evaluation, not just its period/radius
+    ratio. All three (plus true_period_days) are None for control (non-injected) cases."""
+
+    time: np.ndarray
+    flux: np.ndarray
+    flux_err: np.ndarray
+    true_period_days: float | None
+    inclination_deg: float | None
+    a_rs: float | None
+    duration_days: float | None
 
 
 class _PreparedStarCache:
@@ -139,14 +159,15 @@ class _PreparedStarCache:
         seed: int,
         cache_dir: Path,
         control_seeds: tuple[int, ...] | None,
-    ) -> tuple:
-        """Returns `(time_arr, case_flux, flux_err, true_period)` for one (star, case, seed) work
-        item. Keyed by `(tic_id, resolved_sector, case.label, sd)` -- `case.label` distinguishes
-        control from each injected case (unique given `DEFAULT_CASES`), and `sd` is the
-        injection/scramble seed (equal to the ambient `seed` for control's identity realization,
-        i.e. `sd == control_seeds[0]`). Independent of `candidate_source`, so this is shared across
-        every candidate/generation that evaluates the same (star, case, seed) triple -- see the
-        class docstring."""
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, CaseFluxResult]:
+        """Returns `(time_arr, case_flux, flux_err, result)` for one (star, case, seed) work
+        item, where `result` is a `CaseFluxResult` carrying `true_period_days` plus the injected
+        orbital geometry. Keyed by `(tic_id, resolved_sector, case.label, sd)` -- `case.label`
+        distinguishes control from each injected case (unique given `DEFAULT_CASES`), and `sd` is
+        the injection/scramble seed (equal to the ambient `seed` for control's identity
+        realization, i.e. `sd == control_seeds[0]`). Independent of `candidate_source`, so this is
+        shared across every candidate/generation that evaluates the same (star, case, seed) triple
+        -- see the class docstring."""
         is_control = case.rp_rs is None
         prepare_seed = seed if is_control else sd
         time_arr, flux_arr, flux_err, base_params = self.get_or_prepare(
@@ -158,23 +179,43 @@ class _PreparedStarCache:
             with self._meta_lock:
                 cached = self._case_flux_entries.get(key)
             if cached is not None:
-                case_flux, true_period = cached
-                return time_arr, case_flux, flux_err, true_period
+                case_flux, result = cached
+                return time_arr, case_flux, flux_err, result
 
             if is_control:
                 if control_seeds is not None and sd != control_seeds[0]:
                     case_flux = scramble_control_flux(time_arr, flux_arr, sd, entry.tic_id)
                 else:
                     case_flux = flux_arr
-                true_period = None
+                result = CaseFluxResult(
+                    time=time_arr,
+                    flux=case_flux,
+                    flux_err=flux_err,
+                    true_period_days=None,
+                    inclination_deg=None,
+                    a_rs=None,
+                    duration_days=None,
+                )
             else:
                 params = replace(base_params, rp_rs=case.rp_rs)
                 case_flux = inject_transit(time_arr, flux_arr, params)
-                true_period = params.period_days
+                b = params.a_rs * math.cos(math.radians(params.inclination_deg))
+                duration_days = _transit_duration_days(
+                    params.period_days, params.a_rs, b, params.rp_rs
+                )
+                result = CaseFluxResult(
+                    time=time_arr,
+                    flux=case_flux,
+                    flux_err=flux_err,
+                    true_period_days=params.period_days,
+                    inclination_deg=params.inclination_deg,
+                    a_rs=params.a_rs,
+                    duration_days=duration_days,
+                )
 
             with self._meta_lock:
-                self._case_flux_entries[key] = (case_flux, true_period)
-            return time_arr, case_flux, flux_err, true_period
+                self._case_flux_entries[key] = (case_flux, result)
+            return time_arr, case_flux, flux_err, result
 
 
 class FunnelConfig(BaseModel):
@@ -316,6 +357,11 @@ class EvaluationEvent:
     injected_rp_rs: float | None = None
     true_period_days: float | None = None
     recovered_period_days: float | None = None
+    # Injected orbital geometry (CaseFluxResult), None for control evaluations -- see the
+    # `evaluation_events.inclination_deg`/`a_rs`/`duration_days` migration comment in store.py.
+    inclination_deg: float | None = None
+    a_rs: float | None = None
+    duration_days: float | None = None
 
 
 def _run_stage(
@@ -489,9 +535,10 @@ def _run_stage(
         entry, case, sd = item
         return star_cache.get_or_prepare_case_flux(entry, case, sd, seed, cache_dir, control_seeds)
 
-    def _emit_event(entry, case, sd, true_period, sandbox_result) -> None:
+    def _emit_event(entry, case, sd, case_flux_result, sandbox_result) -> None:
         if on_evaluation is None:
             return
+        true_period = case_flux_result.true_period_days
         if sandbox_result.error is not None:
             event_status, event_score = "crashed", None
         else:
@@ -524,6 +571,9 @@ def _run_stage(
                     if sandbox_result.error is None and event_top is not None
                     else None
                 ),
+                inclination_deg=case_flux_result.inclination_deg,
+                a_rs=case_flux_result.a_rs,
+                duration_days=case_flux_result.duration_days,
             )
         )
 
@@ -535,13 +585,14 @@ def _run_stage(
         result = future.result()
         if result is None:
             continue  # star infra failure, or never dispatched (pool cancelled it) -- skip
-        entry, case, sd, true_period, sandbox_result = result
+        entry, case, sd, case_flux_result, sandbox_result = result
+        true_period = case_flux_result.true_period_days
 
         if sandbox_result.killed_by_shutdown:
             continue  # pool torn down mid-item -- not a real crash, no event/row/count
 
         elapsed_added += sandbox_result.elapsed_seconds
-        _emit_event(entry, case, sd, true_period, sandbox_result)
+        _emit_event(entry, case, sd, case_flux_result, sandbox_result)
 
         if sandbox_result.error is not None:
             crash_error = f"{entry.tic_id}/{case.label}/seed{sd}: {sandbox_result.error}"
