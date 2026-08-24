@@ -104,6 +104,25 @@ TLS-like detector already exists and is already computed.
    `selection_simulation.py`-style analysis against the pilot's real archive state, not a static
    snapshot): retune `temperature_initial` upward (0.10 → 0.25 tested directionally in the old
    simulation, untested live) as the cheapest lever, before reaching for structural changes.
+
+   **DONE — 2026-08-24.** `temperature_initial`/`temperature_min` retuned 0.10→0.25 / 0.02→0.05
+   (#42), then confirmed live: run `2653328920604e3da8bb597c86363a0c` (8 gen, pop 4, --resume
+   after #44's dead-worker-pool crash fix, $9.91 total) measured `top2_parent_share=21.9%` via
+   `analyze-run` — down from `88185e43`'s pre-retune 41.7%, well clear of `run_health.py`'s 40%
+   flag. **The retune alone resolved the over-exploitation signal** item 3 below was gated on.
+
+   **But the plateau itself did not move**: champion stayed candidate 52 (F=0.546) through all 8
+   generations, zero promotions (`gen 1-8: promoted=False`), despite 4 candidates/generation and
+   an archive no longer over-exploiting one cluster. This decouples the two problems this roadmap
+   conflated: over-exploitation (item 2/3, now resolved) is not what was causing the plateau. Two
+   new, unresolved observations from this run: (a) `analyze-run` flagged `truncation_rate=15.8%`
+   (>15% threshold) — a meaningful fraction of LLM calls are hitting `llm_max_output_tokens`,
+   which could itself be capping candidate complexity/quality independent of selection pressure;
+   (b) with over-exploitation ruled out, item 7's dataset-exhaustion hypothesis is now the
+   better-supported explanation per this item's own stated criterion ("if it still plateaus even
+   with structural fixes"). Item 3 (sampling floor) is very likely now unnecessary — a floor only
+   raises draw probability, and draw concentration is no longer the observed problem — but that's
+   a call worth a `/plan-review` pass before formally dropping it, not a unilateral skip.
 3. **If retuning temperature alone doesn't fix it**: borrow the lightest-weight structural-
    diversity mechanism from the literature review rather than inventing one — most promising
    candidates, roughly in order of implementation cost: (a) protect the current champion's cluster
