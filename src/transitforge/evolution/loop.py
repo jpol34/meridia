@@ -717,6 +717,7 @@ def _baseline_control_rows(
     seed: int,
     n_realizations: int,
     star_cache: _PreparedStarCache,
+    split: SplitName = SplitName.VALIDATION,
 ) -> list[dict]:
     """The BLS baseline's control-case rows under the SAME realization protocol candidates get
     in stage3 (identity first, then block-scrambled variants) -- without this, the baseline's
@@ -724,9 +725,14 @@ def _baseline_control_rows(
     rest on genuinely distinct realizations, and the two would not be comparable.
     run_baseline_benchmark's own control rows are dropped by the caller in favor of these.
     Trusted baseline code runs in-process (no sandbox), same as run_baseline_benchmark; a star
-    that fails preparation is skipped as an isolated infra failure."""
+    that fails preparation is skipped as an isolated infra failure.
+
+    `split`: defaults to VALIDATION (every existing caller's behavior, unchanged). Passing
+    HOLDOUT is how evaluation/holdout.py reaches the preregistered endpoint split -- this
+    function itself has no opinion on which split is appropriate, unlike run_funnel, which
+    structurally cannot reach HOLDOUT at all."""
     rows: list[dict] = []
-    for entry in manifest.stars_in_split(SplitName.VALIDATION):
+    for entry in manifest.stars_in_split(split):
         try:
             time_arr, flux_arr, flux_err, _params = star_cache.get_or_prepare(
                 entry, cache_dir, seed
@@ -764,16 +770,20 @@ def stage3_rows_for_trusted_detector(
     funnel_config: FunnelConfig,
     star_cache: _PreparedStarCache,
     max_workers: int = 1,
+    split: SplitName = SplitName.VALIDATION,
 ) -> list[dict]:
-    """Stage3-equivalent validation rows for a TRUSTED in-process detector (the BLS baseline at
-    generation 0, or a hand-written reference like the TLS-like control).
+    """Stage3-equivalent rows for a TRUSTED in-process detector (the BLS baseline at generation
+    0, a hand-written reference like the TLS-like control, or -- via evaluation/holdout.py -- the
+    BLS side of the preregistered holdout endpoint comparison).
 
-    Validation is benchmarked once per stage3 seed and concatenated, tagged with a "seed"
-    column -- so the rows are paired-compatible with candidates' multi-seed stage3 rows. Control
-    rows from these per-seed runs are DROPPED and replaced by realization-protocol control rows
+    Benchmarked once per stage3 seed and concatenated, tagged with a "seed" column -- so the rows
+    are paired-compatible with candidates' multi-seed stage3 rows. Control rows from these
+    per-seed runs are DROPPED and replaced by realization-protocol control rows
     (_baseline_control_rows): the per-seed benchmark's control inputs are byte-identical across
     seeds (duplicated scores, not information), and the detector's F(q) threshold must rest on
-    the same kind of control sample as candidates' stage3 rows or the two are not comparable."""
+    the same kind of control sample as candidates' stage3 rows or the two are not comparable.
+
+    `split`: defaults to VALIDATION (every existing caller's behavior, unchanged)."""
     stage3_seeds = tuple(
         seed + 1000 * i for i in range(max(1, funnel_config.stage3_injection_seeds))
     )
@@ -792,7 +802,7 @@ def stage3_rows_for_trusted_detector(
                 cache_dir,
                 detector,
                 stage3_seed,
-                splits=(SplitName.VALIDATION,),
+                splits=(split,),
                 max_workers=max_workers,
                 executor=pool,
             )
@@ -801,7 +811,13 @@ def stage3_rows_for_trusted_detector(
             val_dfs.append(seed_val_df[seed_val_df["case"] != "control"])
     val_df = pd.concat(val_dfs, ignore_index=True)
     return val_df.to_dict(orient="records") + _baseline_control_rows(
-        manifest, cache_dir, detector, seed, funnel_config.stage3_control_seeds, star_cache
+        manifest,
+        cache_dir,
+        detector,
+        seed,
+        funnel_config.stage3_control_seeds,
+        star_cache,
+        split=split,
     )
 
 

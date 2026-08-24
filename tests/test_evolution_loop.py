@@ -177,7 +177,9 @@ def _patch_baseline(monkeypatch, call_counter: dict | None = None):
         split_values = {s.value for s in splits}
         return df[df["split"].isin(split_values)].reset_index(drop=True), []
 
-    def fake_baseline_control_rows(manifest, cache_dir, detector, seed, n_realizations, star_cache):
+    def fake_baseline_control_rows(
+        manifest, cache_dir, detector, seed, n_realizations, star_cache, split=SplitName.VALIDATION
+    ):
         # Realization-protocol control rows for the fake baseline: distinct scores per
         # realization (what the real _baseline_control_rows produces via block scrambling),
         # low enough that recovered candidate scores clear the resulting tau.
