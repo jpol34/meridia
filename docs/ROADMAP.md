@@ -120,9 +120,7 @@ TLS-like detector already exists and is already computed.
    which could itself be capping candidate complexity/quality independent of selection pressure;
    (b) with over-exploitation ruled out, item 7's dataset-exhaustion hypothesis is now the
    better-supported explanation per this item's own stated criterion ("if it still plateaus even
-   with structural fixes"). Item 3 (sampling floor) is very likely now unnecessary — a floor only
-   raises draw probability, and draw concentration is no longer the observed problem — but that's
-   a call worth a `/plan-review` pass before formally dropping it, not a unilateral skip.
+   with structural fixes"). Item 3 below is closed as a result — see its own dated entry.
 3. **If retuning temperature alone doesn't fix it**: borrow the lightest-weight structural-
    diversity mechanism from the literature review rather than inventing one — most promising
    candidates, roughly in order of implementation cost: (a) protect the current champion's cluster
@@ -132,6 +130,17 @@ TLS-like detector already exists and is already computed.
    finding) with periodic reset of the worst-performing island; (c) pre-evaluation novelty
    rejection by behavioral-signature distance rather than only post-hoc archiving (ShinkaEvolve/
    OpenEvolve pattern) — likely the most invasive of the three, save for last.
+
+   **CLOSED (trigger not fired) — 2026-08-24.** This item is gated on "if retuning temperature
+   alone doesn't fix it" (over-exploitation). It did: run `2653328920604e3da8bb597c86363a0c`
+   measured `top2_parent_share=21.9%` post-retune, down from `88185e43`'s pre-retune 41.7% and
+   clear of the 40% flag. None of (a)/(b)/(c) above need building. Verified via `/plan-review`
+   against a real, unbuilt-feature-shaped mistake: an earlier draft of this closure justified it
+   as "a sampling floor can only raise draw probability, never lower concentration" — wrong on two
+   counts (no such floor exists in this codebase to reason about, and a standard floor design
+   would in fact redistribute mass away from top entries). The trigger-not-fired reasoning above
+   is the actual, verified basis. **This says nothing about the champion plateau itself** — that's
+   a separate, still-open problem; see item 7's dated entry.
 4. **Decide and execute the TLS-like reporting question** (Finding 3's implication) before the
    holdout run — either amend `ENDPOINT.md` to disclose entrant-vs-TLS-like as contextual
    reporting, or explicitly decide not to and record why. Low cost either way since the detector
@@ -146,9 +155,30 @@ TLS-like detector already exists and is already computed.
    selection process that's actually been validated, not the pre-redesign plateau-prone one.
 7. **Dataset scale-up (~200-500 stars)** — only once there's a clear reason (per the original
    spec's stop/go criteria). Item 1's pilot result is itself possible evidence either way: if the
-   pilot produces real diversity/improvement on the current 24-star set, scale-up is not urgently
+   pilot produces real diversity/improvement on the current dataset, scale-up is not urgently
    needed yet; if it still plateaus even with structural fixes, dataset exhaustion becomes a
    better-supported hypothesis worth testing directly.
+
+   **SCOPED (not started) — 2026-08-24.** The "24-star" figure above was stale — the actual
+   dataset (`configs/smoke_dataset.yaml`) is 100 TIC IDs (42 DEV / 27 VALIDATION / 31 HOLDOUT,
+   TESS-confirmed exoplanet hosts sourced from a manual NASA Exoplanet Archive TAP query, no
+   automated sourcing pipeline; deterministic hash-based splitting so growing the list doesn't
+   reshuffle existing stars). Over-exploitation is now ruled out (item 2 above) without item 3's
+   structural mechanisms ever being tried — per this item's own criterion, dataset exhaustion is
+   the *better-supported* hypothesis, but it is not confirmed, and this entry is a scoping writeup
+   for a future go/no-go, **not a green light to start**.
+
+   Two real blockers make this bigger than "point at a bigger star list": (a) **sourcing** — no
+   automated pipeline exists, each expansion needs a manual TAP query + dedup against the existing
+   100; (b) **compute budget** — per-candidate evaluation time scales linearly with DEV+VALIDATION
+   star count (currently 69), and `configs/budgets.yaml`'s `max_candidate_runtime_seconds` has
+   already been raised 3x (300→600→4800→9600) on the CURRENT dataset chasing timeouts. 200-500
+   stars is 2.9x-7.2x that count — real infra/cost decisions, not a config tweak. Options, roughly
+   cheapest first: (i) a modest intermediate step to ~150 stars before committing further; (ii)
+   reduce population/generations to hold total candidate-evaluation-seconds roughly constant while
+   adding stars; (iii) accept the current ceiling and rent burst compute for one larger validation
+   run. HOLDOUT (31 stars, sealed per `docs/ENDPOINT.md`) is explicitly out of scope for any of
+   these — only DEV/VALIDATION would grow.
 8. **Grazing-transit difficulty tier (b > 0.8)** — untested failure mode, real rework of
    `injection/sampling.py`'s rejection-sampling logic needed. Lower urgency than 1-6; a dataset-
    design improvement, not a selection-pressure one.

@@ -1308,3 +1308,20 @@ identical error. Both are the exact failure mode already documented in this log'
 55/56 were lost to this budget) -- candidate 57 was simply caught by the same not-yet-raised
 budget just before the fix landed, not an unexplained data gap. Working as designed (a real,
 already-diagnosed budget miss); no code change, no `replay-candidate` escalation needed.
+
+## 2026-08-24 — Post-retune pilot's `truncation_rate` flag investigated, no code/config change
+
+`analyze-run` on `2653328920604e3da8bb597c86363a0c` (8 gen, pop 4, post-#42 retune + post-#44
+dead-worker-pool fix, $9.91) flagged `truncation_rate=15.8%` (`TRUNCATION_RATE_FLAG`, >15%): 6 of
+38 `llm_calls` rows hit `llm_max_output_tokens=20000` exactly. This is the same knob `budgets.yaml`
+has already been raised on twice (8000->12000->20000), both times after an audit found repair-round
+retries landing comfortably under the new cap even though first attempts didn't -- a documented
+cold-start-overrun pattern, not a new failure mode. 15.8% is only 0.8pp over the flag.
+
+Checked whether this run's truncation actually cost anything: 0 of this run's 32 candidates carry
+an invalid-output/repair-exhausted status. Every truncated first attempt was recovered by the
+existing `llm_max_repair_attempts` retry path, matching the documented pattern exactly -- no
+candidate was lost, no LLM spend was wasted with zero benchmark value. This is noise near an
+already-twice-raised threshold, not evidence the cap is actually too low. `llm_max_output_tokens`
+left at 20000; no code or config change. Revisit only if a future run shows a truncated candidate
+actually failing to recover via repair, not just brushing the flag.
