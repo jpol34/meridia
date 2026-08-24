@@ -123,7 +123,14 @@ src/transitforge/
                         (Stage 0-3 staged benchmarking funnel), context.py (compact LLM context
                         building), loop.py (the generation loop, champion promotion)
     utils/            timing.py (Timer / RunStats — wall/CPU/peak-memory)
-    cli/              main.py (typer CLI: `demo`, `prepare-data`, `benchmark-baseline`, `evolve`)
+    serve/            app.py (FastAPI REST + WebSocket API over the live evolve.db), queries.py
+                        (read-only SQLite queries, isolated from EvolutionStore's writer
+                        connection), tailer.py (turns new state_events/evaluation_events rows
+                        into the WS message contract), light_curve.py (on-demand light-curve
+                        fetch for the viewer's click-to-inspect panel), static/particles.html
+                        (live Three.js particle viewer — see "Live particle viewer" below)
+    cli/              main.py (typer CLI: `demo`, `prepare-data`, `benchmark-baseline`, `evolve`,
+                        `serve`, `dashboard`)
 configs/
     smoke_dataset.yaml (curated ~24-star smoke dataset), budgets.yaml, funnel.yaml,
     llm_pricing.yaml (approximate, user-verify pricing for budget estimation)
@@ -180,6 +187,10 @@ transitforge benchmark-baseline [--dataset-manifest PATH] [--cache-dir PATH] [--
 transitforge evolve [--generations INT] [--population INT] [--dataset-manifest PATH]
     [--cache-dir PATH] [--model TEXT] [--budgets-config PATH] [--funnel-config PATH]
     [--pricing-config PATH] [--seed INT] [--output-dir PATH] [--fresh-start]
+
+transitforge serve [--cache-dir PATH] [--host TEXT] [--port INT] [--poll-interval-ms INT]
+
+transitforge dashboard [--cache-dir PATH]
 ```
 
 `benchmark-baseline` refuses to include the `holdout` split unless `--allow-holdout` is passed —
@@ -195,7 +206,41 @@ registered command the same way it collapses the top-level app when only `demo` 
 would break the spec's literal two-word invocation; the spec explicitly allows syntax to differ
 from its examples.
 
-Future milestones will add `evaluate-holdout`, `dashboard`, and `storage-report`.
+Future milestones will add `evaluate-holdout` and `storage-report`.
+
+## Live particle viewer
+
+`transitforge serve` starts a small read-only FastAPI server directly over the live `evolve.db`
+(no separate copy/sync step — see `serve/queries.py`'s docstring for why it opens its own
+`?mode=ro` connection rather than sharing `EvolutionStore`'s writer). It exists to give a browser
+real-time visibility into an `evolve` run *while it's still running*, instead of only after the
+fact via the CLI logs or the Streamlit dashboard's periodic polling.
+
+Two independent frontends are served as static files off the same API:
+
+- `/particles.html` — a live Three.js particle visualization of the search process itself. One
+  particle per real detector evaluation (one star/case/seed/stage); a particle's color and jitter
+  are driven by that evaluation's actual detector confidence score; generation number sets depth,
+  so successive generations visibly layer forward; a candidate being promoted or rejected flashes
+  all of that candidate's particles. Clicking a particle opens a side panel with the real TESS
+  light curve for that star (fetched on demand via `GET /stars/{tic_id}/light_curve`, not
+  streamed) and, for injected (non-control) cases, an animation of the actual injected orbital
+  geometry (`inclination_deg`/`a_rs`/period), reusing the same circular-orbit projection math as
+  Shimryn's server-side `build_transit_scene` — reimplemented independently in client-side JS,
+  since there's no code-sharing path between this repo's Python and a browser.
+- A DOM/CSS candidate-lifecycle funnel view (planned, not yet built — tracked separately).
+
+This is explicitly a PoC: mechanism-correctness over polish, `evolve.db`-only (no auth, meant for
+local/dev use), and no automated browser test harness — verified by real, manual smoke testing
+(start a real `evolve` run, run `transitforge serve`, open the page, watch it update live) rather
+than only unit tests.
+
+**A full rewrite of `/particles.html` is in progress** on the `particle-viewer-rewrite` branch
+(not merged) — a Vite + React + react-three-fiber app in a new top-level `web/` directory, whose
+build output replaces this static file. The centerpiece: candidate positions come from real
+lineage/genealogy (`parent_id`/`inspiration_ids`) instead of an arbitrary hash, so the actual
+evolutionary search process — branching, converging, improving across generations — becomes
+visually legible. See that branch's `HANDOFF.md` for current progress.
 
 ## Benchmark methodology
 
