@@ -1425,3 +1425,18 @@ within ~0.02-0.15 of champion) that would warrant revisiting it for real.
 
 **Fixed in passing:** `context.py::false_positive_rate`'s docstring still said "Display-only --
 does NOT gate promotion," stale since PR #43 -- corrected to describe both current uses.
+
+**Run outcome (completed on the pre-fix code -- this fix applies starting next run):** the
+150-star run finished cleanly, `stop_reason=completed all generations`, $6.22 total, 32 LLM calls.
+Champion history: 1 promotion (generation 1, candidate 166, F(q) 0.128->0.318), held unchanged
+through generations 2-8. Candidate 172's lineage kept getting resampled and re-gated through the
+literal last generation -- 8 total FPR-gate firings across the run (172, 174, 176, 177, 180, 186,
+189/192-family, 193 among them), consistent with the archive-sampling gap this same entry fixes.
+The plateau itself (0 promotions past gen 1, on a dataset now 1.7x larger than the run that first
+surfaced it) is unresolved by this fix or by the dataset expansion -- both over-exploitation
+(closed, see the temperature-retune entries above) and dataset exhaustion (this run's evidence
+argues against it: same plateau shape on a materially larger DEV+VALIDATION pool) are now weaker
+explanations than they were. The real driver remains open. A follow-up run on the now-fixed code
+(this PR + the stage0-validation-repair fix, both merged after this run completed) is the natural
+next real-world check on whether either fix actually changes the pattern, not just a theoretical
+improvement.
