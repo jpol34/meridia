@@ -32,7 +32,7 @@ class AnthropicProvider:
         # instead of hand-rolling a second retry loop on top of it.
         self._client = anthropic.Anthropic(api_key=api_key, max_retries=6)
 
-    def generate(self, system: str, messages: list[dict[str, str]]) -> LLMResponse:
+    def generate(self, system: str, messages: list[dict]) -> LLMResponse:
         response = self._client.messages.create(
             model=self.model,
             max_tokens=self.max_output_tokens,

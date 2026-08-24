@@ -25,7 +25,7 @@ class LLMProvider(Protocol):
 
     model: str
 
-    def generate(self, system: str, messages: list[dict[str, str]]) -> LLMResponse: ...
+    def generate(self, system: str, messages: list[dict]) -> LLMResponse: ...
 
 
 def estimate_cost_usd(

@@ -120,12 +120,21 @@ def build_generation_prompt(
     archive_digest: str,
     budget_summary: str,
     diverge: bool = False,
-) -> str:
+) -> tuple[str, str]:
     """FunSearch-style best-shot prompting: programs ordered ascending by fitness (inspiration
     first, parent last -- recency/quality bias goes to the end of the prompt), plus a one-line
     digest of every behavioral niche the archive currently holds. `diverge=True` fires when the
     sampled parent is NOT the top cluster: the sampler deliberately handed out a weaker/different
-    lineage, and the instruction makes that intent explicit."""
+    lineage, and the instruction makes that intent explicit.
+
+    Returns `(cached_prefix, rest)` instead of one string: `archive_digest` is computed once per
+    generation and is byte-identical across every one of that generation's concurrently-sampled
+    candidates (see `loop.py::_evaluate_one_candidate`), unlike `parent_block`/`inspiration_block`
+    (differ per slot) and `budget_summary` (changes call-to-call). The caller puts `cached_prefix`
+    in its own message content block with a `cache_control` breakpoint so those concurrent
+    candidates -- and a candidate's own repair-retry continuations -- can share a cache read on it
+    instead of reprocessing it from scratch every call. It has to be the prefix (not any other
+    position) because Anthropic's prompt cache matches on an exact prefix up to the breakpoint."""
     mode_instruction = (
         "You were deliberately given a NON-TOP program as your parent: diverge from the "
         "top cluster's approach. Propose a MATERIALLY DIFFERENT detection strategy -- not a "
@@ -139,15 +148,17 @@ def build_generation_prompt(
 
     inspiration_section = f"\n{inspiration_block}\n" if inspiration_block else ""
 
-    return f"""\
+    cached_prefix = f"""\
+Archive digest -- behavioral niches already occupied (one line per cluster; avoid re-proposing
+an equivalent of one of these unless you can beat it):
+{archive_digest}
+"""
+
+    rest = f"""\
 Programs from the archive (ordered worst to best -- the LAST one is your parent, the primary
 program to improve on):
 {inspiration_section}
 {parent_block}
-
-Archive digest -- behavioral niches already occupied (one line per cluster; avoid re-proposing
-an equivalent of one of these unless you can beat it):
-{archive_digest}
 
 Remaining budget:
 {budget_summary}
@@ -156,6 +167,8 @@ Remaining budget:
 
 State a clear hypothesis, then write the full detector module.
 """
+
+    return cached_prefix, rest
 
 
 _HYPOTHESIS_RE = re.compile(r"<hypothesis>(.*?)</hypothesis>", re.DOTALL)
