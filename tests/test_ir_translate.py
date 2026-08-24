@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from transitforge.injection.inject import InjectionParams
-from transitforge.render.ir_translate import build_transit_scene
+from transitforge.render.ir_translate import build_organic_scene, build_transit_scene
 
 
 def _params(**overrides) -> InjectionParams:
@@ -96,3 +96,63 @@ def test_overlay_downsampled_to_max_points():
     series = scene["overlays_2d"][0]["series"][0]
     assert len(series["x"]) <= 500
     assert len(series["y"]) == len(series["x"])
+
+
+def test_organic_scene_position_frames_length_matches_fps_times_duration():
+    time = np.linspace(0.0, 3.0, 50)
+    flux = np.ones_like(time)
+    scene = build_organic_scene(time, flux, _params(), fps=10, duration_seconds=1.0)
+
+    particles = next(p for p in scene["primitives"] if p["type"] == "particles")
+    assert len(particles["position_frames"]) == 10
+
+
+def test_organic_scene_no_network_calls_needed_shape():
+    # build_organic_scene is a pure translation step -- no ShimrynClient/HTTP involved,
+    # matching build_transit_scene's contract. This just asserts the returned dict has
+    # the shape a SceneV1 caller expects, for both data_driven values.
+    time = np.linspace(0.0, 3.0, 50)
+    flux = np.ones_like(time)
+
+    for data_driven in (False, True):
+        scene = build_organic_scene(time, flux, _params(), data_driven=data_driven)
+        assert scene["ir_version"] == "1.0"
+        assert scene["camera"]["projection"] == "orthographic"
+        particles = next(p for p in scene["primitives"] if p["type"] == "particles")
+        assert len(particles["positions"]) == len(particles["position_frames"][0])
+
+
+def test_organic_scene_data_driven_varies_amplitude_across_frames():
+    # data_driven=True pulses amplitude_scale with orbital phase -- the faithful port
+    # (data_driven=False) does not, so the two should diverge in point spread over time
+    # for a scene where t0 falls inside the animated window.
+    time = np.linspace(0.0, 7.0, 2000)
+    flux = np.ones_like(time)
+    params = _params(period_days=3.5, t0_btjd=3.5, rp_rs=0.2)
+
+    scene = build_organic_scene(time, flux, params, fps=10, duration_seconds=3.5, data_driven=True)
+    frames = scene["primitives"][0]["position_frames"]
+
+    def max_radius(frame):
+        return max((x**2 + y**2) ** 0.5 for x, y, _ in frame)
+
+    radii = [max_radius(f) for f in frames]
+    assert max(radii) > min(radii)  # amplitude actually varies frame to frame
+
+
+def test_organic_scene_twist_freq_depends_on_period_in_data_driven_mode():
+    time = np.linspace(0.0, 7.0, 2000)
+    flux = np.ones_like(time)
+
+    short_period = build_organic_scene(
+        time, flux, _params(period_days=1.0), fps=10, duration_seconds=1.0, data_driven=True
+    )
+    long_period = build_organic_scene(
+        time, flux, _params(period_days=10.0), fps=10, duration_seconds=1.0, data_driven=True
+    )
+
+    # Same frame index (same t sweep value), different period -> different twist_freq
+    # -> different point positions.
+    frame_short = short_period["primitives"][0]["position_frames"][0]
+    frame_long = long_period["primitives"][0]["position_frames"][0]
+    assert frame_short != frame_long

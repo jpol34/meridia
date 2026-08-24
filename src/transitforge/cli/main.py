@@ -124,6 +124,16 @@ def demo(
     render_3d: bool = typer.Option(
         False, "--render-3d", help="Also render a 3D transit visualization via Shimryn"
     ),
+    render_style: str = typer.Option(
+        "sphere",
+        "--render-style",
+        help=(
+            "Which --render-3d style(s) to produce: 'sphere' (literal orbit render, "
+            "default), 'organic' (tsubuyakiProcessing-style particle art, faithful "
+            "port), 'organic-data' (same, with the shape driven by transit geometry), "
+            "or 'all' (every style, for comparison)."
+        ),
+    ),
 ) -> None:
     """Download real TESS data, inject a synthetic transit, run BLS, report
     recovery, run a small injection/recovery benchmark, and print timing
@@ -163,7 +173,7 @@ def demo(
         typer.echo(f"Saved before/after plot: {plot_path}")
 
         if render_3d:
-            _render_3d_demo(time, injected_flux, base_params, output_dir)
+            _render_3d_demo(time, injected_flux, base_params, output_dir, render_style)
 
         typer.echo("Running BLS baseline detector ...")
         detector = BLSDetector()
@@ -877,24 +887,52 @@ def _plot_before_after(time, flux_before, flux_after, path: Path) -> None:
     plt.close(fig)
 
 
-def _render_3d_demo(time, flux, params, output_dir: Path) -> None:
-    """Best-effort 3D render via Shimryn -- non-fatal so `demo` still succeeds without a
-    running Shimryn instance configured."""
+_RENDER_STYLE_CHOICES = ("sphere", "organic", "organic-data", "all")
+
+
+def _render_3d_demo(time, flux, params, output_dir: Path, render_style: str) -> None:
+    """Best-effort 3D render(s) via Shimryn -- non-fatal per style so `demo` still
+    succeeds without a running Shimryn instance configured, and one style failing
+    doesn't block the others when render_style='all'."""
     from transitforge.render.client import ShimrynClient
     from transitforge.render.errors import MissingShimrynURLError, ShimrynRenderError
-    from transitforge.render.ir_translate import build_transit_scene
+    from transitforge.render.ir_translate import build_organic_scene, build_transit_scene
 
-    try:
-        scene = build_transit_scene(time, flux, params)
-        client = ShimrynClient()
-        render_path = output_dir / "transit_render.mp4"
-        client.render_scene(scene, out_path=render_path)
-        client.close()
-        typer.echo(f"Saved 3D render: {render_path}")
-    except MissingShimrynURLError as exc:
-        typer.echo(f"Skipping 3D render: {exc}", err=True)
-    except (ShimrynRenderError, httpx.HTTPError) as exc:
-        typer.echo(f"3D render failed, continuing without it: {exc}", err=True)
+    if render_style not in _RENDER_STYLE_CHOICES:
+        typer.echo(
+            f"Unknown --render-style '{render_style}' (choices: {', '.join(_RENDER_STYLE_CHOICES)})",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    # (output filename, scene builder) -- builders take (time, flux, params) and
+    # return a SceneV1-shaped dict, matching build_transit_scene's signature.
+    style_builders = {
+        "sphere": ("transit_render.mp4", lambda: build_transit_scene(time, flux, params)),
+        "organic": (
+            "transit_render_organic.mp4",
+            lambda: build_organic_scene(time, flux, params, data_driven=False),
+        ),
+        "organic-data": (
+            "transit_render_organic_data.mp4",
+            lambda: build_organic_scene(time, flux, params, data_driven=True),
+        ),
+    }
+    styles_to_render = style_builders.keys() if render_style == "all" else [render_style]
+
+    for style in styles_to_render:
+        filename, build_scene = style_builders[style]
+        try:
+            scene = build_scene()
+            client = ShimrynClient()
+            render_path = output_dir / filename
+            client.render_scene(scene, out_path=render_path)
+            client.close()
+            typer.echo(f"Saved 3D render ({style}): {render_path}")
+        except MissingShimrynURLError as exc:
+            typer.echo(f"Skipping 3D render ({style}): {exc}", err=True)
+        except (ShimrynRenderError, httpx.HTTPError) as exc:
+            typer.echo(f"3D render ({style}) failed, continuing without it: {exc}", err=True)
 
 
 def _plot_recall_by_case(recall_df, path: Path) -> None:
