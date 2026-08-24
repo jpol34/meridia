@@ -572,6 +572,129 @@ def benchmark_reference(
     )
 
 
+@app.command(name="evaluate-holdout")
+def evaluate_holdout(
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/transitforge/datasets/smoke.json"),
+        help="Manifest produced by prepare-data. Must be the SAME manifest the campaign being "
+        "evaluated was searched on -- entrant selection resolves the archive scope from "
+        "(manifest, funnel-config), so a different manifest silently finds no candidate.",
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/transitforge"), help="Local cache directory"),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"),
+        "--funnel-config",
+        help="The SEARCH-time funnel config the campaign used (for archive-scope resolution "
+        "only) -- NOT the battery this command actually evaluates with, which is always "
+        "docs/ENDPOINT.md's preregistered K=8 injection seeds / 16 controls regardless of "
+        "this file's stage3_injection_seeds/stage3_control_seeds values.",
+    ),
+    selection_config_path: Path = typer.Option(
+        Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
+    ),
+    budgets_config: Path = typer.Option(Path("configs/budgets.yaml"), help="Budget limits YAML"),
+    seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
+    workers: int = typer.Option(
+        os.cpu_count() or 4,
+        "--workers",
+        help="Per-star process pool size for the trusted-detector passes",
+    ),
+    include_secondary_tls_like: bool = typer.Option(
+        False,
+        "--include-secondary-tls-like",
+        help="Also compute the non-primary entrant-vs-TLS-like contextual number. Per "
+        "docs/ENDPOINT.md, this is NOT part of the preregistered procedure until a dated "
+        "Amendments entry records it -- add that entry BEFORE passing this flag against real "
+        "holdout data (fixtures/tests are unaffected).",
+    ),
+    allow_holdout: bool = typer.Option(
+        False,
+        "--allow-holdout",
+        help="Required to actually touch the holdout split (safety gate, same convention as "
+        "benchmark-baseline). The endpoint 'happens once' per docs/ENDPOINT.md -- do not pass "
+        "this without having explicitly decided the campaign being evaluated is ready.",
+    ),
+) -> None:
+    """Run docs/ENDPOINT.md's preregistered confirmatory analysis: select the entrant (highest-
+    F(q) active archive representative, excluding reference entries), evaluate it and BLSDetector
+    on identical holdout items, and report the primary paired-bootstrap decision. Refuses to run
+    without --allow-holdout. No archive/store mutation."""
+    from transitforge.evaluation.holdout import holdout_funnel_config, run_holdout_evaluation
+    from transitforge.evolution.loop import _hash_funnel_config, _hash_manifest
+
+    if not allow_holdout:
+        typer.echo(
+            "Refusing to touch the holdout split without --allow-holdout. This is the "
+            "preregistered endpoint -- see docs/ENDPOINT.md before running it for real.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    funnel_config = load_funnel_config(funnel_config_path)
+    selection_config = (
+        load_selection_config(selection_config_path)
+        if selection_config_path.exists()
+        else SelectionConfig()
+    )
+    budgets = load_budgets(budgets_config)
+    manifest = DatasetManifest.load(dataset_manifest)
+    scope_key = f"{_hash_manifest(manifest)}:{_hash_funnel_config(funnel_config)}"
+
+    store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
+    store.init_schema()
+    report = run_holdout_evaluation(
+        store,
+        scope_key,
+        selection_config,
+        manifest,
+        cache_dir,
+        seed,
+        holdout_funnel_config(funnel_config),
+        budgets.max_candidate_runtime_seconds,
+        max_workers=workers,
+        include_secondary_tls_like=include_secondary_tls_like,
+    )
+    store.close()
+
+    if report.no_candidate:
+        typer.echo(
+            "No candidate to evaluate: the best active archive cluster is still the BLS "
+            "baseline itself. Reported as a negative result, not BLS-vs-BLS."
+        )
+        return
+
+    typer.echo(
+        f"Entrant: candidate {report.entrant.candidate_id} "
+        f"({report.n_holdout_stars} holdout stars, q={report.q}) ..."
+    )
+    f_ent = f"{report.fitness_entrant:.3f}" if report.fitness_entrant is not None else "n/a"
+    f_bls = f"{report.fitness_bls:.3f}" if report.fitness_bls is not None else "n/a"
+    typer.echo(f"F(q={report.q}) -- entrant: {f_ent} | BLS baseline: {f_bls}")
+    if report.bootstrap is not None:
+        b = report.bootstrap
+        typer.echo(
+            f"Paired star bootstrap dF (entrant - BLS): {b.delta_observed:+.3f} "
+            f"[{b.ci_lower:+.3f}, {b.ci_upper:+.3f}] 95% CI, p={b.p_value:.4f}, "
+            f"n_stars={b.n_stars}, B={b.n_resamples}"
+        )
+    typer.echo(f"\nDecision (docs/ENDPOINT.md): {report.decision}")
+
+    if report.secondary is not None:
+        f_tls = (
+            f"{report.secondary.fitness_tls_like:.3f}"
+            if report.secondary.fitness_tls_like is not None
+            else "n/a"
+        )
+        typer.echo(f"\n[Non-primary, contextual] F(q={report.q}) -- TLS-like: {f_tls}")
+        if report.secondary.bootstrap_vs_tls_like is not None:
+            b2 = report.secondary.bootstrap_vs_tls_like
+            typer.echo(
+                f"[Non-primary] Paired star bootstrap dF (entrant - TLS-like): "
+                f"{b2.delta_observed:+.3f} [{b2.ci_lower:+.3f}, {b2.ci_upper:+.3f}] 95% CI, "
+                f"p={b2.p_value:.4f}"
+            )
+
+
 @app.command(name="replay-candidate")
 def replay_candidate(
     candidate_id: int = typer.Argument(
