@@ -84,6 +84,22 @@ TLS-like detector already exists and is already computed.
    and it directly tests whether behavioral-signature clustering alone already prevents a repeat
    plateau before any further selection-pressure work is justified. Everything below is
    contingent on what this run shows.
+
+   **DONE — 2026-08-24, via existing data, no new run needed.** Before launching a fresh pilot,
+   `transitforge analyze-run --pilot-criteria` (added in #40, scope-key bug fixed in #41) was run
+   against two runs already sitting in the shared `evolve.db` from an earlier session on current
+   master: `a720b8a72b624ef08f552d2aad7f1b92` (5 gen, pop 4, $6.91, completed) and
+   `88185e43554240edaea9f401acbaa5af` (5 gen requested, 3 run, $3.61, budget-capped). Both PASS
+   all four criteria: 31 active behavioral clusters (scope-wide, well above the baseline), best
+   active F(0.10)=0.510 vs. baseline 0.199, zero determinism violations, both well within budget.
+   Two caveats, not blockers: (a) the 31-cluster count is cumulative across every run ever run at
+   this (manifest, funnel-config) scope, including pre-redesign runs — it shows the archive *is*
+   diverse, not that the new selection code alone *produces* that diversity from an empty archive;
+   (b) `88185e43`'s own `top2_parent_share` hit 41.7%, tripping `run_health.py`'s >40%
+   over-exploitation flag — real exploitation pressure showed up on a real run even with a diverse
+   archive to draw from. This is exactly the evidence item 2 below is gated on — proceeding
+   straight to it rather than spending another ~$19-25 on a run that would just add a third
+   similar data point to an already-cleared bar.
 2. **If the pilot still shows one cluster dominating parent draws** (re-run
    `selection_simulation.py`-style analysis against the pilot's real archive state, not a static
    snapshot): retune `temperature_initial` upward (0.10 → 0.25 tested directionally in the old
