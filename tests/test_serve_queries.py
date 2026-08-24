@@ -15,7 +15,22 @@ def db_path(tmp_path):
 
     pending_id = store.insert_candidate(1, None, "hyp1", "code1", "pending", run_id="run1")
     store.insert_evaluation_event(
-        "run1", 1, pending_id, "TIC1", "easy", 0, "stage1", "exact", 1.0, 0.5
+        "run1",
+        1,
+        pending_id,
+        "TIC1",
+        "easy",
+        0,
+        "stage1",
+        "exact",
+        1.0,
+        0.5,
+        injected_rp_rs=0.02,
+        true_period_days=3.5,
+        recovered_period_days=3.5,
+        inclination_deg=87.3,
+        a_rs=12.1,
+        duration_days=0.09,
     )
 
     passed_id = store.insert_candidate(1, None, "hyp2", "code2", "pending", run_id="run1")
@@ -61,3 +76,23 @@ def test_get_new_evaluation_events_scoped_by_after_id(db_path):
     events = queries.get_new_evaluation_events(db_path, "run1", after_id=0)
     assert len(events) == 1
     assert events[0]["stage"] == "stage1"
+
+
+def test_get_new_evaluation_events_includes_orbital_fields(db_path):
+    events = queries.get_new_evaluation_events(db_path, "run1", after_id=0)
+    assert events[0]["generation"] == 1
+    assert events[0]["injected_rp_rs"] == pytest.approx(0.02)
+    assert events[0]["true_period_days"] == pytest.approx(3.5)
+    assert events[0]["inclination_deg"] == pytest.approx(87.3)
+    assert events[0]["a_rs"] == pytest.approx(12.1)
+    assert events[0]["duration_days"] == pytest.approx(0.09)
+
+
+def test_get_evaluation_events_for_candidate_includes_orbital_fields(db_path):
+    events = queries.get_new_evaluation_events(db_path, "run1", after_id=0)
+    candidate_id = events[0]["candidate_id"]
+    rows = queries.get_evaluation_events_for_candidate(db_path, candidate_id)
+    assert len(rows) == 1
+    assert rows[0]["inclination_deg"] == pytest.approx(87.3)
+    assert rows[0]["a_rs"] == pytest.approx(12.1)
+    assert rows[0]["duration_days"] == pytest.approx(0.09)

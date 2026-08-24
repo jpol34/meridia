@@ -1054,6 +1054,17 @@ def test_on_evaluation_emits_one_event_per_work_item(monkeypatch, make_synthetic
     assert stage_counts == {"stage1": 3, "stage2": 6, "stage3": 4}
     # every injected-case event under the always-correct fake sandbox recovers exactly
     assert all(e.status == "exact" for e in events if e.case != "control")
+    # injected cases carry the full orbital geometry computed alongside true_period_days;
+    # control cases (no injection -> no orbit) leave all three None, same as true_period_days
+    for e in events:
+        if e.case == "control":
+            assert e.inclination_deg is None
+            assert e.a_rs is None
+            assert e.duration_days is None
+        else:
+            assert e.inclination_deg is not None
+            assert e.a_rs is not None
+            assert e.duration_days is not None
 
 
 def test_on_evaluation_emits_crashed_status_on_crash_path(monkeypatch, make_synthetic_light_curve):

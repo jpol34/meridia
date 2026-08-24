@@ -470,6 +470,9 @@ def _evaluate_one_candidate(
             injected_rp_rs=event.injected_rp_rs,
             true_period_days=event.true_period_days,
             recovered_period_days=event.recovered_period_days,
+            inclination_deg=event.inclination_deg,
+            a_rs=event.a_rs,
+            duration_days=event.duration_days,
         )
 
     # Stage2's cheap-triage gate compares against the FIXED BLS baseline dev score, not the
@@ -655,6 +658,9 @@ def _resume_one_candidate(
             injected_rp_rs=event.injected_rp_rs,
             true_period_days=event.true_period_days,
             recovered_period_days=event.recovered_period_days,
+            inclination_deg=event.inclination_deg,
+            a_rs=event.a_rs,
+            duration_days=event.duration_days,
         )
 
     sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None

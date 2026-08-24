@@ -332,6 +332,17 @@ _MIGRATIONS = [
     "ALTER TABLE evaluation_events ADD COLUMN injected_rp_rs REAL",
     "ALTER TABLE evaluation_events ADD COLUMN true_period_days REAL",
     "ALTER TABLE evaluation_events ADD COLUMN recovered_period_days REAL",
+    # Live particle-viewer PoC: a browser-side Three.js view of an in-progress `evolve` run wants
+    # to animate the actual injected star+planet orbit for a clicked evaluation, not just its
+    # period/radius-ratio. inclination_deg/a_rs (semi-major axis) are computed by
+    # _PreparedStarCache.get_or_prepare_case_flux (funnel.py) as part of building the injected
+    # InjectionParams, but were previously discarded once the flux array was produced --
+    # duration_days is derived from them (+ rp_rs) at that same call site rather than recomputed
+    # per viewer request. NULL for pre-migration rows and for control-case rows (no injection ->
+    # no orbit), same convention as injected_rp_rs/true_period_days above.
+    "ALTER TABLE evaluation_events ADD COLUMN inclination_deg REAL",
+    "ALTER TABLE evaluation_events ADD COLUMN a_rs REAL",
+    "ALTER TABLE evaluation_events ADD COLUMN duration_days REAL",
     # Same feature: a resumed generation must not let a freshly-dispatched candidate draw the same
     # archive.sample_parents(gen, slot) slot an orphaned pending candidate (or any past crashed
     # attempt) already used -- that would silently reproduce that draw's exact parent/inspiration
@@ -894,6 +905,9 @@ class EvolutionStore:
         injected_rp_rs: float | None = None,
         true_period_days: float | None = None,
         recovered_period_days: float | None = None,
+        inclination_deg: float | None = None,
+        a_rs: float | None = None,
+        duration_days: float | None = None,
     ) -> None:
         """INSERT OR IGNORE: see the `_DEDUP_INDEX_MIGRATIONS` comment -- a second insert for the
         same (candidate_id, stage, tic_id, case_label, seed) should never happen by construction,
@@ -908,8 +922,9 @@ class EvolutionStore:
         sql = (
             "INSERT OR IGNORE INTO evaluation_events "
             "(run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score, "
-            " elapsed_seconds, created_at, injected_rp_rs, true_period_days, recovered_period_days) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " elapsed_seconds, created_at, injected_rp_rs, true_period_days, recovered_period_days, "
+            " inclination_deg, a_rs, duration_days) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         params = (
             run_id,
@@ -926,6 +941,9 @@ class EvolutionStore:
             injected_rp_rs,
             true_period_days,
             recovered_period_days,
+            inclination_deg,
+            a_rs,
+            duration_days,
         )
         with self._lock:
             if not self._execute_commit_bounded_locked(sql, params):
