@@ -22,12 +22,32 @@ from transitforge.evolution.archive import SelectionConfig, _softmax_probs, anne
 
 def load_final_archive_fitnesses(db_path: Path, run_id: str) -> np.ndarray:
     """Fitness values of every non-evicted, non-reference archive entry (active + baseline) for
-    a run -- i.e. the same pool `Archive.sampleable()` would draw from, at the final DB state."""
+    a run -- i.e. the same pool `Archive.sampleable()` would draw from, at the final DB state.
+
+    Archive entries are scoped by `f"{manifest_hash}:{funnel_config_hash}"`
+    (evolution/archive.py), NOT by run_id -- `seed_baseline` inserts the baseline once per scope
+    under a synthetic run_id ('reference-benchmark' in production), and a resumed run's active
+    clusters keep whichever run_id first inserted their representative, never a later resuming
+    run's run_id. Filtering by run_id directly would silently miss the baseline and undercount
+    the archive down to only clusters `run_id` happened to originate -- the same bug caught and
+    fixed in pilot_criteria.py's report (see its `_scope_key_for_run` docstring). Resolve the
+    run's scope from `runs` first, exactly as that fix does."""
     conn = _connect(db_path)
     try:
+        run_row = conn.execute(
+            "SELECT manifest_hash, funnel_config_hash FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if (
+            run_row is None
+            or run_row["manifest_hash"] is None
+            or run_row["funnel_config_hash"] is None
+        ):
+            return np.array([], dtype=float)
+        scope_key = f"{run_row['manifest_hash']}:{run_row['funnel_config_hash']}"
         rows = conn.execute(
-            "SELECT fitness FROM archive WHERE run_id = ? AND status IN ('active', 'baseline')",
-            (run_id,),
+            "SELECT fitness FROM archive "
+            "WHERE scope_key = ? AND status IN ('active', 'baseline') AND evicted_at IS NULL",
+            (scope_key,),
         ).fetchall()
         return np.array([r["fitness"] for r in rows], dtype=float)
     finally:
