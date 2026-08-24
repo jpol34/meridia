@@ -1325,3 +1325,34 @@ candidate was lost, no LLM spend was wasted with zero benchmark value. This is n
 already-twice-raised threshold, not evidence the cap is actually too low. `llm_max_output_tokens`
 left at 20000; no code or config change. Revisit only if a future run shows a truncated candidate
 actually failing to recover via repair, not just brushing the flag.
+
+## 2026-08-24 — Dataset expanded ~100 -> ~150 stars (ROADMAP.md item 7, modest step)
+
+Queried the NASA Exoplanet Archive TAP sync API (`pscomppars` table, distinct
+`tic_id`/`hostname`/`disc_year` where `disc_facility like '%TESS%' and disc_year <= 2022`, sorted
+`disc_year asc, hostname asc`), same query pattern as the 24->50 and 50->100 expansions but
+extending the cutoff by one year (<= 2021 -> <= 2022). Returned 225 candidates; 119 not already in
+the existing 100-star `configs/smoke_dataset.yaml`.
+
+**Deliberate departure from the prior two expansions:** those let every new star's split fall
+wherever `assign_split(tic_id, seed=42)` (a pure hash of seed+tic_id) put it, growing HOLDOUT
+proportionally each time (7 -> 16 -> 31). This expansion instead computed each of the 119
+candidates' split locally *before* appending, and kept only the DEV/VALIDATION hits, taking the
+first 50 in earliest-discovery order -- 31 dev, 19 validation, 0 holdout. This was required by
+`docs/ROADMAP.md` item 7's own explicit constraint: "HOLDOUT is explicitly out of scope for any of
+these -- only DEV/VALIDATION would grow," since the 31-star HOLDOUT split is sealed per
+`docs/ENDPOINT.md` and this is only a search-time DEV/VALIDATION resolution improvement, not a
+reason to touch the sealed comparison set.
+
+Ran `prepare-data` against the expanded 150-star config: 150 ok, 0 failed (all 50 new stars had a
+usable SPOC light curve, confirming the "confirmed discovery -> usable early-sector light curve"
+assumption held through disc_year 2022). Verified split stability by diffing the new
+`.cache/transitforge/datasets/smoke.json` manifest against a pre-expansion snapshot: all 100
+original TIC IDs kept byte-identical split assignments (0 mismatches); all 50 new stars landed
+dev/validation as intended (0 in holdout). Final composition: 73 dev / 46 validation / 31 holdout
+(was 42/27/31) -- HOLDOUT count is unchanged.
+
+This is sourcing/caching only -- no `configs/budgets.yaml` change, no `evolve` run on the expanded
+dataset. Whether/when to actually run a search on the larger DEV+VALIDATION pool (73+46=119 stars,
+up from 69) remains a separate, later decision, since per-candidate evaluation time scales with
+that count and `max_candidate_runtime_seconds` was already raised 3x on the smaller set.

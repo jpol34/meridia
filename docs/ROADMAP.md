@@ -185,6 +185,20 @@ TLS-like detector already exists and is already computed.
    adding stars; (iii) accept the current ceiling and rent burst compute for one larger validation
    run. HOLDOUT (31 stars, sealed per `docs/ENDPOINT.md`) is explicitly out of scope for any of
    these — only DEV/VALIDATION would grow.
+
+   **DONE (modest step) — 2026-08-24.** Executed option (i). Queried the NASA Exoplanet Archive
+   TAP for TESS-confirmed hosts (`disc_year <= 2022`, extending the prior `<= 2021` cutoff),
+   deduplicated against the existing 100, and — unlike the two prior expansions — filtered
+   candidates by their *computed* split before appending, keeping only DEV/VALIDATION hits (see
+   `/plan-review`, which caught that the original approach would have let HOLDOUT grow
+   proportionally, contradicting this item's own "only DEV/VALIDATION would grow" line above).
+   Took the first 50 non-holdout candidates in earliest-discovery order (31 dev, 19 validation).
+   `prepare-data` succeeded on all 150 stars (0 failures); split-stability check confirmed all 100
+   original TIC IDs kept byte-identical splits and 0 new stars landed in holdout. New composition:
+   150 total (73 DEV / 46 VALIDATION / 31 HOLDOUT — holdout unchanged). Full details in
+   `RESEARCH_LOG.md`'s 2026-08-24 entry. This is sourcing/caching only — no `evolve` run on the
+   expanded set, no `configs/budgets.yaml` change; options (ii)/(iii) and the actual go/no-go on
+   running a search here remain separate, later decisions.
 8. **Grazing-transit difficulty tier (b > 0.8)** — untested failure mode, real rework of
    `injection/sampling.py`'s rejection-sampling logic needed. Lower urgency than 1-6; a dataset-
    design improvement, not a selection-pressure one.

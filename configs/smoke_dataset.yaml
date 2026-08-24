@@ -1,9 +1,9 @@
 name: smoke
 description: >
-  ~100-star curated smoke dataset for development, CI-like smoke testing, and cheap candidate
+  ~150-star curated smoke dataset for development, CI-like smoke testing, and cheap candidate
   elimination. Static list, not a dynamic MAST query, for full reproducibility. Stars are
   confirmed TESS-discovered planet hosts (NASA Exoplanet Archive, disc_facility ~ TESS,
-  disc_year <= 2021), chosen because a confirmed discovery implies a usable SPOC light curve
+  disc_year <= 2022), chosen because a confirmed discovery implies a usable SPOC light curve
   exists in an early sector. `sector: null` lets download_light_curve auto-resolve the first
   available SPOC sector; only Pi Mensae (used in the Milestone 1 demo) has a pinned sector.
   Expanded from the original 24 (disc_year < 2020) to ~50 (disc_year <= 2020) after Milestone 3's
@@ -19,7 +19,18 @@ description: >
   tic_id/hostname/disc_year where disc_facility like '%TESS%'), deduplicated against the existing
   50, taking the earliest-discovered (all of disc_year=2020, then disc_year=2021 sorted by
   hostname) to reach exactly 50 new stars -- same "earlier discovery -> more likely to have a
-  reliable early-sector SPOC light curve" rationale as the original selection.
+  reliable early-sector SPOC light curve" rationale as the original selection. Expanded a third
+  time from ~100 to ~150 (ROADMAP.md item 7's "modest step" option, disc_year <= 2021 -> <= 2022)
+  after the post-retune pilot ruled out over-exploitation as the plateau's cause without ever
+  testing item 3's structural-diversity mechanisms -- dataset exhaustion became the
+  better-supported (not confirmed) hypothesis. UNLIKE the two prior expansions, this one
+  deliberately filters candidates by their computed split (`assign_split(tic_id, seed=42)`) and
+  keeps ONLY dev/validation hits, discarding any that would land in holdout -- per ROADMAP.md's
+  explicit "HOLDOUT is out of scope for this scale-up, only DEV/VALIDATION grow" constraint. The
+  existing 100 stars keep their exact split assignment (pure hash of (seed, tic_id), unaffected by
+  this filtering, which only applies to which NEW candidates get added); of 119 new TESS-confirmed
+  hosts (disc_year 2021-2022, deduplicated against the existing 100), the first 50 whose computed
+  split was dev or validation were taken (31 dev, 19 validation, 0 holdout) -- holdout stayed at 31.
 
 stars:
   - tic_id: "261136679"   # HD 39091 / Pi Mensae -- Milestone 1 demo star
@@ -221,4 +232,104 @@ stars:
   - tic_id: "258514800"    # TOI-1444
     sector: null
   - tic_id: "409794137"    # TOI-1478
+    sector: null
+  - tic_id: "139375960"   # TOI-1601
+    sector: null
+  - tic_id: "201186294"   # TOI-1634
+    sector: null
+  - tic_id: "28900646"   # TOI-1685
+    sector: null
+  - tic_id: "233602827"   # TOI-1749
+    sector: null
+  - tic_id: "4897275"   # TOI-1774
+    sector: null
+  - tic_id: "251848941"   # TOI-178
+    sector: null
+  - tic_id: "172518755"   # TOI-1789
+    sector: null
+  - tic_id: "404505029"   # TOI-1842
+    sector: null
+  - tic_id: "350618622"   # TOI-201
+    sector: null
+  - tic_id: "27491137"   # TOI-2076
+    sector: null
+  - tic_id: "392476080"   # TOI-2109
+    sector: null
+  - tic_id: "358107516"   # TOI-2202
+    sector: null
+  - tic_id: "198485881"   # TOI-2257
+    sector: null
+  - tic_id: "329148988"   # TOI-2285
+    sector: null
+  - tic_id: "224225541"   # TOI-251
+    sector: null
+  - tic_id: "200723869"   # TOI-257
+    sector: null
+  - tic_id: "63898957"   # TOI-261
+    sector: null
+  - tic_id: "220479565"   # TOI-269
+    sector: null
+  - tic_id: "464300749"   # TOI-3362
+    sector: null
+  - tic_id: "33692729"   # TOI-469
+    sector: null
+  - tic_id: "218795833"   # TOI-519
+    sector: null
+  - tic_id: "387690507"   # TOI-530
+    sector: null
+  - tic_id: "144700903"   # TOI-532
+    sector: null
+  - tic_id: "207110080"   # TOI-558
+    sector: null
+  - tic_id: "209459275"   # TOI-559
+    sector: null
+  - tic_id: "281408474"   # TOI-628
+    sector: null
+  - tic_id: "147977348"   # TOI-640
+    sector: null
+  - tic_id: "158588995"   # TOI-674
+    sector: null
+  - tic_id: "429304876"   # TOI-682
+    sector: null
+  - tic_id: "440887364"   # TOI-836
+    sector: null
+  - tic_id: "360630575"   # HD 109833
+    sector: null
+  - tic_id: "333657795"   # HD 20329
+    sector: null
+  - tic_id: "100990000"   # HD 22946
+    sector: null
+  - tic_id: "307809773"   # HD 260655
+    sector: null
+  - tic_id: "29781292"   # HD 28109
+    sector: null
+  - tic_id: "300038935"   # HD 56414
+    sector: null
+  - tic_id: "368435330"   # HD 93963 A
+    sector: null
+  - tic_id: "464646604"   # HIP 94235
+    sector: null
+  - tic_id: "257527578"   # NGTS-20
+    sector: null
+  - tic_id: "79748331"   # TOI-1064
+    sector: null
+  - tic_id: "394561119"   # TOI-1107
+    sector: null
+  - tic_id: "229510866"   # TOI-1181
+    sector: null
+  - tic_id: "360156606"   # TOI-1227
+    sector: null
+  - tic_id: "142394656"   # TOI-1268
+    sector: null
+  - tic_id: "417948359"   # TOI-1272
+    sector: null
+  - tic_id: "365733349"   # TOI-1288
+    sector: null
+  - tic_id: "333473672"   # TOI-1422
+    sector: null
+  - tic_id: "235683377"   # TOI-1442
+    sector: null
+  - tic_id: "420112589"   # TOI-1452
+    sector: null
+  - tic_id: "243185500"   # TOI-1468
     sector: null
