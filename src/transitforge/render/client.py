@@ -31,8 +31,15 @@ class ShimrynClient:
         out_path: Path,
         poll_interval: float = 1.0,
         timeout: float = 120.0,
+        post_timeout: float = 120.0,
     ) -> Path:
-        response = self._client.post("/v1/scenes", json=scene)
+        # The client's default 30s timeout (set in __init__) is fine for the small
+        # status-poll/download requests below, but a scene with a large per-frame
+        # point cloud (ParticleSystemPrimitive.position_frames -- e.g. an organic-style
+        # render) can be several MB of JSON, and 30s isn't enough headroom for the
+        # upload + server-side Pydantic parse. Override per-request rather than raising
+        # the client's default, so polling/download keep their tighter timeout.
+        response = self._client.post("/v1/scenes", json=scene, timeout=post_timeout)
         if response.status_code != 202:
             raise ShimrynRenderError(
                 f"Shimryn rejected the scene (status {response.status_code}): {response.text}"

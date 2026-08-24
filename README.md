@@ -16,7 +16,7 @@ making the AI look good. See the original project spec for the full design (stag
 benchmarking, sealed holdout evaluation, budget controls, sandboxed candidate execution, cost
 accounting) — most of that is **not yet built**; see Limitations below.
 
-## Current status: Milestones 1-4
+## Current status: Milestones 1-4, plus a post-M4 archive-selection redesign
 
 This repository implements the first four milestones: a `transitforge demo` command proving the
 scientific harness works end-to-end on real data (Milestone 1); `transitforge prepare-data` (a
@@ -28,9 +28,50 @@ sandbox, benchmarks them through a staged funnel, and selects each generation's 
 (Milestone 3); and a Streamlit/Altair evolution dashboard plus expanded SQLite schema
 (runs/generations/promotion_attempts tables, `false_positive_rate` and `bootstrap_recall_ci`
 metrics) and Docker packaging (Milestone 4). It does **not** yet include the full spec SQLite
-entity list (datasets/stars/injections beyond the existing JSON manifest), the ~200-500 star
-"default" dataset, or FPR-*gated* promotion (FPR is currently display-only in the dashboard, not
-wired into the promotion decision) — see Limitations below.
+entity list (datasets/stars/injections beyond the existing JSON manifest) or the ~200-500 star
+"default" dataset — see Limitations below.
+
+Since Milestone 4, `evolve`'s selection methodology was substantially redesigned and is no longer
+accurately described by "Milestone 3" above:
+
+- **Archive-driven selection** (`evolution/archive.py`, `evolution/fitness.py`): every
+  stage3-passing candidate joins a behavioral-signature-clustered archive (FunSearch-style — a
+  hex signature over thresholded per-star recovery, seeded with the BLS baseline), and each
+  generation's population slots draw their `(parent, inspiration)` pair from cluster
+  representatives by `softmax(F/T)`, before the concurrent fan-out. The primary fitness is now
+  **F(q)**, threshold-matched recall at a fixed false-positive rate (`evolution/fitness.py`) —
+  not the older unthresholded `recall_score`, which is still recorded for continuity/diagnostics
+  but no longer drives selection. Champion promotion is decoupled from archive admission: every
+  stage3-passing challenger with F above the champion's gets a paired star-level bootstrap
+  p-value, Holm-corrected across the family at alpha=0.10, and the highest-F rejector is
+  promoted (replacing the earlier uncorrected argmax gate).
+- **A hand-written TLS-like reference detector** (`transitforge benchmark-reference`) runs under
+  the exact stage3 protocol and is inserted into the archive as a quarantined positive control
+  (`status='reference'` — displayed on the dashboard, never sampled as a parent, never shown to
+  the LLM; see `docs/ENDPOINT.md`), giving the archive a real second reference point beyond BLS.
+- **`transitforge replay`** re-scores every stored stage3 candidate under F(q) with zero LLM
+  calls, purely from `evolve.db` — running it twice must produce byte-identical output (the
+  project's determinism check). **`transitforge replay-candidate`** re-runs one stored
+  candidate's exact source through the funnel against a different dataset/sample size, as a
+  stress test for whether its measured margin holds up.
+- **Per-evaluation idempotent resume**: `evolve --resume` recovers at the level of individual
+  stage3 evaluations (star/case/seed), not whole candidates — a crash or Ctrl-C loses at most the
+  in-flight evaluation, never previously-completed work, and `watch` reports a `running/queued`
+  breakdown for the resulting backlog.
+- **Persistent per-candidate sandbox worker pools** (`sandbox/pool.py`) replaced the original
+  one-shot-sandbox-per-evaluation model — one long-lived, work-stealing worker pool per candidate
+  instead of a fresh subprocess per star/case/seed. Measured **6.9x** throughput improvement in a
+  controlled before/after benchmark (see Current results below), with a real graceful-shutdown
+  path (Ctrl-C / SIGINT kills every sandbox worker via a shared PID registry, gated against the
+  pool's own self-healing respawn).
+- Several concurrency-safety fixes landed alongside the above: sandbox workers are pinned
+  single-threaded (BLAS/OpenMP capped to 1) and run at below-normal OS priority so a live run
+  doesn't make the dev machine unusable; `EvolutionStore` self-heals a bloated/uncheckpointed
+  SQLite WAL on startup (hard kills during development had no chance to checkpoint on exit);
+  per-star download locking is now per-key instead of one global lock.
+
+None of this changes the FPR-gating status noted below (still display-only, not wired into
+promotion) or the dataset-scale limitation.
 
 What `transitforge demo` does:
 
@@ -450,6 +491,27 @@ module + hypothesis (causing an entire generation to fail parsing — raised to 
 runs). A third, non-security false positive (`.__class__` access) was also found and fixed.
 
 See `RESEARCH_LOG.md` for the full entries and any anomalies observed.
+
+**Post-M4, archive-driven selection** — the Milestone 3 numbers above predate the archive
+redesign and the two real bugs it shipped with; they're superseded, not current evidence. The
+most recent full live run (`evolve --resume`, run `7341a59e758b4522878fcc80cf9b0a9d`, 9
+generations cumulative, persistent-worker-pool code) held one champion — **candidate 52**
+(legacy `recall_score`=0.546) — from generation 4 through generation 9, with no challenger's F(q)
+clearing the Holm-corrected significance bar (closest: candidate 94, +0.0139 over the champion,
+p=0.255 — not promoted). 20 new candidates were evaluated across generations 5-9 with zero
+crashes, each joining the archive as its own behavioral cluster (archive grew from 13 to 29
+clusters). Total cost for the full 9-generation run: **$21.23, 170 LLM calls** (well under the
+$25 budget). This is a real, clean end-to-end run of the current architecture, but a long
+single-champion plateau on a 24-star smoke dataset is itself inconclusive — see "Next
+experiments" below for the open question it raises (archive/selection under-exploring vs. the
+dataset being exhausted of easy wins).
+
+A controlled before/after **throughput benchmark** (`scripts/benchmark_eval_throughput.py`,
+network-free/LLM-free, fixed `cheap` candidate source, identical params on both sides) isolated
+the persistent-worker-pool change's effect: pre-pool commit `f9da060` vs. current master, same
+smoke dataset — **7.88 → 54.24 evals/sec (6.9x)**, wall time 342.6s → 49.8s, zero crashes/
+timeouts either side, recall-by-case byte-identical between the two runs (confirming the change
+moved timing only, never correctness).
 
 ## Limitations
 
