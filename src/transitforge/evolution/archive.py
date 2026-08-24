@@ -66,6 +66,17 @@ class SelectionConfig(BaseModel):
     # observed noise while still catching a genuine double-digit-point regression. Revisit this
     # default once a gate has actually fired against a real promotion event, not just the
     # candidate/champion comparisons sampled so far (7 rows, zero promotions, across both runs).
+    # Update 2026-08-24 (run e16f168e5f5940d38a4d015b77df9e61): the trigger above has been met --
+    # the gate fired against 2 independent lineages (candidates 172, 174) plus repeat re-firings
+    # on 172's own lineage (176, 177, 180, 186 -- see ArchiveEntry.fpr_gated, added the same day,
+    # for why that lineage kept getting resampled). Every firing was a blowout (+13 to +28 points,
+    # several landing at exactly 100% FPR from a floor-collapse bug in the candidate's own
+    # scoring, not a close call), and every non-firing FPR delta in this run was an improvement --
+    # no row anywhere near the 0.05 boundary has occurred. That means there's no data supporting a
+    # DIFFERENT number, only confirmation that 0.05 correctly separates "real regression" from
+    # "noise" in every case observed so far. Left unchanged. Re-evaluate only once a
+    # promotion-eligible candidate's FPR regression actually lands close to this boundary
+    # (roughly 0.02-0.15 past champion), where the exact value would matter.
     fpr_regression_tolerance: float = 0.05
 
 
@@ -116,6 +127,15 @@ class ArchiveEntry:
     status: str
     hypothesis: str | None = None
     source_code: str | None = None
+    # FPR-gate status at insertion time (loop.py, PR "tag FPR-gated archive entries"): only ever
+    # computed for challengers (fitness > champion at insertion) -- None for the baseline, for
+    # reference entries, and for legacy rows predating this feature. A point-in-time snapshot
+    # against whichever champion was current at insertion, same convention as
+    # promotion_attempts.fpr_regression_flagged -- it can go stale if the champion later changes,
+    # that's expected and consistent, not a bug to fix here.
+    fpr: float | None = None
+    fpr_gated_vs_champion_fpr: float | None = None
+    fpr_gated: bool | None = None
 
     @property
     def is_baseline(self) -> bool:
@@ -198,6 +218,9 @@ class Archive:
         generation: int,
         run_id: str,
         status: str = ACTIVE_STATUS,
+        fpr: float | None = None,
+        fpr_gated_vs_champion_fpr: float | None = None,
+        fpr_gated: bool | None = None,
     ) -> str:
         """Admission per the plan's rules. Returns one of:
         - "new_cluster": behaviorally novel, inserted (evicting the worst cluster if over
@@ -212,7 +235,14 @@ class Archive:
         status=REFERENCE_STATUS always creates its own row (never merges into a cluster), and
         the dedup lookup below ignores reference entries -- otherwise a candidate that evolves
         the reference's exact behavior would be swallowed as a "member" of an unsampleable
-        cluster and permanently suppressed."""
+        cluster and permanently suppressed.
+
+        `fpr`/`fpr_gated_vs_champion_fpr`/`fpr_gated`: only meaningful for a challenger (this
+        candidate's fitness > the champion's at insertion time) -- callers that haven't computed
+        an FPR-gate outcome for this candidate (e.g. `run_reference_benchmark`'s REFERENCE_STATUS
+        insert, or a non-challenger replace) must leave these at their None default so an existing
+        entry's fpr_gated flag is never silently cleared -- see `update_archive_representative`'s
+        docstring."""
         if scored.signature is None or scored.fitness is None:
             raise ValueError("cannot archive an unscored candidate")
 
@@ -233,12 +263,21 @@ class Archive:
             # entries likewise keep their own representative.
             if existing.status == ACTIVE_STATUS and 0 < len(source_code) < existing.source_len:
                 self.store.update_archive_representative(
-                    existing.archive_id, candidate_id, len(source_code)
+                    existing.archive_id,
+                    candidate_id,
+                    len(source_code),
+                    fpr=fpr,
+                    fpr_gated_vs_champion_fpr=fpr_gated_vs_champion_fpr,
+                    fpr_gated=fpr_gated,
                 )
                 existing.candidate_id = candidate_id
                 existing.source_len = len(source_code)
                 existing.hypothesis = hypothesis
                 existing.source_code = source_code
+                if fpr_gated is not None:
+                    existing.fpr = fpr
+                    existing.fpr_gated_vs_champion_fpr = fpr_gated_vs_champion_fpr
+                    existing.fpr_gated = fpr_gated
                 return "replaced_representative"
             return "cluster_member"
 
@@ -255,6 +294,9 @@ class Archive:
             status=status,
             generation=generation,
             run_id=run_id,
+            fpr=fpr,
+            fpr_gated_vs_champion_fpr=fpr_gated_vs_champion_fpr,
+            fpr_gated=fpr_gated,
         )
         self.entries.append(
             ArchiveEntry(
@@ -269,6 +311,9 @@ class Archive:
                 status,
                 hypothesis,
                 source_code,
+                fpr,
+                fpr_gated_vs_champion_fpr,
+                fpr_gated,
             )
         )
         self._evict_if_over_capacity()
@@ -299,7 +344,16 @@ class Archive:
         """Cluster representatives eligible as parents: active + baseline, never reference
         entries (a reference detector like the hand-written TLS-like control must not leak the
         known answer into prompts). Sorted by (fitness desc, signature) for a deterministic
-        iteration order independent of insertion history."""
+        iteration order independent of insertion history.
+
+        Deliberately does NOT exclude or downweight `fpr_gated` entries -- verified live
+        (2026-08-24) that FPR is a genuinely separate axis from F(q): a gated candidate can still
+        represent a real, valuable structural idea worth recombining, and excluding it risks
+        losing the only path to a future candidate that keeps the good idea and fixes the FPR
+        regression. The actual cost (wasted LLM calls re-deriving an already-known-bad trick) is
+        addressed instead by surfacing the gate outcome in the prompt when such an entry IS
+        sampled (see llm/prompts.py::build_program_block's fpr_gate_note param) -- do not "fix"
+        this into silent exclusion without re-deriving why that tradeoff was rejected."""
         pool = [e for e in self.entries if e.status in (ACTIVE_STATUS, BASELINE_STATUS)]
         return sorted(pool, key=lambda e: (-e.fitness, e.signature))
 

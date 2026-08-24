@@ -356,6 +356,20 @@ _MIGRATIONS = [
     # (forward-only, matches this file's established convention for new fields).
     "ALTER TABLE llm_calls ADD COLUMN cache_creation_input_tokens INTEGER",
     "ALTER TABLE llm_calls ADD COLUMN cache_read_input_tokens INTEGER",
+    # A live run (2026-08-24) showed FPR-gated candidates (promotion_attempts.fpr_regression_flagged
+    # -- see that column's own comment) still get archived as normal sampleable cluster
+    # representatives, since archive insertion happens before the FPR gate runs each generation.
+    # One gated candidate got resampled as parent/inspiration 3 times across 3 generations,
+    # re-deriving the same already-known-bad scoring trick each time. These columns let archive.py
+    # tag a challenger entry with its own FPR-gate outcome (computed the same way
+    # promotion_attempts' columns are, against the champion at insertion time) so loop.py/prompts.py
+    # can surface a warning when such an entry is sampled -- entries stay fully sampleable
+    # (unchanged softmax weight; see archive.py::Archive.sampleable's docstring for why exclusion
+    # was deliberately rejected), this is an annotation, not a selection-pressure change. NULL for
+    # non-challenger entries (never gate-eligible) and all legacy rows predating this column.
+    "ALTER TABLE archive ADD COLUMN fpr REAL",
+    "ALTER TABLE archive ADD COLUMN fpr_gated_vs_champion_fpr REAL",
+    "ALTER TABLE archive ADD COLUMN fpr_gated INTEGER",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -1057,12 +1071,16 @@ class EvolutionStore:
         status: str,
         generation: int | None,
         run_id: str | None,
+        fpr: float | None = None,
+        fpr_gated_vs_champion_fpr: float | None = None,
+        fpr_gated: bool | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO archive (scope_key, cluster_signature, candidate_id, fitness, q, threshold, "
-                " recall_weak, recall_moderate, source_len, status, inserted_generation, run_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " recall_weak, recall_moderate, source_len, status, inserted_generation, run_id, created_at, "
+                " fpr, fpr_gated_vs_champion_fpr, fpr_gated) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     scope_key,
                     cluster_signature,
@@ -1077,21 +1095,49 @@ class EvolutionStore:
                     generation,
                     run_id,
                     datetime.now().isoformat(),
+                    fpr,
+                    fpr_gated_vs_champion_fpr,
+                    None if fpr_gated is None else int(fpr_gated),
                 ),
             )
             self._conn.commit()
             return int(cur.lastrowid)
 
     def update_archive_representative(
-        self, archive_id: int, candidate_id: int, source_len: int
+        self,
+        archive_id: int,
+        candidate_id: int,
+        source_len: int,
+        fpr: float | None = None,
+        fpr_gated_vs_champion_fpr: float | None = None,
+        fpr_gated: bool | None = None,
     ) -> None:
         """Same behavior, shorter program -- fitness/signature are identical by construction, so
-        only the representative pointer and its length change."""
+        only the representative pointer and its length change. `fpr`/`fpr_gated_vs_champion_fpr`/
+        `fpr_gated` default to None, meaning "leave the existing entry's FPR-gate fields alone" --
+        the replacing candidate isn't necessarily a challenger (its own FPR-gate status may never
+        have been computed), and a non-challenger replace must NOT silently clear a previously-set
+        fpr_gated=True flag. Pass explicit values only when the caller actually computed them for
+        THIS candidate."""
         with self._lock:
-            self._conn.execute(
-                "UPDATE archive SET candidate_id = ?, source_len = ? WHERE id = ?",
-                (candidate_id, source_len, archive_id),
-            )
+            if fpr_gated is None and fpr is None and fpr_gated_vs_champion_fpr is None:
+                self._conn.execute(
+                    "UPDATE archive SET candidate_id = ?, source_len = ? WHERE id = ?",
+                    (candidate_id, source_len, archive_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE archive SET candidate_id = ?, source_len = ?, fpr = ?, "
+                    "fpr_gated_vs_champion_fpr = ?, fpr_gated = ? WHERE id = ?",
+                    (
+                        candidate_id,
+                        source_len,
+                        fpr,
+                        fpr_gated_vs_champion_fpr,
+                        None if fpr_gated is None else int(fpr_gated),
+                        archive_id,
+                    ),
+                )
             self._conn.commit()
 
     def evict_archive_entry(self, archive_id: int) -> None:
@@ -1109,13 +1155,19 @@ class EvolutionStore:
             rows = self._conn.execute(
                 "SELECT a.id AS archive_id, a.cluster_signature AS signature, a.candidate_id, "
                 "       a.fitness, a.threshold, a.recall_weak, a.recall_moderate, a.source_len, "
-                "       a.status, c.hypothesis, c.source_code "
+                "       a.status, c.hypothesis, c.source_code, "
+                "       a.fpr, a.fpr_gated_vs_champion_fpr, a.fpr_gated "
                 "FROM archive a LEFT JOIN candidates c ON c.id = a.candidate_id "
                 "WHERE a.scope_key = ? AND a.status != 'evicted' "
                 "ORDER BY a.id ASC",
                 (scope_key,),
             ).fetchall()
-            return [dict(row) for row in rows]
+            results = []
+            for row in rows:
+                d = dict(row)
+                d["fpr_gated"] = None if d["fpr_gated"] is None else bool(d["fpr_gated"])
+                results.append(d)
+            return results
 
     def insert_parent_sample(
         self,
