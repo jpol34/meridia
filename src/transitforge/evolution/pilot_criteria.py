@@ -37,11 +37,28 @@ class PilotCriteriaReport:
     notes: list[str] = field(default_factory=list)
 
 
-def _archive_rows(conn, run_id: str) -> list:
+def _scope_key_for_run(conn, run_id: str) -> str | None:
+    """Archive entries are scoped by `f"{manifest_hash}:{funnel_config_hash}"`
+    (evolution/archive.py), NOT by run_id: `seed_baseline` inserts the baseline once per scope
+    under a synthetic run_id ('reference-benchmark'), and a resumed run's active clusters keep
+    whichever run_id first inserted their representative -- they are never re-tagged with a later
+    resuming run's run_id. Filtering the archive by run_id therefore silently misses the shared
+    baseline and undercounts the archive down to only clusters this run happened to originate,
+    not the full pool its own parent-sampling actually drew from. Look up the run's scope from
+    `runs` instead, matching how Archive/replay.py already scope everything else."""
+    row = conn.execute(
+        "SELECT manifest_hash, funnel_config_hash FROM runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if row is None or row["manifest_hash"] is None or row["funnel_config_hash"] is None:
+        return None
+    return f"{row['manifest_hash']}:{row['funnel_config_hash']}"
+
+
+def _archive_rows(conn, scope_key: str) -> list:
     return conn.execute(
         "SELECT cluster_signature, fitness, status FROM archive "
-        "WHERE run_id = ? AND evicted_at IS NULL",
-        (run_id,),
+        "WHERE scope_key = ? AND evicted_at IS NULL",
+        (scope_key,),
     ).fetchall()
 
 
@@ -86,7 +103,8 @@ def build_pilot_criteria_report(
 ) -> PilotCriteriaReport:
     conn = _connect(db_path)
     try:
-        rows = _archive_rows(conn, run_id)
+        scope_key = _scope_key_for_run(conn, run_id)
+        rows = _archive_rows(conn, scope_key) if scope_key is not None else []
         total_cost_usd = _total_cost_usd(conn, run_id)
     finally:
         conn.close()
@@ -99,10 +117,14 @@ def build_pilot_criteria_report(
     best_active_fitness = max(active_fitnesses) if active_fitnesses else None
 
     notes = []
+    if scope_key is None:
+        notes.append(
+            "run has no manifest_hash/funnel_config_hash -- cannot resolve its archive scope"
+        )
     if baseline_fitness is None:
-        notes.append("no baseline archive entry found for this run_id")
+        notes.append("no baseline archive entry found for this run's scope")
     if not active_fitnesses:
-        notes.append("no active archive entries found for this run_id")
+        notes.append("no active archive entries found for this run's scope")
 
     n_active_clusters = len(active_signatures)
     clusters_pass = n_active_clusters >= MIN_ACTIVE_CLUSTERS_BEYOND_BASELINE
