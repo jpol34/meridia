@@ -741,6 +741,13 @@ def analyze_run(
     json_path: Path | None = typer.Option(
         None, "--json", help="Also write the report as JSON to this path"
     ),
+    pilot_criteria: bool = typer.Option(
+        False,
+        "--pilot-criteria",
+        help="Also print docs/ROADMAP.md item 1's pass/fail report: >=3 behavioral clusters "
+        "beyond baseline, best active F(q) > baseline F(q), zero determinism violations, cost "
+        "within max_external_spend_usd",
+    ),
 ) -> None:
     """Deterministic run-health report: cost/call totals, LLM output-truncation rate, prompt-
     cache hit rate, anomalous-NULL-status count, duplicate-evaluation-event sanity check, archive
@@ -780,6 +787,20 @@ def analyze_run(
 
         json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(asdict(report), indent=2, default=str))
+
+    if pilot_criteria:
+        from transitforge.evolution.pilot_criteria import (
+            build_pilot_criteria_report,
+            format_pilot_criteria_report,
+        )
+
+        criteria_report = build_pilot_criteria_report(
+            db_path, resolved_run_id, budgets.max_external_spend_usd
+        )
+        typer.echo("")
+        typer.echo(format_pilot_criteria_report(criteria_report))
+        if not criteria_report.overall_pass:
+            raise typer.Exit(code=1)
 
 
 @app.command(name="watch")
