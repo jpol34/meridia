@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -11,6 +14,8 @@ from transitforge.evolution.selection_simulation import (
     top_n_share,
 )
 from transitforge.evolution.store import EvolutionStore
+
+FIXTURE_PATH = Path(__file__).parent / "fixtures" / "pilot_archive_fitnesses.json"
 
 
 def test_top_n_share():
@@ -65,22 +70,52 @@ def test_simulate_configs_flatter_config_reduces_concentration():
     assert current.gini > flat.gini
 
 
+def test_retuned_temperature_reduces_concentration_over_real_pilot_archive():
+    """Justifies configs/selection.yaml's 2026-08-24 temperature_initial 0.10 -> 0.25 change
+    (temperature_min 0.02 -> 0.05) against the real archive fitness spread from a post-redesign
+    pilot run (a720b8a72b624ef08f552d2aad7f1b92, 32 entries incl. baseline -- see the fixture and
+    configs/selection.yaml's own comment for full provenance), not a synthetic spread."""
+    fitnesses = np.array(json.loads(FIXTURE_PATH.read_text()))
+    assert len(fitnesses) == 32
+
+    old = SelectionConfig(temperature_initial=0.10, temperature_min=0.02, anneal_generations=12)
+    new = SelectionConfig(temperature_initial=0.25, temperature_min=0.05, anneal_generations=12)
+
+    for generation in (1, 6, 12):
+        old_result, new_result = simulate_configs(
+            fitnesses, [("old", old), ("new", new)], generation=generation
+        )
+        assert new_result.top2_share < old_result.top2_share
+        assert new_result.gini < old_result.gini
+
+
 def test_load_final_archive_fitnesses_excludes_reference_and_evicted(tmp_path):
     db_path = tmp_path / "evolve.db"
     store = EvolutionStore(db_path)
     store.init_schema()
+    store.insert_run(
+        "run1",
+        "2026-08-23T00:00:00",
+        8,
+        4,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh1",
+        funnel_config_hash="fh1",
+    )
 
     store.insert_archive_entry(
-        "scope1", "sig-active", 1, 0.5, 0.1, None, None, None, 10, "active", 1, "run1"
+        "mh1:fh1", "sig-active", 1, 0.5, 0.1, None, None, None, 10, "active", 1, "run1"
     )
     store.insert_archive_entry(
-        "scope1", "sig-baseline", None, 0.3, 0.1, None, None, None, 10, "baseline", 0, "run1"
+        "mh1:fh1", "sig-baseline", None, 0.3, 0.1, None, None, None, 10, "baseline", 0, "run1"
     )
     store.insert_archive_entry(
-        "scope1", "sig-reference", None, 0.9, 0.1, None, None, None, 10, "reference", 1, "run1"
+        "mh1:fh1", "sig-reference", None, 0.9, 0.1, None, None, None, 10, "reference", 1, "run1"
     )
     evicted_id = store.insert_archive_entry(
-        "scope1", "sig-evicted", 2, 0.1, 0.1, None, None, None, 10, "active", 1, "run1"
+        "mh1:fh1", "sig-evicted", 2, 0.1, 0.1, None, None, None, 10, "active", 1, "run1"
     )
     store.evict_archive_entry(evicted_id)
 
@@ -88,3 +123,59 @@ def test_load_final_archive_fitnesses_excludes_reference_and_evicted(tmp_path):
     store.close()
 
     assert sorted(fitnesses.tolist()) == pytest.approx([0.3, 0.5])
+
+
+def test_load_final_archive_fitnesses_scoped_by_manifest_not_run_id(tmp_path):
+    """Regression test: entries inserted under a DIFFERENT run_id (the shared baseline, or an
+    earlier run in a resumed chain) but the same (manifest, funnel_config) scope must still be
+    found for the queried run -- see the function's docstring for why filtering by run_id alone
+    is wrong."""
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run(
+        "run-resumed",
+        "2026-08-23T00:00:00",
+        8,
+        4,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh1",
+        funnel_config_hash="fh1",
+    )
+
+    store.insert_archive_entry(
+        "mh1:fh1",
+        "sig-baseline",
+        None,
+        0.199,
+        0.1,
+        None,
+        None,
+        None,
+        0,
+        "baseline",
+        0,
+        "reference-benchmark",
+    )
+    store.insert_archive_entry(
+        "mh1:fh1", "sig-earlier", 1, 0.4, 0.1, None, None, None, 10, "active", 1, "earlier-run"
+    )
+
+    fitnesses = load_final_archive_fitnesses(db_path, "run-resumed")
+    store.close()
+
+    assert sorted(fitnesses.tolist()) == pytest.approx([0.199, 0.4])
+
+
+def test_load_final_archive_fitnesses_no_scope_returns_empty(tmp_path):
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run("run-legacy", "2026-08-23T00:00:00", 8, 4, "claude-sonnet-5", "smoke", 42)
+
+    fitnesses = load_final_archive_fitnesses(db_path, "run-legacy")
+    store.close()
+
+    assert fitnesses.tolist() == []

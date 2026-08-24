@@ -11,8 +11,18 @@ q: 0.10
 # F is in [0, 1]: at T=0.1 a 0.05 fitness edge multiplies sampling odds by ~1.65x. Anneals
 # linearly from temperature_initial to temperature_min over anneal_generations, then holds --
 # broad exploration early, sharpening exploitation late (FunSearch-style annealing).
-temperature_initial: 0.10
-temperature_min: 0.02
+#
+# Raised 0.10 -> 0.25 (temperature_min 0.02 -> 0.05, same 5x initial:min ratio) on 2026-08-24:
+# a real pilot run (88185e43554240edaea9f401acbaa5af, post archive-redesign PRs #4/#5) hit
+# top2_parent_share=41.7%, tripping run_health.py's 40% over-exploitation flag -- the exact
+# concentration risk this dial exists to control. Verified directionally against the real archive
+# fitness spread from that scope (tests/fixtures/pilot_archive_fitnesses.json, 32 entries incl.
+# baseline): simulate_configs() shows 0.25/0.05 roughly halves top2_share and gini vs 0.10/0.02 at
+# every generation checkpoint (gen 1/6/12). Confirm live via the next real evolve run's
+# `analyze-run`'s top2_parent_share -- this is a directional simulation over a point-in-time
+# snapshot, not a bit-exact replay (see selection_simulation.py's own documented limitation).
+temperature_initial: 0.25
+temperature_min: 0.05
 anneal_generations: 12
 
 # Max behavioral clusters kept active; the lowest-F cluster is evicted first (the BLS baseline
