@@ -1026,32 +1026,57 @@ def _stage3_result_with_control_score(
     )
 
 
-def test_fpr_regression_flags_but_does_not_block_promotion(monkeypatch, store):
-    """A candidate with a strictly better F(q) than the champion but a worse legacy FPR must
-    still win promotion (the flag never gates eligibility -- only F(q)/Holm-significance does),
-    while persisting fpr_regression_flagged=True so the regression is visible for review."""
+def _stage3_result_with_fractional_fpr(
+    score: float, n_control_flagged: int, n_control_total: int = 32
+) -> CandidateFunnelResult:
+    """Like `_stage3_result_with_control_score`, but supports a FRACTIONAL legacy FPR (not just
+    all-or-nothing) by flagging only `n_control_flagged` of `n_control_total` control rows as
+    scoring above the candidate's own recovery floor (50.0, from `_passing_funnel_result`'s
+    recovered rows) -- the rest score well below both that floor and F(q)'s own (1-q) quantile
+    threshold, so F(q)/significance is unaffected by a small flagged fraction as long as it stays
+    under archive `q` (0.10)."""
+    result = _passing_funnel_result(score)
+    non_control_rows = [row for row in result.stage3_raw_rows if row["case"] != "control"]
+    per_star = n_control_total // 2
+    control_rows = [
+        {
+            "tic_id": tic,
+            "seed": 1 + 500_000 * i,
+            "case": "control",
+            "injected_rp_rs": None,
+            "true_period_days": None,
+            "recovered_period_days": None,
+            "status": None,
+            "top_score": 55.0 if (star_idx * per_star + i) < n_control_flagged else 1.0 + 0.01 * i,
+        }
+        for star_idx, tic in enumerate(("v0", "v1"))
+        for i in range(per_star)
+    ]
+    return CandidateFunnelResult(
+        stage_reached=result.stage_reached,
+        passed=result.passed,
+        recall_by_case=result.recall_by_case,
+        recall_score=result.recall_score,
+        error=result.error,
+        runtime_exceeded=result.runtime_exceeded,
+        static_violations=result.static_violations,
+        stage3_raw_rows=non_control_rows + control_rows,
+    )
+
+
+def test_fpr_regression_beyond_tolerance_is_not_promoted(monkeypatch, store):
+    """A candidate with a strictly better F(q) than the champion but a legacy FPR regression well
+    beyond `fpr_regression_tolerance` (default 0.05) must NOT be promoted -- gating now excludes
+    it from winner selection entirely, not just flags it for review."""
     _patch_baseline(monkeypatch)
 
-    # Gen 1: recovered rows score 50.0, control top_score pinned well below that floor -> a
-    # well-defined, low legacy FPR (0.0) for the new champion; F(q) tau (~1.0) sits well below
-    # 50.0 too, so the recovered rows still clear F(q)'s threshold.
-    # Gen 2: recovered rows ALSO score 50.0 (same F(q) tau boundary case, still recovered since
-    # the threshold comparison is inclusive -- fitness.py::_row_recovered's `>=`), but the
-    # control top_score is pinned to that SAME 50.0 -- F(q) is unaffected (tau == recovered score,
-    # still passes), while legacy FPR's recovery floor is now tied by every control row -> every
-    # control row counts as a false positive (legacy FPR = 1.0). This is deliberately the boundary
-    # case, not just "worse" -- it isolates that the two metrics disagree even when nothing about
-    # F(q)'s own pass/fail changes.
     results = iter(
         [
-            _stage3_result_with_control_score(0.5, control_top_score=1.0),
-            _stage3_result_with_control_score(0.99, control_top_score=50.0),
+            _stage3_result_with_control_score(0.5, control_top_score=1.0),  # gen1: clean champion
+            _stage3_result_with_control_score(0.99, control_top_score=50.0),  # gen2: fpr 0.0->1.0
         ]
     )
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
-
-    provider = FakeLLMProvider()
-    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
 
     run_evolution(
         generations=2,
@@ -1059,9 +1084,9 @@ def test_fpr_regression_flags_but_does_not_block_promotion(monkeypatch, store):
         manifest=_manifest(),
         cache_dir=Path("."),
         seed=1,
-        llm_provider=provider,
+        llm_provider=FakeLLMProvider(),
         store=store,
-        budgets=budgets,
+        budgets=Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0),
         funnel_config=FunnelConfig(),
         pricing=_PRICING,
     )
@@ -1071,10 +1096,97 @@ def test_fpr_regression_flags_but_does_not_block_promotion(monkeypatch, store):
         "FROM promotion_attempts WHERE generation = 2"
     ).fetchone()
     assert gen2_row is not None
-    assert gen2_row["promoted"] == 1  # still won -- the flag never blocks
+    assert gen2_row["promoted"] == 0  # gated -- the flag now blocks
     assert gen2_row["fpr"] == pytest.approx(1.0)
     assert gen2_row["champion_fpr_before"] == pytest.approx(0.0)
     assert gen2_row["fpr_regression_flagged"] == 1
+
+
+def test_fpr_regression_within_tolerance_is_promoted_normally(monkeypatch, store):
+    """A small legacy FPR regression that stays within `fpr_regression_tolerance` (default 0.05)
+    must not be flagged or gated -- this is the noise-level case the nonzero default exists to
+    protect, per the real archive data documented in SelectionConfig.fpr_regression_tolerance."""
+    _patch_baseline(monkeypatch)
+
+    results = iter(
+        [
+            _stage3_result_with_control_score(0.4, control_top_score=1.0),  # gen1: clean champion
+            _stage3_result_with_fractional_fpr(0.99, n_control_flagged=1, n_control_total=32),
+        ]
+    )
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
+
+    run_evolution(
+        generations=2,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    gen2_row = store._conn.execute(
+        "SELECT promoted, fpr, champion_fpr_before, fpr_regression_flagged "
+        "FROM promotion_attempts WHERE generation = 2"
+    ).fetchone()
+    assert gen2_row is not None
+    assert gen2_row["fpr"] == pytest.approx(1 / 32)
+    assert gen2_row["champion_fpr_before"] == pytest.approx(0.0)
+    assert gen2_row["fpr_regression_flagged"] == 0  # 0.03125 regression < 0.05 tolerance
+    assert gen2_row["promoted"] == 1  # not gated
+
+
+def test_fpr_gating_prefers_clean_lower_fitness_over_flagged_higher_fitness(monkeypatch, store):
+    """With two significant candidates in one generation where the higher-F one is FPR-regressed
+    beyond tolerance and the lower-F one is clean, the clean one must be promoted instead of the
+    generation ending with no promotion at all."""
+    _patch_baseline(monkeypatch)
+
+    # Gen1 (population=2): both candidates score 0.5 (the same magnitude the existing
+    # population=1 promotion tests already confirm is reliably significant vs the zero-recall
+    # fake baseline), clean FPR -- establishes a clean-FPR champion.
+    # Gen2 (population=2): one candidate is a clean improvement (F=0.7, fpr=0.0); the other is an
+    # even bigger improvement (F=0.99) but with its FPR regressed well beyond tolerance (fpr=1.0)
+    # -- higher F, but must lose to the clean one rather than blocking promotion outright.
+    results = iter(
+        [
+            _stage3_result_with_control_score(0.5, control_top_score=1.0),
+            _stage3_result_with_control_score(0.5, control_top_score=1.0),
+            _stage3_result_with_control_score(0.7, control_top_score=1.0),
+            _stage3_result_with_control_score(0.99, control_top_score=50.0),
+        ]
+    )
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
+
+    run_evolution(
+        generations=2,
+        population=2,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    gen2_rows = store._conn.execute(
+        "SELECT candidate_score, fpr, fpr_regression_flagged, promoted, significant "
+        "FROM promotion_attempts WHERE generation = 2"
+    ).fetchall()
+    assert len(gen2_rows) == 2
+    flagged_row = next(r for r in gen2_rows if r["fpr_regression_flagged"] == 1)
+    clean_row = next(r for r in gen2_rows if r["fpr_regression_flagged"] == 0)
+
+    assert flagged_row["significant"] == 1  # eligible on its own merits, excluded only by the gate
+    assert flagged_row["candidate_score"] > clean_row["candidate_score"]  # higher F...
+    assert flagged_row["promoted"] == 0  # ...but gated
+    assert clean_row["promoted"] == 1  # the clean, lower-F candidate wins instead
 
 
 def test_cache_hit_skips_run_baseline_benchmark_call(monkeypatch, store):
