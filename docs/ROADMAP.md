@@ -1,0 +1,128 @@
+# Roadmap: proving selective pressure improves on BLS (and TLS)
+
+Written 2026-08-23, after a four-agent research pass (two internal code audits, two literature
+reviews) triggered by a priority shift away from UI/UX work and back onto the core hypothesis.
+This supersedes scattered mentions of "next steps" across README.md/RESEARCH_LOG.md/HANDOFF.md by
+collecting them into one ordered plan. It does not replace `docs/ENDPOINT.md` (the preregistered
+final-analysis spec) — anything here that would touch the preregistered claim needs a formal
+amendment there, not a silent edit.
+
+## Where we actually are
+
+The core hypothesis — an LLM-driven evolutionary loop can discover a transit detector that beats
+BLS on recall without regressing false-positive rate — has one real live data point on the
+**pre-redesign** selection code (run `7341a59e758b4522878fcc80cf9b0a9d`, legacy `recall_score`,
+9 generations, champion never changed, no promotion) and **zero** live runs on the current,
+structurally different archive-redesign code (F(q) matched-FPR fitness, behavioral-signature
+clustering, PRs #4/#5, merged 2026-08-22). Everything below is written with that gap front and
+center: we do not yet know whether the plateau is a solved problem.
+
+## Finding 1 — the plateau is real but was diagnosed on since-replaced code
+
+Code audit of `evolution/archive.py`, `selection_simulation.py`, and `configs/selection.yaml`
+confirms the plateau run used softmax parent-sampling at `temperature_initial=0.10,
+temperature_min=0.02`, which the existing `selection_simulation.py` analysis already showed
+concentrating ~61% of parent draws on candidates 51+52 — real evidence of exploitative selection
+pressure on the *old* system. But the *current* `archive.py` clusters by exact behavioral-
+signature equality, not fitness proximity, and admits any behaviorally-novel candidate
+unconditionally regardless of fitness — novelty pressure is now structural rather than a
+sliding-window/exact-hash bolt-on. This closes off one plateau hypothesis (weak novelty
+detection) at the code level, but the softmax temperature schedule is untouched and remains the
+live exploitation risk. **No pilot run exists yet to confirm any of this empirically.**
+
+## Finding 2 — external research says a 9-generation plateau is expected, not surprising
+
+Literature review of FunSearch, AlphaEvolve, OpenEvolve, and ShinkaEvolve (the closest published
+analogues to this project's LLM-evolutionary-loop design) found that every one of them needed
+explicit structural-diversity machinery — island models with periodic worst-island resets
+(FunSearch), MAP-Elites-style niche archives (AlphaEvolve, OpenEvolve), and pre-evaluation
+novelty/similarity rejection rather than post-hoc exact-hash dedup (OpenEvolve's embedding check,
+ShinkaEvolve's "code novelty rejection sampling") — specifically *because* temperature annealing
+or softmax selection alone converges prematurely at small scale. None of the sources reported a
+"generations until plateau" baseline, but the pattern across all of them is that stagnation by
+single/low-double-digit generations is exactly the failure mode these mechanisms exist to fix.
+This weakly favors "selection pressure/exploration design," not "dataset exhaustion," as the more
+likely explanation if the plateau recurs on the current code — but it's still a hypothesis to
+test, not a conclusion to act on yet.
+
+## Finding 3 — TLS is the real bar; "beats BLS" alone is a soft claim to domain readers
+
+Literature review confirms Transit Least Squares (Hippke & Heller 2019) is the de facto modern
+standard baseline in the field (used in PLATO reference pipeline work, multiple TESS/K2 survey
+papers), with published headline numbers around ~93% vs. ~76% recall against BLS at matched false
+alarm rate — concentrated in exactly the shallow/small-planet regime this project probes. A
+domain-literate reviewer would likely read "beats BLS" alone as a weak claim (TLS already gets
+most of that gain for free); "beats TLS" would be genuinely notable.
+
+**This is already anticipated in the codebase, not new scope.** `detectors/reference/tls_like.py`
+implements a deliberately hand-rolled, budget-bounded, sandbox-fair `TLSLikeDetector` — explicitly
+*not* the real `transitleastsquares` package (its own docstring rules that out: a full TLS grid
+search doesn't fit the per-star time budget, and importing an off-the-shelf detector into the
+sandbox comparison would be unfair to LLM candidates that must build everything from
+numpy/scipy/astropy). It's inserted into the archive as a `reference` entry — never sampled as a
+parent, never shown to the LLM — precisely so it can validate the F(q) measurement pipeline
+(`docs/ENDPOINT.md`) without contaminating discovery. External research on real TLS's runtime
+(order 10s+ per light curve on TESS 2-min cadence, JIT warm-up overhead) confirms this scoping
+call was correct: the real package would not fit inside `max_candidate_runtime_seconds` as a
+per-candidate comparison, only as an occasional external calibration pass.
+
+**Implication, not yet acted on:** `ENDPOINT.md`'s preregistered primary claim is "beats/rivals
+BLS," with TLS-like used only as an internal pipeline-validation control. Given Finding 3, it's
+worth deciding — before the holdout run, per ENDPOINT.md's own amendment rules — whether the final
+report should *also* surface entrant-vs-TLS-like as disclosed context (not a second primary
+claim, not gated on it), so a reader isn't left to wonder how the result relates to the field's
+actual state of the art. This is a documentation/reporting decision, not a pipeline change — the
+TLS-like detector already exists and is already computed.
+
+## Roadmap, in order
+
+1. **Run the preregistered archive-redesign pilot** (`evolve --generations 8 --population 4` on
+   current F(q)/behavioral-clustering code, success criteria already defined per the parked pilot
+   plan: ≥3 distinct behavioral clusters beyond baseline, ≥1 archive member with F(0.1) >
+   baseline's 0.199, zero determinism violations, cost within projection). This is the single
+   highest-value next action — it's the first live data point on the code that actually matters,
+   and it directly tests whether behavioral-signature clustering alone already prevents a repeat
+   plateau before any further selection-pressure work is justified. Everything below is
+   contingent on what this run shows.
+2. **If the pilot still shows one cluster dominating parent draws** (re-run
+   `selection_simulation.py`-style analysis against the pilot's real archive state, not a static
+   snapshot): retune `temperature_initial` upward (0.10 → 0.25 tested directionally in the old
+   simulation, untested live) as the cheapest lever, before reaching for structural changes.
+3. **If retuning temperature alone doesn't fix it**: borrow the lightest-weight structural-
+   diversity mechanism from the literature review rather than inventing one — most promising
+   candidates, roughly in order of implementation cost: (a) protect the current champion's cluster
+   from ever being evicted/starved regardless of temperature (cheap, matches every system
+   reviewed treating "don't let the incumbent collapse into copies" as a hard invariant); (b) a
+   small island model (~3-5 independent populations per the CodeEvolve exploration/exploitation
+   finding) with periodic reset of the worst-performing island; (c) pre-evaluation novelty
+   rejection by behavioral-signature distance rather than only post-hoc archiving (ShinkaEvolve/
+   OpenEvolve pattern) — likely the most invasive of the three, save for last.
+4. **Decide and execute the TLS-like reporting question** (Finding 3's implication) before the
+   holdout run — either amend `ENDPOINT.md` to disclose entrant-vs-TLS-like as contextual
+   reporting, or explicitly decide not to and record why. Low cost either way since the detector
+   and its F(q) score already exist; this is a documentation decision window that closes once the
+   holdout run starts (ENDPOINT.md's own rule).
+5. **Wire FPR into promotion (gating, not just display)** — still the standing gap flagged in
+   README's Limitations: nothing currently stops a candidate from gaming `recall_score` by being
+   trigger-happy on the no-injection control. Independent of the plateau work; can proceed in
+   parallel once someone has bandwidth.
+6. **`evaluate-holdout`** — the final sealed-holdout comparison command, not started. Blocked on
+   nothing technical, but should follow (not precede) items 1-4 so the holdout run reflects a
+   selection process that's actually been validated, not the pre-redesign plateau-prone one.
+7. **Dataset scale-up (~200-500 stars)** — only once there's a clear reason (per the original
+   spec's stop/go criteria). Item 1's pilot result is itself possible evidence either way: if the
+   pilot produces real diversity/improvement on the current 24-star set, scale-up is not urgently
+   needed yet; if it still plateaus even with structural fixes, dataset exhaustion becomes a
+   better-supported hypothesis worth testing directly.
+8. **Grazing-transit difficulty tier (b > 0.8)** — untested failure mode, real rework of
+   `injection/sampling.py`'s rejection-sampling logic needed. Lower urgency than 1-6; a dataset-
+   design improvement, not a selection-pressure one.
+
+## What this roadmap deliberately does not change
+
+- `docs/ENDPOINT.md`'s primary preregistered claim (beats/rivals BLS) stays as-is unless a formal
+  amendment is recorded there — this document does not silently redefine the endpoint.
+- The decision to keep the real `transitleastsquares` package out of the sandboxed per-candidate
+  path is reaffirmed, not reopened — the runtime-budget and sandbox-fairness reasoning in
+  `tls_like.py`'s own docstring holds up against the external research on real TLS's cost.
+- UI/UX work stays paused per the prior handoff note — nothing here depends on it.
