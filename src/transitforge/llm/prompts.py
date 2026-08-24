@@ -105,10 +105,19 @@ def build_program_block(
     fitness: float | None,
     recall_by_case: dict | None,
     unique_failures: list | None,
+    fpr_gate_note: str | None = None,
 ) -> str:
     """One archive program as prompt context: its idea, its thresholded per-case performance,
-    the specific items it fails that the best archive member recovers, and its code."""
+    the specific items it fails that the best archive member recovers, and its code.
+
+    `fpr_gate_note`: set when this program was blocked from champion promotion for regressing
+    the legacy false-positive-rate metric beyond tolerance (evolution/loop.py's FPR gate, PR #43)
+    -- surfaced so the LLM sees the concrete reason this idea, despite a high F(q), wasn't
+    promoted, instead of silently re-deriving the same score-inflation trick. None (the default)
+    omits the line entirely -- the common case for a clean program."""
     lines = [f"### {label}"]
+    if fpr_gate_note:
+        lines.append(f"NOTE: {fpr_gate_note}")
     if hypothesis:
         lines.append(f"Idea: {hypothesis.strip()}")
     if fitness is not None:

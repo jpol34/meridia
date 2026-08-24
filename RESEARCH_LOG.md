@@ -873,6 +873,11 @@ completely unaffected by this fix -- this only corrects what the displayed numbe
 decision should now be made against a *meaningful* FPR distribution rather than the old
 always-100% one.
 
+**Superseded 2026-08-24:** FPR gating was wired into promotion in PR #43 -- no longer display-only.
+See the "FPR promotion gating shipped, then a real archive-sampling gap found and fixed" entry
+below for the gating decision itself and a follow-up fix to how gated candidates interact with
+archive sampling.
+
 ## Runtime-budget regression found while gathering FPR data: `max_candidate_runtime_seconds` never revisited after the 50 -> 100 star expansion
 
 While running `evolve` specifically to gather the FPR distribution called for above (5
@@ -1356,3 +1361,82 @@ This is sourcing/caching only -- no `configs/budgets.yaml` change, no `evolve` r
 dataset. Whether/when to actually run a search on the larger DEV+VALIDATION pool (73+46=119 stars,
 up from 69) remains a separate, later decision, since per-candidate evaluation time scales with
 that count and `max_candidate_runtime_seconds` was already raised 3x on the smaller set.
+
+## 2026-08-24 — FPR promotion gating shipped, then a real archive-sampling gap found and fixed
+
+**PR #43 gating decision:** with the FPR metric-definition bug fixed (see the entry above) and a
+meaningful, non-constant FPR distribution finally available, `fpr_regression_tolerance` (default
+0.05, `archive.py::SelectionConfig`) was wired into promotion: a significant, otherwise-winning
+challenger is now blocked from becoming champion if its FPR regresses more than 5 percentage
+points beyond the current champion's. This entry documents that decision, which never got its own
+RESEARCH_LOG entry when PR #43 shipped -- the rationale lived only in the config comment.
+
+**Live confirmation, first evolve run on the expanded 150-star dataset
+(`e16f168e5f5940d38a4d015b77df9e61`):** the gate fired for real, correctly. Candidate 172
+(hypothesis: swap a periodogram-relative "SDE" score for a raw, un-trials-corrected matched-filter
+statistic, `depth/depth_err`) improved F(q) 0.318 -> 0.459 (p=0.001) but its legacy FPR jumped
+71.7% -> 100% -- correctly gated, not promoted. A second, independent lineage (candidate 174,
+parent = champion 166) was also gated. Root cause of the 100% figure, confirmed by directly
+re-deriving `false_positive_rate`'s logic against the stored rows: 172's un-corrected scoring
+inflates both real signal and noise-control scores roughly uniformly (no look-elsewhere
+correction), so its own recovery floor collapses to noise-typical levels and nearly every control
+realization clears it.
+
+**Real gap found and fixed the same day:** `archive.insert()` ran for every stage3-passing
+candidate that beat the champion's F(q), *before* the FPR gate even ran later in the same
+generation's processing -- so a gated candidate was still archived as an ordinary sampleable
+cluster representative, with parent/inspiration sampling completely unaware of the gate. Confirmed
+live: candidate 172 was resampled as parent or inspiration for candidates 176, 177, and 180 across
+the next three generations, each independently re-deriving and re-failing the same score-inflation
+trick -- 3 wasted LLM calls + full stage1/2/3 eval passes on a lineage already known to be gated.
+
+**Fix, chosen deliberately over exclusion:** tag FPR-gated archive entries (`archive.fpr`,
+`fpr_gated_vs_champion_fpr`, `fpr_gated` columns; `ArchiveEntry`/`Archive.insert()` threaded
+through) but keep them **fully sampleable with unchanged softmax weight** -- FPR is a genuinely
+separate axis from F(q), and a gated candidate can still represent a real, valuable structural
+idea worth recombining; excluding it risks losing the only path to a future candidate that keeps
+the good idea and fixes the FPR regression. Instead, the gate outcome is surfaced directly in the
+prompt whenever such an entry is sampled as parent/inspiration (`llm/prompts.py::
+build_program_block`'s new `fpr_gate_note` param) or shown in the archive digest (`[FPR-GATED
+XX%]` tag) -- specific, actionable feedback instead of silent re-derivation, same philosophy as
+the stage0-validation-repair fix from earlier the same day.
+
+**Reviewed via `/plan-review` (Plan agent design + plan-critic adversarial pass) before building.**
+The adversarial pass found real, non-obvious issues worth recording: (1) the new `Archive.insert()`
+kwargs needed explicit `None` defaults, and a second, unmentioned `archive.insert()` call site
+(`run_reference_benchmark`, inserting the TLS-like reference detector) would otherwise have broken;
+(2) the `replaced_representative` path could silently clear an existing entry's `fpr_gated=True`
+flag if a later, non-challenger candidate (not itself FPR-evaluated) replaced it -- fixed by making
+`update_archive_representative` leave the FPR-gate fields untouched unless the caller explicitly
+computed new ones for the replacing candidate; (3) widening the `challengers` tuple touched five
+downstream unpacking points in a delicate, positional-order-dependent block (bootstrap dispatch,
+Holm rejection zip, winner selection, promotion-attempt logging) that the original plan understated
+-- done carefully, consolidating what had become two independently-computed copies of the same
+FPR-gate logic (one for archive tagging, one for promotion gating) into one.
+
+**Decided against changing `fpr_regression_tolerance`'s default**, despite this run meeting the
+"revisit once a gate has fired against a real promotion event" trigger the original config comment
+named. Every firing this run was a blowout (+13 to +28 points, several at exactly 100%); every
+non-firing FPR delta was an improvement. No row anywhere near the 0.05 boundary has occurred, so
+there's no evidence supporting a *different* number -- only confirmation that 0.05 correctly
+separates the two clusters observed so far. Left unchanged, with a dated note in `archive.py`
+recording this reasoning and naming the actual condition (a promotion-eligible candidate landing
+within ~0.02-0.15 of champion) that would warrant revisiting it for real.
+
+**Fixed in passing:** `context.py::false_positive_rate`'s docstring still said "Display-only --
+does NOT gate promotion," stale since PR #43 -- corrected to describe both current uses.
+
+**Run outcome (completed on the pre-fix code -- this fix applies starting next run):** the
+150-star run finished cleanly, `stop_reason=completed all generations`, $6.22 total, 32 LLM calls.
+Champion history: 1 promotion (generation 1, candidate 166, F(q) 0.128->0.318), held unchanged
+through generations 2-8. Candidate 172's lineage kept getting resampled and re-gated through the
+literal last generation -- 8 total FPR-gate firings across the run (172, 174, 176, 177, 180, 186,
+189/192-family, 193 among them), consistent with the archive-sampling gap this same entry fixes.
+The plateau itself (0 promotions past gen 1, on a dataset now 1.7x larger than the run that first
+surfaced it) is unresolved by this fix or by the dataset expansion -- both over-exploitation
+(closed, see the temperature-retune entries above) and dataset exhaustion (this run's evidence
+argues against it: same plateau shape on a materially larger DEV+VALIDATION pool) are now weaker
+explanations than they were. The real driver remains open. A follow-up run on the now-fixed code
+(this PR + the stage0-validation-repair fix, both merged after this run completed) is the natural
+next real-world check on whether either fix actually changes the pattern, not just a theoretical
+improvement.

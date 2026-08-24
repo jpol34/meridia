@@ -423,6 +423,127 @@ def test_end_to_end_semantic_determinism(tmp_path, monkeypatch):
     assert first == second
 
 
+def test_insert_persists_fpr_gate_fields_and_round_trips_via_get_active_archive(archive_env):
+    store, archive, _ = archive_env
+    cid = _insert_candidate(store, "g" * 100)
+    archive.insert(
+        cid,
+        archive.score(_rows({0, 1})),
+        "g" * 100,
+        "h",
+        1,
+        "run-1",
+        fpr=1.0,
+        fpr_gated_vs_champion_fpr=0.717,
+        fpr_gated=True,
+    )
+    entry = next(e for e in archive.entries if e.candidate_id == cid)
+    assert entry.fpr == pytest.approx(1.0)
+    assert entry.fpr_gated_vs_champion_fpr == pytest.approx(0.717)
+    assert entry.fpr_gated is True
+
+    # Round-trip through a fresh Archive instance (forces a real get_active_archive() read).
+    reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
+    reloaded_entry = next(e for e in reloaded.entries if e.candidate_id == cid)
+    assert reloaded_entry.fpr == pytest.approx(1.0)
+    assert reloaded_entry.fpr_gated_vs_champion_fpr == pytest.approx(0.717)
+    assert reloaded_entry.fpr_gated is True
+
+
+def test_non_challenger_insert_leaves_fpr_gate_fields_none(archive_env):
+    """A candidate inserted without fpr_gated info (the common case -- most inserts aren't
+    challengers) must not accidentally set fpr_gated=False; it must stay None ("never
+    evaluated"), distinct from a real, computed False."""
+    store, archive, _ = archive_env
+    cid = _insert_candidate(store, "n" * 100)
+    archive.insert(cid, archive.score(_rows({0, 1})), "n" * 100, "h", 1, "run-1")
+    entry = next(e for e in archive.entries if e.candidate_id == cid)
+    assert entry.fpr is None
+    assert entry.fpr_gated is None
+
+
+def test_replaced_representative_preserves_existing_fpr_gate_flag_when_not_recomputed(
+    archive_env,
+):
+    """A later candidate that replaces a gated representative but wasn't itself evaluated as a
+    challenger (fpr_gated left at its None default) must NOT silently clear the existing
+    fpr_gated=True flag -- this was a real gap caught during /plan-review."""
+    store, archive, _ = archive_env
+    long_id = _insert_candidate(store, "y" * 200)
+    archive.insert(
+        long_id,
+        archive.score(_rows({0, 1})),
+        "y" * 200,
+        "h",
+        1,
+        "run-1",
+        fpr=1.0,
+        fpr_gated_vs_champion_fpr=0.717,
+        fpr_gated=True,
+    )
+
+    short_id = _insert_candidate(store, "z" * 50)
+    outcome = archive.insert(
+        short_id, archive.score(_rows({0, 1}, signal_score=99.0)), "z" * 50, "h2", 1, "run-1"
+    )
+    assert outcome == "replaced_representative"
+
+    entry = next(e for e in archive.entries if e.candidate_id == short_id)
+    assert entry.fpr_gated is True
+    assert entry.fpr == pytest.approx(1.0)
+
+    reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
+    reloaded_entry = next(e for e in reloaded.entries if e.candidate_id == short_id)
+    assert reloaded_entry.fpr_gated is True
+
+
+def test_fpr_gated_entries_remain_in_sampleable_pool_with_unchanged_weight(archive_env):
+    """Regression guard against accidentally 'fixing' sampleable()/sample_parents() to exclude
+    or downweight FPR-gated entries -- deliberately rejected, see Archive.sampleable's
+    docstring. A gated entry must (a) appear in the sampleable pool at all, and (b) actually get
+    drawn by sample_parents at the frequency its raw fitness/softmax weight predicts -- i.e.
+    nothing filters or discounts it based on fpr_gated."""
+    store, archive, _ = archive_env
+    gated_id = _insert_candidate(store, "gated" * 20)
+    scored = archive.score(_rows({0, 1, 2, 3, 4, 5}))
+    archive.insert(
+        gated_id,
+        scored,
+        "gated" * 20,
+        "h",
+        1,
+        "run-1",
+        fpr=1.0,
+        fpr_gated_vs_champion_fpr=0.5,
+        fpr_gated=True,
+    )
+    gated_entry = next(e for e in archive.sampleable() if e.candidate_id == gated_id)
+    assert gated_entry.fpr_gated is True
+
+    import numpy as np
+
+    from transitforge.evolution.archive import _softmax_probs
+
+    pool = archive.sampleable()
+    gated_idx = next(i for i, e in enumerate(pool) if e.candidate_id == gated_id)
+    expected_prob = _softmax_probs(np.array([e.fitness for e in pool]), archive.temperature(1))[
+        gated_idx
+    ]
+
+    n_draws = 400
+    hits = 0
+    for slot in range(n_draws):
+        parent, inspiration, _temp, _key = archive.sample_parents(1, slot)
+        drawn_ids = {parent.candidate_id, inspiration.candidate_id if inspiration else None}
+        if gated_id in drawn_ids:
+            hits += 1
+    empirical_prob_upper_bound = hits / n_draws
+    # sample_parents draws 2 without replacement, so the true per-slot inclusion probability is
+    # somewhat above single-draw expected_prob -- this is a loose sanity bound (not excluded /
+    # not near-zero), not a tight statistical equality check.
+    assert empirical_prob_upper_bound > expected_prob * 0.5
+
+
 def test_fpr_regression_tolerance_defaults_to_point_zero_five_and_round_trips(tmp_path):
     """Default gates a legacy-FPR regression beyond 0.05 (5 points) -- chosen against real
     post-redesign archive data, see the field's own docstring for the full reasoning -- and

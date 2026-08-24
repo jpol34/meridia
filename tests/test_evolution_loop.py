@@ -1278,6 +1278,52 @@ def test_fpr_regression_beyond_tolerance_is_not_promoted(monkeypatch, store):
     assert gen2_row["fpr_regression_flagged"] == 1
 
 
+def test_fpr_gated_candidate_is_tagged_in_archive_not_just_promotion_attempts(monkeypatch, store):
+    """A candidate gated on FPR regression (see test_fpr_regression_beyond_tolerance_is_not_
+    promoted above) must ALSO be tagged in its own archive entry -- not just recorded in
+    promotion_attempts -- so future parent/inspiration sampling can see the gate outcome."""
+    _patch_baseline(monkeypatch)
+
+    results = iter(
+        [
+            _stage3_result_with_control_score(0.5, control_top_score=1.0),  # gen1: clean champion
+            _stage3_result_with_control_score(0.99, control_top_score=50.0),  # gen2: fpr 0.0->1.0
+        ]
+    )
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
+
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    run_evolution(
+        generations=2,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0),
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+
+    scope_key = (
+        f"{loop_module._hash_manifest(manifest)}:{loop_module._hash_funnel_config(funnel_config)}"
+    )
+    gen2_candidate_id = store._conn.execute(
+        "SELECT candidate_id FROM promotion_attempts WHERE generation = 2"
+    ).fetchone()["candidate_id"]
+
+    archive_row = next(
+        row
+        for row in store.get_active_archive(scope_key)
+        if row["candidate_id"] == gen2_candidate_id
+    )
+    assert archive_row["fpr_gated"] is True
+    assert archive_row["fpr"] == pytest.approx(1.0)
+    assert archive_row["fpr_gated_vs_champion_fpr"] == pytest.approx(0.0)
+
+
 def test_fpr_regression_within_tolerance_is_promoted_normally(monkeypatch, store):
     """A small legacy FPR regression that stays within `fpr_regression_tolerance` (default 0.05)
     must not be flagged or gated -- this is the noise-level case the nonzero default exists to
@@ -2323,3 +2369,142 @@ def test_run_funnel_called_with_on_evaluation_and_it_writes_to_store(monkeypatch
     assert row["stage"] == "stage3"
     assert row["status"] == "exact"
     assert row["score"] == pytest.approx(0.9)
+
+
+def test_fpr_gate_note_is_none_for_a_clean_entry():
+    from transitforge.evolution.archive import ArchiveEntry
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=5,
+        fitness=0.5,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+    )
+    assert loop_module._fpr_gate_note_for(entry) is None
+
+
+def test_fpr_gate_note_names_the_fpr_values_for_a_gated_entry():
+    from transitforge.evolution.archive import ArchiveEntry
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=172,
+        fitness=0.459,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        fpr=1.0,
+        fpr_gated_vs_champion_fpr=0.717,
+        fpr_gated=True,
+    )
+    note = loop_module._fpr_gate_note_for(entry)
+    assert note is not None
+    assert "blocked from becoming champion" in note
+    assert "100%" in note
+    assert "72%" in note  # 0.717 rounds to 72% at :.0% precision
+
+
+def test_program_block_for_includes_fpr_gate_note_for_a_gated_entry():
+    from transitforge.evolution.archive import ArchiveEntry
+
+    gated = ArchiveEntry(
+        archive_id=1,
+        signature="sig-a",
+        candidate_id=172,
+        fitness=0.459,
+        threshold=None,
+        recall_weak=0.6,
+        recall_moderate=0.4,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+        fpr=1.0,
+        fpr_gated_vs_champion_fpr=0.717,
+        fpr_gated=True,
+    )
+    best = ArchiveEntry(
+        archive_id=2,
+        signature="sig-a",
+        candidate_id=172,
+        fitness=0.459,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+    )
+    block = loop_module._program_block_for(gated, "PARENT program", best, [])
+    assert "NOTE:" in block
+    assert "blocked from becoming champion" in block
+
+
+def test_program_block_for_omits_note_for_a_clean_entry():
+    from transitforge.evolution.archive import ArchiveEntry
+
+    clean = ArchiveEntry(
+        archive_id=1,
+        signature="sig-a",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+    )
+    block = loop_module._program_block_for(clean, "PARENT program", clean, [])
+    assert "NOTE:" not in block
+
+
+def test_archive_digest_tags_gated_entries_and_leaves_clean_ones_untagged(monkeypatch):
+    from transitforge.evolution.archive import ArchiveEntry
+
+    class _FakeArchive:
+        def sampleable(self):
+            return [
+                ArchiveEntry(
+                    archive_id=1,
+                    signature="sig-a",
+                    candidate_id=172,
+                    fitness=0.459,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=10,
+                    status="active",
+                    hypothesis="a bad idea",
+                    fpr=1.0,
+                    fpr_gated_vs_champion_fpr=0.717,
+                    fpr_gated=True,
+                ),
+                ArchiveEntry(
+                    archive_id=2,
+                    signature="sig-b",
+                    candidate_id=5,
+                    fitness=0.3,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=10,
+                    status="active",
+                    hypothesis="a fine idea",
+                ),
+            ]
+
+    digest = loop_module._archive_digest(_FakeArchive())
+    lines = digest.splitlines()
+    assert "[FPR-GATED 100%]" in lines[0]
+    assert "candidate 172" in lines[0]
+    assert "[FPR-GATED" not in lines[1]
+    assert "candidate 5" in lines[1]

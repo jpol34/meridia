@@ -146,8 +146,11 @@ def false_positive_rate(stage3_raw_rows: list[dict]) -> float | None:
 
     Returns None if there are no control rows, OR if this row set never recovered an injected case
     (floor undefined) -- a candidate that never demonstrates a genuine detection has no basis for
-    comparison; treat this as "undefined," not "0% FPR." Display-only -- does NOT gate promotion
-    (see RESEARCH_LOG.md's FPR-gating decision)."""
+    comparison; treat this as "undefined," not "0% FPR." Used both for display AND, since PR #43
+    (2026-08-24), as a promotion gate: evolution/loop.py's promotion block blocks a challenger
+    from becoming champion if this regresses beyond SelectionConfig.fpr_regression_tolerance
+    (archive.py) past the current champion's FPR -- see RESEARCH_LOG.md for the original
+    display-only decision and its later supersession."""
     control_rows = [row for row in stage3_raw_rows if row.get("case") == "control"]
     if not control_rows:
         return None
