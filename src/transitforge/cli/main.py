@@ -279,6 +279,15 @@ def benchmark_baseline(
         help="Required to include the holdout split (safety gate against accidental leakage).",
     ),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed"),
+    include_grazing: bool = typer.Option(
+        False,
+        "--include-grazing",
+        help=(
+            "Also benchmark a per-star grazing-transit case (impact parameter b in [0.8, 0.95], "
+            "same rp_rs as 'easy') -- an untested failure mode, off by default. Skipped for stars "
+            "whose geometry can't produce a valid one; see injection.sampling."
+        ),
+    ),
 ) -> None:
     """Run the BLS baseline across a prepared dataset, produce reproducible
     metrics/plots, and record detector throughput."""
@@ -292,19 +301,39 @@ def benchmark_baseline(
 
     typer.echo(
         f"Running baseline benchmark on dataset '{manifest.dataset_name}', "
-        f"splits={[s.value for s in split]} ..."
+        f"splits={[s.value for s in split]}"
+        + (", including grazing case" if include_grazing else "")
+        + " ..."
     )
 
     with Timer() as timer:
         combined_df, outcomes = run_baseline_benchmark(
-            manifest, cache_dir, detector, seed, splits=tuple(split), cases=DEFAULT_CASES
+            manifest,
+            cache_dir,
+            detector,
+            seed,
+            splits=tuple(split),
+            cases=DEFAULT_CASES,
+            include_grazing=include_grazing,
         )
     stats = timer.stats
 
     recall_df = recall_by_case(combined_df)
-    throughput = compute_throughput(
-        outcomes, n_cases=len(DEFAULT_CASES), wall_seconds=stats.wall_seconds
+    n_stars_success = sum(1 for o in outcomes if o.error is None)
+    # Exact mean cases-per-successful-star, not just len(DEFAULT_CASES) -- with --include-grazing
+    # some stars get one extra ("grazing") row and some don't (see sample_grazing_impact_param),
+    # so a static case count would misstate throughput.
+    n_cases_effective = (
+        (len(combined_df) / n_stars_success) if n_stars_success else len(DEFAULT_CASES)
     )
+    throughput = compute_throughput(
+        outcomes, n_cases=n_cases_effective, wall_seconds=stats.wall_seconds
+    )
+    if include_grazing:
+        n_grazing = int((combined_df["case"] == "grazing").sum())
+        typer.echo(
+            f"Grazing case: {n_grazing}/{n_stars_success} stars got a valid grazing geometry."
+        )
 
     typer.echo("Recall by difficulty case:")
     typer.echo(recall_df.to_string(index=False))
@@ -328,6 +357,7 @@ def benchmark_baseline(
     summary = {
         "dataset_name": manifest.dataset_name,
         "seed": seed,
+        "include_grazing": include_grazing,
         "splits": [s.value for s in split],
         "n_stars_success": throughput["n_stars_success"],
         "n_stars_failed": throughput["n_stars_failed"],

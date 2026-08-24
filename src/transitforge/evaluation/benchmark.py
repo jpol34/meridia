@@ -14,6 +14,12 @@ from transitforge.injection.inject import InjectionParams, inject_transit
 class BenchmarkCase:
     label: str
     rp_rs: float | None  # None = no-injection control
+    # None = use base_params' own (non-grazing, b<=0.5) impact parameter/inclination, as every
+    # DEFAULT_CASES entry does. Set (in stellar radii) to override just the geometry's inclination
+    # for this case -- e.g. a grazing-transit case built per-star via
+    # `injection.sampling.sample_grazing_impact_param`, which needs a materially higher b than the
+    # shared base geometry provides. Must be < base_params.a_rs (see run_benchmark).
+    impact_param: float | None = None
 
 
 DEFAULT_CASES: tuple[BenchmarkCase, ...] = (
@@ -41,6 +47,14 @@ def run_benchmark(
             true_period = None
         else:
             params = replace(base_params, rp_rs=case.rp_rs)
+            if case.impact_param is not None:
+                if not (0.0 <= case.impact_param < params.a_rs):
+                    raise ValueError(
+                        f"case {case.label!r} impact_param={case.impact_param} must be in "
+                        f"[0, a_rs={params.a_rs})"
+                    )
+                inclination_deg = float(np.degrees(np.arccos(case.impact_param / params.a_rs)))
+                params = replace(params, inclination_deg=inclination_deg)
             case_flux = inject_transit(time, flux, params)
             true_period = params.period_days
 

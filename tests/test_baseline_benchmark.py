@@ -79,6 +79,56 @@ def test_run_baseline_benchmark_aggregates_across_stars(monkeypatch, make_synthe
     assert all(o.error is None for o in outcomes)
 
 
+def test_run_baseline_benchmark_include_grazing_adds_case_and_is_opt_in(
+    monkeypatch, make_synthetic_light_curve
+):
+    curves = {"1": make_synthetic_light_curve(offset_days=0.0, noise_seed=1)}
+
+    monkeypatch.setattr(
+        bb_module, "download_light_curve", lambda tic_id, cache_dir, sector=None: (tic_id, None)
+    )
+
+    def fake_clean_by_tic(lc_tic_id, sigma=5.0):
+        time, flux, flux_err = curves[lc_tic_id]
+        return (
+            time,
+            flux,
+            flux_err,
+            CleaningReport(
+                version="1.0.0",
+                n_points_in=len(time),
+                n_points_out=len(time),
+                n_nan_removed=0,
+                n_sigma_clipped=0,
+                normalization="median",
+            ),
+        )
+
+    monkeypatch.setattr(bb_module, "clean_light_curve", fake_clean_by_tic)
+
+    manifest = _manifest_for(["1"])
+    detector = BLSDetector()
+
+    # Off by default: no "grazing" case, existing behavior unchanged.
+    default_df, _ = run_baseline_benchmark(
+        manifest, cache_dir=".", detector=detector, seed=1, splits=(SplitName.DEV,)
+    )
+    assert "grazing" not in set(default_df["case"])
+
+    grazing_df, outcomes = run_baseline_benchmark(
+        manifest,
+        cache_dir=".",
+        detector=detector,
+        seed=1,
+        splits=(SplitName.DEV,),
+        include_grazing=True,
+    )
+    assert set(grazing_df["case"]) == {"easy", "moderate", "weak", "control", "grazing"}
+    assert all(o.error is None for o in outcomes)
+    grazing_row = grazing_df[grazing_df["case"] == "grazing"].iloc[0]
+    assert grazing_row["injected_rp_rs"] == pytest.approx(0.12)
+
+
 def test_recall_by_case_excludes_control_and_computes_fraction():
     import pandas as pd
 

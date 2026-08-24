@@ -1440,3 +1440,67 @@ explanations than they were. The real driver remains open. A follow-up run on th
 (this PR + the stage0-validation-repair fix, both merged after this run completed) is the natural
 next real-world check on whether either fix actually changes the pattern, not just a theoretical
 improvement.
+
+## 2026-08-24 — Handoff pickup: two stale-doc fixes, grazing-transit sampling foundation (ROADMAP item 8)
+
+Picked up a fresh session on `claude/handoff-pickup-seuwod` with no unique commits of its own
+(identical to `master`). The natural next research action per this same log's entry immediately
+above — a follow-up `evolve` run on the now-fixed FPR-gating/stage0-repair code — needs
+`ANTHROPIC_API_KEY`, not set in this session, so real, billed `evolve` runs aren't possible here.
+Asked the user how to proceed; they chose to start `docs/ROADMAP.md` item 8 (the grazing-transit
+difficulty tier), the only remaining roadmap item that's both unblocked (no LLM calls) and
+non-consequential (doesn't touch the sealed holdout or the live `evolve` funnel).
+
+**Two stale-doc fixes found and corrected first, both real contradictions, not just missing
+updates:** (1) `README.md` line 73 still read "FPR-gating status ... still display-only, not
+wired into promotion" — directly contradicting its own "FPR gating (2026-08-24, PR #43 + #48)"
+Limitations entry a few hundred lines down, which correctly describes the gate as wired in. Fixed
+to point at the correct entry instead of restating stale text. (2) `docs/ROADMAP.md` item 5
+("Wire FPR into promotion") still read as an open gap with no DONE marker, even though PR #43
+shipped it before this roadmap document was even written (2026-08-23) — nobody went back and
+marked it. Both fixed with a dated note explaining the staleness, not just silently edited.
+
+**Grazing-transit sampling (item 8), built as an opt-in foundation, not wired into `evolve`:**
+`injection/sampling.py::sample_grazing_impact_param(tic_id, seed, period_days, a_rs)` samples a
+deterministic, per-(star, seed) impact parameter b in [0.8, 0.95] -- reusing the star's own
+period/a_rs from `sample_base_params` (only inclination changes; the grazing case still shares the
+same period/answer-key as the other difficulty cases), validated against the same duration-grid
+check `sample_base_params` already applies for its own (non-grazing) b, salted separately (a
+`"grazing:"` prefix into the same `_stable_seed` hash) so it's an independent draw, not a
+correlated one. Returns `None` (not a `RuntimeError`) when no valid b exists for a given
+(period, a_rs) after the existing `_MAX_SAMPLE_ATTEMPTS` retries -- checked live across
+period=2/5/10 days spanning the full `_PERIOD_MIN_DAYS.._PERIOD_MAX_DAYS` range and 50 stars each:
+every combination admits a valid b, so in practice this isn't a mostly-`None` feature.
+
+`evaluation/benchmark.py::BenchmarkCase` gained an `impact_param: float | None = None` field
+(default preserves existing behavior exactly); `run_benchmark` uses it to override just a case's
+inclination (via `arccos(impact_param / a_rs)`) when set, raising `ValueError` if
+`impact_param >= a_rs` (an invalid geometry) rather than silently producing nonsense. Wired
+through `run_baseline_benchmark`/`_benchmark_one_star` (`evaluation/baseline_benchmark.py`) via a
+new `include_grazing: bool = False` parameter -- per-star, since a case's impact parameter can't
+be a static value in a shared tuple the way `rp_rs` can; when set, each star gets an extra
+"grazing" case appended (rp_rs = `GRAZING_RP_RS` = 0.12, same magnitude as "easy", since pairing
+grazing geometry with a weak/small signal wouldn't isolate the geometry-specific failure mode)
+if `sample_grazing_impact_param` finds a valid b for that star. Exposed via
+`transitforge benchmark-baseline --include-grazing`; also fixed that command's throughput
+calculation to use the actual mean cases-per-star from the result (`len(combined_df) /
+n_stars_success`) instead of a static `len(DEFAULT_CASES)`, since grazing coverage can vary
+per star.
+
+**Deliberately NOT done:** not added to `DEFAULT_CASES` or `evolution/funnel.py`'s stage1-3
+battery (would silently change every future `evolve` run's cost/behavior -- a bigger, separate
+decision than "build the sampling logic"); not wired into `FITNESS_CASES`/`recall_score`/F(q)
+(same diagnostic-first posture already established for the existing `easy` case); no live
+`benchmark-baseline --include-grazing` run against the real dataset yet (this session made the
+capability real, not run it) -- that, and any future decision to fold grazing into `evolve`'s
+funnel, are separate follow-ups noted in `docs/ROADMAP.md` item 8.
+
+Tests: new `tests/test_benchmark.py` (impact-parameter override changes inclination not period,
+default `impact_param=None` behavior unchanged, `ValueError` on `impact_param >= a_rs`); extended
+`tests/test_injection_sampling.py` (determinism, differs by tic_id/seed, independent of the
+non-grazing b draw, in-bounds across 50 stars x 3 periods, `None` when `a_rs` is too small to
+admit any valid b); extended `tests/test_baseline_benchmark.py` (`include_grazing` off by default
+leaves `case` set unchanged; on, adds a `"grazing"` row for a synthetic star that admits one).
+Full suite (`pytest`, 463 tests including the 20 new/changed ones) and `ruff check`/`ruff format`
+pass. No `ANTHROPIC_API_KEY` in this environment, so nothing here made any billed LLM call or
+touched `evolve.db`.

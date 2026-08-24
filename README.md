@@ -70,8 +70,8 @@ accurately described by "Milestone 3" above:
   SQLite WAL on startup (hard kills during development had no chance to checkpoint on exit);
   per-star download locking is now per-key instead of one global lock.
 
-None of this changes the FPR-gating status noted below (still display-only, not wired into
-promotion) or the dataset-scale limitation.
+None of this changes the dataset-scale limitation. (FPR gating itself *is* wired into promotion,
+not display-only — see "FPR gating" under Limitations below; this line was stale until 2026-08-24.)
 
 What `transitforge demo` does:
 

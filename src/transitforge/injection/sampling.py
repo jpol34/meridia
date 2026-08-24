@@ -18,6 +18,13 @@ _DURATION_MAX_DAYS = 0.35
 _DURATION_CHECK_RP_RS = 0.12  # largest benchmark difficulty case -> conservative (longest) bound
 _MAX_SAMPLE_ATTEMPTS = 200
 
+_GRAZING_IMPACT_PARAM_MIN = 0.8
+_GRAZING_IMPACT_PARAM_MAX = 0.95
+# Same magnitude as the "easy" benchmark case -- combining grazing geometry with a weak/small
+# signal wouldn't isolate the geometry-specific failure mode (near-total signal loss from either
+# effect looks the same), so the grazing case always uses this rp_rs.
+GRAZING_RP_RS = 0.12
+
 
 def _stable_seed(tic_id: str, seed: int) -> int:
     digest = hashlib.sha256(f"{seed}:{tic_id}".encode()).digest()
@@ -88,3 +95,34 @@ def sample_base_params(tic_id: str, time: np.ndarray, seed: int) -> InjectionPar
         f"Could not sample valid injection geometry for TIC {tic_id} after "
         f"{_MAX_SAMPLE_ATTEMPTS} attempts"
     )
+
+
+def sample_grazing_impact_param(
+    tic_id: str, seed: int, period_days: float, a_rs: float
+) -> float | None:
+    """Deterministic per-(star, seed) high-impact-parameter b for a grazing-transit difficulty
+    case, in [_GRAZING_IMPACT_PARAM_MIN, _GRAZING_IMPACT_PARAM_MAX].
+
+    Reuses the star's own `period_days`/`a_rs` from `sample_base_params` rather than sampling a
+    fresh geometry -- only inclination (equivalently, b) differs from the star's other difficulty
+    cases, so the grazing case still shares the same period/answer-key. Salted separately from
+    `_stable_seed`'s normal (tic_id, seed) draw (via a "grazing:" prefix) so it is an independent
+    sample, not a derived/correlated one.
+
+    Unlike `sample_base_params`, a valid high-b geometry is not guaranteed for every (period,
+    a_rs) pair -- returns None (rather than raising) when no sampled b keeps the resulting transit
+    duration inside BLSDetector's default duration grid after `_MAX_SAMPLE_ATTEMPTS` tries, so
+    callers can skip the grazing case for that star instead of treating it as a bug.
+    """
+    upper = min(_GRAZING_IMPACT_PARAM_MAX, a_rs * 0.999)
+    if upper <= _GRAZING_IMPACT_PARAM_MIN:
+        return None
+
+    rng = np.random.default_rng(_stable_seed(f"grazing:{tic_id}", seed))
+    for _ in range(_MAX_SAMPLE_ATTEMPTS):
+        b = float(rng.uniform(_GRAZING_IMPACT_PARAM_MIN, upper))
+        duration_days = _transit_duration_days(period_days, a_rs, b, GRAZING_RP_RS)
+        if _DURATION_MIN_DAYS <= duration_days <= _DURATION_MAX_DAYS:
+            return b
+
+    return None

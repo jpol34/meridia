@@ -151,10 +151,15 @@ TLS-like detector already exists and is already computed.
    defaults to `True` (was `False`); `docs/ENDPOINT.md`'s Amendments section records the dated
    entry. Non-primary, non-gating — the primary decision rule (beats/rivals-BLS) is unchanged.
    This also finalizes item 6 below.
-5. **Wire FPR into promotion (gating, not just display)** — still the standing gap flagged in
-   README's Limitations: nothing currently stops a candidate from gaming `recall_score` by being
-   trigger-happy on the no-injection control. Independent of the plateau work; can proceed in
-   parallel once someone has bandwidth.
+5. **Wire FPR into promotion (gating, not just display)** — independent of the plateau work.
+
+   **DONE — shipped in PR #43 (before this roadmap was written), tagged/surfaced further in #48.**
+   This item's own status was never updated when #43 shipped, leaving a stale contradiction: this
+   line still called it "the standing gap" while README's own Limitations section (correctly)
+   documented the gate. Fixed 2026-08-24 — see `README.md`'s "FPR gating" Limitations entry and
+   `RESEARCH_LOG.md`'s "FPR promotion gating shipped" entry for the real history, including the
+   real archive-sampling gap #48 found and fixed (a gated candidate stayed fully resamplable with
+   nothing surfacing the gate to future parent/inspiration draws).
 6. **`evaluate-holdout`** — the final sealed-holdout comparison command.
 
    **DONE (built) — 2026-08-24.** Shipped in #45: `evaluate-holdout` CLI command, gated behind
@@ -207,6 +212,29 @@ TLS-like detector already exists and is already computed.
 8. **Grazing-transit difficulty tier (b > 0.8)** — untested failure mode, real rework of
    `injection/sampling.py`'s rejection-sampling logic needed. Lower urgency than 1-6; a dataset-
    design improvement, not a selection-pressure one.
+
+   **DONE (foundation, opt-in) — 2026-08-24.** Added `injection/sampling.py::
+   sample_grazing_impact_param` — deterministic per-(star, seed) high-impact-parameter b in
+   [0.8, 0.95], reusing the star's own sampled period/a_rs (only inclination differs from the
+   other difficulty cases), validated against the same duration-grid check `sample_base_params`
+   already uses. Sanity-checked across period=2/5/10 days: every (period, a_rs) pair in the
+   existing sampling range admits a valid b in that window, so this isn't a mostly-`None` feature
+   in practice. `BenchmarkCase` gained an `impact_param` field (`evaluation/benchmark.py`) so
+   `run_benchmark` can override a case's geometry; `run_baseline_benchmark`/`_benchmark_one_star`
+   gained an `include_grazing` flag that builds a per-star grazing case when the geometry allows
+   it. Wired to `transitforge benchmark-baseline --include-grazing`. Deliberately NOT added to
+   `DEFAULT_CASES` or `evolution/funnel.py`'s stage1-3 battery — a per-case impact parameter can't
+   be a static value in a shared tuple (it depends on each star's own a_rs), and wiring an
+   untested case into the live `evolve` funnel would silently change every future run's cost and
+   behavior, which is a bigger call than this item asked for. It is also not wired into
+   `FITNESS_CASES`/`recall_score` — same reasoning as the existing `easy` case (diagnostic
+   first, gate later only once there's real recall data to justify it).
+
+   **Not done, deliberately left as later, separate decisions:** (a) actually running
+   `benchmark-baseline --include-grazing` against the dataset to get a real recall number for
+   this failure mode (this session made the capability real but didn't spend the compute); (b)
+   whether/how to fold a grazing case into `evolve`'s funnel and fitness once (a) shows whether
+   detectors actually struggle with it.
 
 ## What this roadmap deliberately does not change
 
