@@ -815,6 +815,33 @@ def watch(
     )
 
 
+@app.command(name="serve")
+def serve(
+    cache_dir: Path = typer.Option(
+        Path(".cache/transitforge"), help="Local cache directory (must contain evolve.db)"
+    ),
+    host: str = typer.Option("127.0.0.1", help="Bind host"),
+    port: int = typer.Option(8000, help="Bind port"),
+    poll_interval_ms: int = typer.Option(
+        200, help="WS tailer poll interval against evolve.db, in milliseconds"
+    ),
+) -> None:
+    """Serve a real-time REST/WebSocket API (+ minimal browser frontend) for one or more `evolve`
+    runs, backed directly by the live evolve.db. Requires the `serve` extra
+    (`pip install -e ".[serve]"`). Read-only -- no writes to evolve.db."""
+    import uvicorn
+
+    from transitforge.serve.app import create_app
+
+    db_path = cache_dir / "experiments" / "evolve.db"
+    if not db_path.exists():
+        typer.echo(f"No evolve.db found at {db_path}", err=True)
+        raise typer.Exit(code=1)
+
+    fastapi_app = create_app(db_path, poll_interval_seconds=poll_interval_ms / 1000)
+    uvicorn.run(fastapi_app, host=host, port=port)
+
+
 @app.command(name="dashboard")
 def dashboard(
     cache_dir: Path = typer.Option(
