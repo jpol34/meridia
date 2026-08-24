@@ -1415,26 +1415,38 @@ def _run_evolution_locked(
                     challengers, bootstrap_results, p_values, rejections, strict=False
                 )
             ]
+
+            # FPR regression flag computed for every promotable entry up front, independent of
+            # who wins, so winner selection below can gate on it -- see
+            # SelectionConfig.fpr_regression_tolerance for the gating rationale/default.
+            # None-handling: false_positive_rate() returns None when a row set has no control
+            # rows, or never recovered an injected case (no floor to compare against) --
+            # plausible early in a run. Treat as not-flagged rather than raising on
+            # None + float / None > float.
+            candidate_fprs = {
+                r.candidate_id: false_positive_rate(r.stage3_raw_rows) for r, *_ in promotable
+            }
+            fpr_flags = {
+                candidate_id: (
+                    fpr is not None
+                    and champion_fpr_before is not None
+                    and fpr > champion_fpr_before + selection.fpr_regression_tolerance
+                )
+                for candidate_id, fpr in candidate_fprs.items()
+            }
+
             winner = max(
-                (entry for entry in promotable if entry[4] and entry[2] is not None),
+                (
+                    entry
+                    for entry in promotable
+                    if entry[4] and entry[2] is not None and not fpr_flags[entry[0].candidate_id]
+                ),
                 key=lambda entry: (entry[1], -(entry[0].candidate_id or 0)),
                 default=None,
             )
-            winner_fpr_flagged: tuple[float, float] | None = None
 
             for r, f, b, p, adj_rejected in promotable:
                 is_winner = winner is not None and r.candidate_id == winner[0].candidate_id
-                candidate_fpr = false_positive_rate(r.stage3_raw_rows)
-                # None-handling: false_positive_rate() returns None when a row set has no control
-                # rows, or never recovered an injected case (no floor to compare against) --
-                # plausible early in a run. Store the raw None as-is (visible in the DB that the
-                # comparison was skipped) and treat as not-flagged rather than raising on
-                # None + float / None > float.
-                fpr_regression_flagged = (
-                    candidate_fpr is not None
-                    and champion_fpr_before is not None
-                    and candidate_fpr > champion_fpr_before + selection.fpr_regression_tolerance
-                )
                 store.insert_promotion_attempt(
                     run_id,
                     gen,
@@ -1451,17 +1463,21 @@ def _run_evolution_locked(
                     is_winner,
                     p_value_adjusted=p * len(p_values) if p is not None else None,
                     test_kind="paired_bootstrap_holm",
-                    fpr=candidate_fpr,
+                    fpr=candidate_fprs[r.candidate_id],
                     champion_fpr_before=champion_fpr_before,
-                    fpr_regression_flagged=fpr_regression_flagged,
+                    fpr_regression_flagged=fpr_flags[r.candidate_id],
                 )
                 if not adj_rejected:
                     _log(
                         f"  candidate {r.candidate_id}: F +{f - champion_fitness_before:.4f} over champion "
                         f"but not significant under Holm (p={p:.3f}, family={len(p_values)}) -- not promoting"
                     )
-                if is_winner and fpr_regression_flagged:
-                    winner_fpr_flagged = (candidate_fpr, champion_fpr_before)
+                elif fpr_flags[r.candidate_id]:
+                    _log(
+                        f"  candidate {r.candidate_id}: significant (p={p:.3f}) but FPR regressed "
+                        f"{champion_fpr_before:.1%} -> {candidate_fprs[r.candidate_id]:.1%} beyond "
+                        f"tolerance ({selection.fpr_regression_tolerance:.1%}) -- gated, not promoting"
+                    )
 
             if winner is not None:
                 r, f, b, p, _adj = winner
@@ -1473,16 +1489,10 @@ def _run_evolution_locked(
                 if r.dev_score is not None:
                     champion_dev_score = r.dev_score
                 promoted = True
-                promo_log = (
+                _log(
                     f"  PROMOTED candidate {r.candidate_id}: F {champion_fitness_before:.3f} -> {f:.3f} "
                     f"(dF={b.delta_observed:.4f}, p={p:.4f}, Holm family={len(p_values)})"
                 )
-                if winner_fpr_flagged is not None:
-                    cand_fpr, champ_fpr = winner_fpr_flagged
-                    promo_log += (
-                        f"  [FPR REGRESSION: {champ_fpr:.1%} -> {cand_fpr:.1%}, FLAGGED FOR REVIEW]"
-                    )
-                _log(promo_log)
 
         history.append(
             GenerationRecord(gen, champion_candidate_id, champion_score, promoted, candidates_tried)
