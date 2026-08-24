@@ -146,6 +146,11 @@ TLS-like detector already exists and is already computed.
    reporting, or explicitly decide not to and record why. Low cost either way since the detector
    and its F(q) score already exist; this is a documentation decision window that closes once the
    holdout run starts (ENDPOINT.md's own rule).
+
+   **DONE — 2026-08-24.** Decided: disclose. `evaluate-holdout --include-secondary-tls-like` now
+   defaults to `True` (was `False`); `docs/ENDPOINT.md`'s Amendments section records the dated
+   entry. Non-primary, non-gating — the primary decision rule (beats/rivals-BLS) is unchanged.
+   This also finalizes item 6 below.
 5. **Wire FPR into promotion (gating, not just display)** — still the standing gap flagged in
    README's Limitations: nothing currently stops a candidate from gaming `recall_score` by being
    trigger-happy on the no-injection control. Independent of the plateau work; can proceed in

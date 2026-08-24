@@ -234,7 +234,7 @@ def run_holdout_evaluation(
     funnel_config: FunnelConfig,
     max_candidate_runtime_seconds: float,
     max_workers: int = 1,
-    include_secondary_tls_like: bool = False,
+    include_secondary_tls_like: bool = True,
 ) -> HoldoutReport:
     """Full preregistered endpoint procedure: select the entrant, evaluate it and BLS on
     identical holdout items, and apply the primary decision rule. `funnel_config` must already be
@@ -242,8 +242,8 @@ def run_holdout_evaluation(
     that override itself, so callers can't forget which config they passed.
 
     `include_secondary_tls_like`: computes the non-primary entrant-vs-TLS-like contextual number
-    too (docs/ENDPOINT.md Amendments) -- see cli/main.py's evaluate-holdout command for the
-    amendment-recording requirement that gates using this against REAL holdout data."""
+    too, per docs/ENDPOINT.md's Amendments entry disclosing it as default context (not a gating
+    claim). Set False to omit it."""
     n_holdout_stars = len(manifest.stars_in_split(SplitName.HOLDOUT))
     entrant = select_entrant(store, scope_key, selection_config, seed)
 

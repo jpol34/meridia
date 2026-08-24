@@ -62,4 +62,11 @@ The run happens once. The result is reported whatever it is.
 
 ## Amendments
 
-(none)
+- **[2026-08-24]** Added entrant-vs-TLS-like as disclosed secondary context in the final holdout
+  report (`evaluate-holdout --include-secondary-tls-like`, now the default). This is NOT a second
+  primary claim and does not gate or alter the decision rule above — the primary claim remains
+  beats/rivals-BLS only. Rationale: TLS is the field's actual modern baseline (literature review,
+  `docs/ROADMAP.md` Finding 3) — disclosing the entrant-vs-TLS-like number lets a domain-literate
+  reader judge the result against the real state of the art without diluting the preregistered
+  primary claim. Recorded before the holdout run begins, per this document's own amendment-timing
+  rule.

@@ -253,7 +253,43 @@ def test_run_holdout_evaluation_primary_and_secondary_with_no_archive_side_effec
     assert archive_rows_after == archive_rows_before
 
 
-def test_run_holdout_evaluation_secondary_omitted_by_default(store, tmp_path, monkeypatch):
+def test_run_holdout_evaluation_secondary_included_by_default(store, tmp_path, monkeypatch):
+    candidate_id = _insert_candidate(store, source_code="DETECTOR = 'entrant'")
+    store.insert_archive_entry(
+        "mh1:fh1", "sig-baseline", None, 0.199, 0.10, 0.5, 0.4, 0.3, 0, "baseline", 0, "run1"
+    )
+    store.insert_archive_entry(
+        "mh1:fh1", "sig-entrant", candidate_id, 0.50, 0.10, 0.5, 0.4, 0.3, 40, "active", 1, "run1"
+    )
+    rows = [
+        {"tic_id": "h0", "seed": 42, "case": "weak", "top_score": 5.0, "status": "recovered"},
+        {"tic_id": "h0", "seed": 500042, "case": "control", "top_score": 1.0, "status": None},
+    ]
+    tls_rows = [
+        {"tic_id": "h0", "seed": 42, "case": "weak", "top_score": 4.0, "status": "recovered"},
+        {"tic_id": "h0", "seed": 500042, "case": "control", "top_score": 1.2, "status": None},
+    ]
+
+    monkeypatch.setattr(holdout_module, "evaluate_entrant_on_holdout", lambda *a, **k: rows)
+    monkeypatch.setattr(holdout_module, "evaluate_bls_on_holdout", lambda *a, **k: rows)
+    monkeypatch.setattr(holdout_module, "evaluate_tls_like_on_holdout", lambda *a, **k: tls_rows)
+
+    report = run_holdout_evaluation(
+        store,
+        "mh1:fh1",
+        SelectionConfig(),
+        _manifest_with_holdout(1),
+        tmp_path,
+        seed=42,
+        funnel_config=holdout_funnel_config(FunnelConfig()),
+        max_candidate_runtime_seconds=300.0,
+    )
+
+    assert report.secondary is not None
+    assert report.secondary.fitness_tls_like is not None
+
+
+def test_run_holdout_evaluation_secondary_omitted_when_excluded(store, tmp_path, monkeypatch):
     candidate_id = _insert_candidate(store, source_code="DETECTOR = 'entrant'")
     store.insert_archive_entry(
         "mh1:fh1", "sig-baseline", None, 0.199, 0.10, 0.5, 0.4, 0.3, 0, "baseline", 0, "run1"
@@ -280,6 +316,7 @@ def test_run_holdout_evaluation_secondary_omitted_by_default(store, tmp_path, mo
         seed=42,
         funnel_config=holdout_funnel_config(FunnelConfig()),
         max_candidate_runtime_seconds=300.0,
+        include_secondary_tls_like=False,
     )
 
     assert report.secondary is None

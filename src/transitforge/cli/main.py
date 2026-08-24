@@ -600,12 +600,12 @@ def evaluate_holdout(
         help="Per-star process pool size for the trusted-detector passes",
     ),
     include_secondary_tls_like: bool = typer.Option(
-        False,
-        "--include-secondary-tls-like",
-        help="Also compute the non-primary entrant-vs-TLS-like contextual number. Per "
-        "docs/ENDPOINT.md, this is NOT part of the preregistered procedure until a dated "
-        "Amendments entry records it -- add that entry BEFORE passing this flag against real "
-        "holdout data (fixtures/tests are unaffected).",
+        True,
+        "--include-secondary-tls-like/--exclude-secondary-tls-like",
+        help="Also compute the non-primary entrant-vs-TLS-like contextual number. On by default "
+        "per docs/ENDPOINT.md's Amendments entry disclosing it as default context (not a gating "
+        "claim -- the primary decision is unaffected). Pass --exclude-secondary-tls-like to omit "
+        "it.",
     ),
     allow_holdout: bool = typer.Option(
         False,
