@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import Future
 from datetime import UTC, datetime
 
 import pytest
@@ -144,6 +145,63 @@ def _fake_sandbox_always_wrong(source, time, flux, flux_err, timeout_seconds, **
 
 def _fake_sandbox_crash(source, time, flux, flux_err, timeout_seconds, **kwargs):
     return SandboxResult(None, "boom", False, False, 0.01)
+
+
+class _FakeDeadWorkerPool:
+    """Mimics CandidateWorkerPool's dead-worker/timeout resolution (sandbox/pool.py's
+    _handle_dead_worker and _monitor_loop): resolves with case_flux_result=None, paired with a
+    SandboxResult carrying an error. This is the real trigger for a live-run crash --
+    `AttributeError: 'NoneType' object has no attribute 'true_period_days'` -- in _run_stage's
+    consumer loop before it accounted for this case; `_InlineSandboxPool` (the default,
+    thread-based fallback every other test here exercises) never produces this combination, so it
+    can only be reproduced with a fake pool shaped like the real subprocess pool's contract."""
+
+    def submit(self, item, prepare_fn, timeout_seconds):
+        entry, case, sd = item
+        future = Future()
+        future.set_result(
+            (
+                entry,
+                case,
+                sd,
+                None,
+                SandboxResult(
+                    None, "sandbox worker died (timed out or crashed)", True, False, 0.01
+                ),
+            )
+        )
+        return future
+
+    def cancel_pending(self) -> None:
+        pass
+
+
+def test_stage_survives_dead_worker_with_no_case_flux_result(
+    monkeypatch, make_synthetic_light_curve
+):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    manifest = _manifest(["d1"], [])
+    star_cache = _PreparedStarCache()
+
+    outcome = fn_module._run_stage(
+        _VALID_CANDIDATE_SOURCE,
+        manifest.stars_in_split(SplitName.DEV),
+        ".",
+        1,
+        FunnelConfig(),
+        300.0,
+        star_cache,
+        _FakeDeadWorkerPool(),
+        crash_tolerant=True,
+        stage_name="stage2",
+    )
+
+    # A single dev star means 1/1 items crash -- exceeds max_crash_fraction, so the stage is
+    # reported as crashed. The point of this test is that reaching this return at all (rather than
+    # an unhandled AttributeError) proves the None case_flux_result is now handled.
+    assert outcome.crashed is True
+    assert "crash rate" in outcome.crash_error
+    assert outcome.rows == []
 
 
 def test_stage0_rejects_invalid_static_source():

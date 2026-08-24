@@ -538,7 +538,7 @@ def _run_stage(
     def _emit_event(entry, case, sd, case_flux_result, sandbox_result) -> None:
         if on_evaluation is None:
             return
-        true_period = case_flux_result.true_period_days
+        true_period = case_flux_result.true_period_days if case_flux_result is not None else None
         if sandbox_result.error is not None:
             event_status, event_score = "crashed", None
         else:
@@ -571,9 +571,9 @@ def _run_stage(
                     if sandbox_result.error is None and event_top is not None
                     else None
                 ),
-                inclination_deg=case_flux_result.inclination_deg,
-                a_rs=case_flux_result.a_rs,
-                duration_days=case_flux_result.duration_days,
+                inclination_deg=case_flux_result.inclination_deg if case_flux_result else None,
+                a_rs=case_flux_result.a_rs if case_flux_result else None,
+                duration_days=case_flux_result.duration_days if case_flux_result else None,
             )
         )
 
@@ -586,7 +586,11 @@ def _run_stage(
         if result is None:
             continue  # star infra failure, or never dispatched (pool cancelled it) -- skip
         entry, case, sd, case_flux_result, sandbox_result = result
-        true_period = case_flux_result.true_period_days
+        # case_flux_result is None exactly when the worker died/timed out before preparation
+        # info could be attached to the result (sandbox/pool.py's _handle_dead_worker and
+        # _monitor_loop timeout/RSS paths) -- always paired with sandbox_result.error set, so
+        # this item is unconditionally treated as a crash below; true_period is simply unknown.
+        true_period = case_flux_result.true_period_days if case_flux_result is not None else None
 
         if sandbox_result.killed_by_shutdown:
             continue  # pool torn down mid-item -- not a real crash, no event/row/count
