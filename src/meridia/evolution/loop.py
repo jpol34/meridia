@@ -417,8 +417,11 @@ def _evaluate_one_candidate(
 
         try:
             response = llm_provider.generate(SYSTEM_PROMPT, messages)
-        finally:
+        except Exception:
+            # Nothing was committed to the store -- safe (and necessary, or a failed call would
+            # hold its reservation forever) to release immediately.
             tracker.release_reservation(gen, llm_provider.model, joined)
+            raise
 
         cost = estimate_cost_usd(
             response.model,
@@ -440,6 +443,12 @@ def _evaluate_one_candidate(
             response.cache_creation_input_tokens,
             response.cache_read_input_tokens,
         )
+        # Release only AFTER the real call is committed (matches BudgetTracker's documented
+        # contract, budgets.py) -- releasing right after generate() returns, before the commit,
+        # opens a window where a concurrent candidate's check_before_llm_call sees the reservation
+        # already gone but the commit not yet visible in total_llm_calls_this_generation, letting
+        # it slip through and overshoot max_llm_calls_per_generation by one call.
+        tracker.release_reservation(gen, llm_provider.model, joined)
 
         last_response_text = response.text
         parsed = extract_hypothesis_and_code(response.text)
