@@ -3,6 +3,8 @@ from __future__ import annotations
 import pytest
 
 from transitforge.evolution.run_health import (
+    CACHE_FLAG_MIN_CALLS,
+    CACHE_HIT_RATE_FLAG,
     DUPLICATE_EVAL_EVENTS_FLAG,
     TOP2_PARENT_SHARE_FLAG,
     TRUNCATION_RATE_FLAG,
@@ -146,6 +148,60 @@ def test_build_run_health_report_flags_and_reuses_pr1_pr2_pr3(store, db_path):
     assert any("top2_parent_share" in f for f in report.flags)
     # Budget proximity: $0.06 of $0.06 max = 100% -- must warn.
     assert report.budget_proximity_warnings
+
+
+def test_cache_flag_fires_when_hit_rate_near_zero_across_enough_calls(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
+    for _ in range(CACHE_FLAG_MIN_CALLS):
+        store.insert_llm_call(
+            None,
+            1,
+            "claude-sonnet-5",
+            1000,
+            50,
+            0.01,
+            "run1",
+            cache_creation_input_tokens=100,
+            cache_read_input_tokens=0,
+        )
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+
+    assert report.cache_hit_rate == pytest.approx(0.0)
+    assert report.cache_hit_rate < CACHE_HIT_RATE_FLAG
+    assert any("cache_hit_rate" in f for f in report.flags)
+
+
+def test_cache_flag_does_not_fire_below_min_call_threshold(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
+    for _ in range(CACHE_FLAG_MIN_CALLS - 1):
+        store.insert_llm_call(
+            None,
+            1,
+            "claude-sonnet-5",
+            1000,
+            50,
+            0.01,
+            "run1",
+            cache_creation_input_tokens=100,
+            cache_read_input_tokens=0,
+        )
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+
+    assert report.cache_hit_rate == pytest.approx(0.0)
+    assert not any("cache_hit_rate" in f for f in report.flags)
+
+
+def test_cache_flag_does_not_fire_when_cache_columns_are_null(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
+    for _ in range(CACHE_FLAG_MIN_CALLS):
+        store.insert_llm_call(None, 1, "claude-sonnet-5", 1000, 50, 0.01, "run1")
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+
+    assert report.cache_hit_rate is None
+    assert not any("cache_hit_rate" in f for f in report.flags)
 
 
 def test_most_recent_run_id_picks_latest_started(store, db_path):

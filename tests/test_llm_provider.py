@@ -93,3 +93,79 @@ def test_estimate_cost_usd_cache_tokens_fall_back_to_multipliers_when_unpriced()
         cache_creation_input_tokens=1000,
     )
     assert read_only_cost < plain_input_cost < write_only_cost
+
+
+def test_estimate_cost_usd_1h_write_tokens_use_explicit_pricing_when_present():
+    pricing = {
+        "fake-model": {
+            "input_usd_per_1k": 1.0,
+            "output_usd_per_1k": 2.0,
+            "cache_write_usd_per_1k": 3.0,
+            "cache_write_1h_usd_per_1k": 5.0,
+            "cache_read_usd_per_1k": 0.5,
+        }
+    }
+    cost = estimate_cost_usd(
+        "fake-model",
+        input_tokens=0,
+        output_tokens=0,
+        pricing=pricing,
+        cache_creation_input_tokens=1000,
+        cache_creation_1h_input_tokens=1000,
+    )
+    assert cost == pytest.approx(5.0)
+
+
+def test_estimate_cost_usd_1h_write_tokens_fall_back_to_2x_multiplier_when_unpriced():
+    # _PRICING has no cache_write_1h_usd_per_1k -- falls back to 2x plain input.
+    cost = estimate_cost_usd(
+        "fake-model",
+        input_tokens=0,
+        output_tokens=0,
+        pricing=_PRICING,
+        cache_creation_input_tokens=1000,
+        cache_creation_1h_input_tokens=1000,
+    )
+    assert cost == pytest.approx(1.0 * 2.0)
+
+
+def test_estimate_cost_usd_splits_mixed_5m_and_1h_write_tokens():
+    pricing = {
+        "fake-model": {
+            "input_usd_per_1k": 1.0,
+            "output_usd_per_1k": 2.0,
+            "cache_write_usd_per_1k": 3.0,
+            "cache_write_1h_usd_per_1k": 5.0,
+            "cache_read_usd_per_1k": 0.5,
+        }
+    }
+    cost = estimate_cost_usd(
+        "fake-model",
+        input_tokens=0,
+        output_tokens=0,
+        pricing=pricing,
+        cache_creation_input_tokens=1000,
+        cache_creation_1h_input_tokens=400,
+    )
+    # 600 tokens at the 5m rate (3.0/1k) + 400 tokens at the 1h rate (5.0/1k)
+    assert cost == pytest.approx(0.6 * 3.0 + 0.4 * 5.0)
+
+
+def test_estimate_cost_usd_cache_creation_1h_defaults_to_zero():
+    # Existing calls that don't pass cache_creation_1h_input_tokens are unaffected.
+    with_default = estimate_cost_usd(
+        "fake-model",
+        input_tokens=0,
+        output_tokens=0,
+        pricing=_PRICING,
+        cache_creation_input_tokens=1000,
+    )
+    explicit_zero = estimate_cost_usd(
+        "fake-model",
+        input_tokens=0,
+        output_tokens=0,
+        pricing=_PRICING,
+        cache_creation_input_tokens=1000,
+        cache_creation_1h_input_tokens=0,
+    )
+    assert with_default == pytest.approx(explicit_zero)
