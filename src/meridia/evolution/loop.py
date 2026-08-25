@@ -311,6 +311,8 @@ def _program_block_for(entry: ArchiveEntry, label: str, best: ArchiveEntry, univ
         recall_by_case_view["weak"] = {"recall": entry.recall_weak}
     if entry.recall_moderate is not None:
         recall_by_case_view["moderate"] = {"recall": entry.recall_moderate}
+    if entry.recall_easy is not None:
+        recall_by_case_view["easy"] = {"recall": entry.recall_easy}
     return build_program_block(
         label,
         entry.source_code or BASELINE_SOURCE_DESCRIPTION,
@@ -451,6 +453,8 @@ def _evaluate_one_candidate(
             run_id,
             response.cache_creation_input_tokens,
             response.cache_read_input_tokens,
+            f"{SYSTEM_PROMPT}\n\n{joined}",
+            response.text,
         )
         # Release only AFTER the real call is committed (matches BudgetTracker's documented
         # contract, budgets.py) -- releasing right after generate() returns, before the commit,

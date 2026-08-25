@@ -32,6 +32,13 @@ import numpy as np
 _RECOVERED_STATUSES = ("exact", "harmonic")
 # The cases fitness (and signatures) are computed over -- same pair recall_score uses.
 FITNESS_CASES = ("weak", "moderate")
+# Cases surfaced in thresholded_recall_by_case's output beyond FITNESS_CASES, for display only
+# (archive.py/prompts.py). "easy" is deliberately excluded from FITNESS_CASES/fitness()/the
+# signature universe (that's unchanged), but the raw recall number is real and was previously
+# only computed transiently in loop.py for the monotonicity-warning log line, never archived or
+# shown to the LLM -- so a genuine "recall gets worse as difficulty gets easier" bug was
+# invisible to the model even though the archive digest already had room to show it.
+DISPLAY_CASES = FITNESS_CASES + ("easy",)
 CONTROL_CASE = "control"
 
 
@@ -67,14 +74,15 @@ def _row_recovered(row: dict, tau: float) -> bool:
 
 def thresholded_recall_by_case(rows: list[dict], q: float) -> dict[str, dict] | None:
     """Per-case recall counting a row recovered only if its status matches AND its top_score
-    clears tau_q. Returns {case: {"n": int, "recall": float}} for the injected fitness cases,
-    or None when tau_q is undefined (no control rows)."""
+    clears tau_q. Returns {case: {"n": int, "recall": float}} for DISPLAY_CASES (fitness cases
+    plus "easy", for visibility -- see DISPLAY_CASES), or None when tau_q is undefined (no
+    control rows)."""
     tau = matched_fpr_threshold(rows, q)
     if tau is None:
         return None
 
     out: dict[str, dict] = {}
-    for case in FITNESS_CASES:
+    for case in DISPLAY_CASES:
         case_rows = [row for row in rows if row["case"] == case]
         if not case_rows:
             continue
@@ -86,11 +94,16 @@ def thresholded_recall_by_case(rows: list[dict], q: float) -> dict[str, dict] | 
 def fitness(rows: list[dict], q: float) -> float | None:
     """F(q) = mean of the thresholded weak and moderate recalls -- the same case weighting as
     the legacy recall_score, so trajectories stay comparable across the metric change. None when
-    undefined (no control rows, or no weak/moderate rows)."""
+    undefined (no control rows, or no weak/moderate rows). Only averages FITNESS_CASES entries --
+    thresholded_recall_by_case's output may also carry "easy" (DISPLAY_CASES), which must never
+    feed fitness/selection, just the prompt/archive display."""
     by_case = thresholded_recall_by_case(rows, q)
     if not by_case:
         return None
-    return sum(entry["recall"] for entry in by_case.values()) / len(by_case)
+    scores = [by_case[case]["recall"] for case in FITNESS_CASES if case in by_case]
+    if not scores:
+        return None
+    return sum(scores) / len(scores)
 
 
 ItemKey = tuple[str, int, str]  # (tic_id, seed, case)

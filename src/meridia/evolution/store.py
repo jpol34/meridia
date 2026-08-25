@@ -133,6 +133,7 @@ CREATE TABLE IF NOT EXISTS archive (
     threshold REAL,
     recall_weak REAL,
     recall_moderate REAL,
+    recall_easy REAL,
     source_len INTEGER NOT NULL,
     status TEXT NOT NULL,
     inserted_generation INTEGER,
@@ -371,6 +372,22 @@ _MIGRATIONS = [
     "ALTER TABLE archive ADD COLUMN fpr REAL",
     "ALTER TABLE archive ADD COLUMN fpr_gated_vs_champion_fpr REAL",
     "ALTER TABLE archive ADD COLUMN fpr_gated INTEGER",
+    # insert_llm_call only ever recorded token counts/cost, never the actual prompt/response text
+    # (candidates.raw_response_text captures the FINAL attempt's output, but not the prompt sent,
+    # and not any earlier repair-retry attempt within the same candidate). Needed to inspect what's
+    # actually being sent to the model and judge whether it matches the project's stated goals,
+    # not just its cost. NULL for all pre-migration rows.
+    "ALTER TABLE llm_calls ADD COLUMN prompt_text TEXT",
+    "ALTER TABLE llm_calls ADD COLUMN response_text TEXT",
+    # fitness.py::thresholded_recall_by_case has always computed an "easy" recall alongside
+    # weak/moderate (loop.py used it transiently for the "vs baseline: easy X%..." log line and
+    # monotonicity_warning), but archive.py never persisted it -- only recall_weak/recall_moderate
+    # were archived, so build_program_block's per-case breakdown in the LLM prompt could only ever
+    # show "moderate recall X%, weak recall Y%", never the easy number. That meant a real,
+    # already-computed "recall gets worse on easier signals" signal (visible in every deploy log's
+    # non-monotonic-recall warning) was structurally invisible to the model. NULL for all
+    # pre-migration rows and for any row where thresholded_recall_by_case had no easy-case rows.
+    "ALTER TABLE archive ADD COLUMN recall_easy REAL",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -771,13 +788,15 @@ class EvolutionStore:
         run_id: str | None = None,
         cache_creation_input_tokens: int | None = None,
         cache_read_input_tokens: int | None = None,
+        prompt_text: str | None = None,
+        response_text: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO llm_calls "
                 "(candidate_id, generation, model, input_tokens, output_tokens, estimated_cost_usd, created_at, run_id, "
-                " cache_creation_input_tokens, cache_read_input_tokens) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " cache_creation_input_tokens, cache_read_input_tokens, prompt_text, response_text) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     candidate_id,
                     generation,
@@ -789,6 +808,8 @@ class EvolutionStore:
                     run_id,
                     cache_creation_input_tokens,
                     cache_read_input_tokens,
+                    prompt_text,
+                    response_text,
                 ),
             )
             self._conn.commit()
@@ -1138,13 +1159,14 @@ class EvolutionStore:
         fpr: float | None = None,
         fpr_gated_vs_champion_fpr: float | None = None,
         fpr_gated: bool | None = None,
+        recall_easy: float | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO archive (scope_key, cluster_signature, candidate_id, fitness, q, threshold, "
                 " recall_weak, recall_moderate, source_len, status, inserted_generation, run_id, created_at, "
-                " fpr, fpr_gated_vs_champion_fpr, fpr_gated) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " fpr, fpr_gated_vs_champion_fpr, fpr_gated, recall_easy) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     scope_key,
                     cluster_signature,
@@ -1162,6 +1184,7 @@ class EvolutionStore:
                     fpr,
                     fpr_gated_vs_champion_fpr,
                     None if fpr_gated is None else int(fpr_gated),
+                    recall_easy,
                 ),
             )
             self._conn.commit()
@@ -1218,8 +1241,8 @@ class EvolutionStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT a.id AS archive_id, a.cluster_signature AS signature, a.candidate_id, "
-                "       a.fitness, a.threshold, a.recall_weak, a.recall_moderate, a.source_len, "
-                "       a.status, c.hypothesis, c.source_code, "
+                "       a.fitness, a.threshold, a.recall_weak, a.recall_moderate, a.recall_easy, "
+                "       a.source_len, a.status, c.hypothesis, c.source_code, "
                 "       a.fpr, a.fpr_gated_vs_champion_fpr, a.fpr_gated "
                 "FROM archive a LEFT JOIN candidates c ON c.id = a.candidate_id "
                 "WHERE a.scope_key = ? AND a.status != 'evicted' "
