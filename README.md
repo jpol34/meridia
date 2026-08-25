@@ -121,7 +121,9 @@ src/meridia/
     evolution/        store.py (SQLite: candidates/candidate_metrics/llm_calls), budgets.py
                         (Budgets, BudgetTracker — worst-case preflight cost check), funnel.py
                         (Stage 0-3 staged benchmarking funnel), context.py (compact LLM context
-                        building), loop.py (the generation loop, champion promotion)
+                        building), loop.py (the generation loop, champion promotion),
+                        carry_over.py (re-seeds a new archive scope from an old scope's surviving
+                        representatives across a manifest/funnel-config/seed change)
     utils/            timing.py (Timer / RunStats — wall/CPU/peak-memory)
     serve/            app.py (FastAPI REST + WebSocket API over the live evolve.db), queries.py
                         (read-only SQLite queries, isolated from EvolutionStore's writer
@@ -131,7 +133,7 @@ src/meridia/
                         (live Three.js particle viewer — see "Live particle viewer" below)
     cli/              main.py (typer CLI: `demo`, `prepare-data`, `benchmark-baseline`, `evolve`,
                         `benchmark-reference`, `evaluate-holdout`, `replay-candidate`, `replay`,
-                        `analyze-run`, `watch`, `serve`, `dashboard`)
+                        `carry-over-archive`, `analyze-run`, `watch`, `serve`, `dashboard`)
 configs/
     smoke_dataset.yaml (curated ~150-star smoke dataset), budgets.yaml, funnel.yaml,
     llm_pricing.yaml (approximate, user-verify pricing for budget estimation)
@@ -188,10 +190,15 @@ meridia benchmark-baseline [--dataset-manifest PATH] [--cache-dir PATH] [--outpu
 meridia evolve [--generations INT] [--population INT] [--dataset-manifest PATH]
     [--cache-dir PATH] [--model TEXT] [--budgets-config PATH] [--funnel-config PATH]
     [--pricing-config PATH] [--seed INT] [--output-dir PATH] [--fresh-start] [--resume]
+    [--no-carry-over]
 
 meridia evaluate-holdout [--dataset-manifest PATH] [--cache-dir PATH] [--funnel-config PATH]
     [--selection-config PATH] [--budgets-config PATH] [--seed INT] [--workers INT]
     [--include-secondary-tls-like / --exclude-secondary-tls-like] [--allow-holdout]
+
+meridia carry-over-archive [--from-run-id TEXT | --from-scope-key TEXT] [--dataset-manifest PATH]
+    [--cache-dir PATH] [--funnel-config PATH] [--selection-config PATH] [--budgets-config PATH]
+    [--seed INT] [--workers INT] [--top-k INT] [--dry-run] [--max-wall-seconds FLOAT]
 
 meridia analyze-run --run-id TEXT [--cache-dir PATH]
 
@@ -212,6 +219,17 @@ behind its own `--allow-holdout` safety flag — it selects the archive's best e
 and BLS on identical sealed-holdout items, and reports the paired-bootstrap primary decision plus
 (by default, since 2026-08-24) a non-primary entrant-vs-TLS-like contextual comparison. Not yet run
 for real as of this writing.
+
+The archive is scoped by `manifest_hash:funnel_config_hash:seed` (see `evolution/archive.py`'s
+module docstring) — changing the star manifest, funnel config, or seed starts a fresh, disjoint
+archive scope with no history, since a behavioral signature is only valid for the item universe it
+was scored against. `evolve` now auto-detects this (its own scope has zero active archive entries
+yet, and it isn't a `--resume`/`--fresh-start`/`--no-carry-over` invocation) and automatically
+carries forward the most recent other-scope run's surviving archive representatives, re-evaluating
+each one against the new universe rather than discarding evolutionary progress — see
+`evolution/carry_over.py` and RESEARCH_LOG.md's 2026-08-25 entry. `carry-over-archive` is the
+manual/standalone equivalent (useful for a compute-free `--dry-run` preview, or for repairing an
+already-warm scope the auto-trigger won't touch).
 
 Command names are flat (`prepare-data`, `benchmark-baseline`, `evolve`), not the spec's
 illustrative nested `benchmark baseline` — Typer collapses a Typer sub-app with exactly one

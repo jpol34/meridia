@@ -1480,6 +1480,20 @@ class EvolutionStore:
             "val_raw_rows": last_raw_rows,
         }
 
+    def get_run_scope(self, run_id: str) -> tuple[str, str, int] | None:
+        """(manifest_hash, funnel_config_hash, seed) for `run_id`, or None if the run doesn't
+        exist or predates the hash migration (either hash NULL) -- a legacy run's scope_key can't
+        be reconstructed this way; callers needing one must use the `--from-scope-key` escape
+        hatch instead."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT manifest_hash, funnel_config_hash, seed FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None or row["manifest_hash"] is None or row["funnel_config_hash"] is None:
+                return None
+            return (row["manifest_hash"], row["funnel_config_hash"], row["seed"])
+
     def get_run_config(self, run_id: str) -> tuple[int, str] | None:
         """(population, model) as recorded for `run_id` at `insert_run` time -- used by
         `run_evolution`'s resume path to reject a `--resume` invocation whose `population`/
@@ -1492,6 +1506,38 @@ class EvolutionStore:
                 "SELECT population, model FROM runs WHERE run_id = ?", (run_id,)
             ).fetchone()
             return (row["population"], row["model"]) if row else None
+
+    def most_recent_different_scope_run(
+        self, manifest_hash: str, funnel_config_hash: str, seed: int, exclude_run_id: str
+    ) -> dict | None:
+        """The most recently-started run whose (manifest_hash, funnel_config_hash, seed) differs
+        from the given scope, excluding `exclude_run_id` and any run with a NULL hash (predates
+        the hash migration -- not a comparable scope). Used by `evolve`'s carry-over auto-trigger
+        (see evolution/carry_over.py) to find what to carry FROM when the current run's own scope
+        is cold; returns None if no such run exists (e.g. the very first run ever, or every other
+        run shares this exact scope)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT run_id, manifest_hash, funnel_config_hash, seed FROM runs "
+                "WHERE run_id != ? AND manifest_hash IS NOT NULL AND funnel_config_hash IS NOT NULL "
+                "AND NOT (manifest_hash = ? AND funnel_config_hash = ? AND seed = ?) "
+                "ORDER BY started_at DESC LIMIT 1",
+                (exclude_run_id, manifest_hash, funnel_config_hash, seed),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def has_prior_carry_over(self, manifest_hash: str, funnel_config_hash: str, seed: int) -> bool:
+        """True if a standalone `carry-over-archive` run (dataset_name='carry-over', see
+        cli/main.py) already targeted this exact scope -- re-running the command is safe
+        (signatures are deterministic, so re-inserted candidates land as `cluster_member` dupes)
+        but wasteful, so the CLI warns rather than silently repeating the compute."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM runs WHERE dataset_name = 'carry-over' "
+                "AND manifest_hash = ? AND funnel_config_hash = ? AND seed = ? LIMIT 1",
+                (manifest_hash, funnel_config_hash, seed),
+            ).fetchone()
+            return row is not None
 
     def get_completed_evaluation_rows(
         self, candidate_id: int, stage: str

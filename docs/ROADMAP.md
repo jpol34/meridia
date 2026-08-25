@@ -204,6 +204,18 @@ TLS-like detector already exists and is already computed.
    `RESEARCH_LOG.md`'s 2026-08-24 entry. This is sourcing/caching only — no `evolve` run on the
    expanded set, no `configs/budgets.yaml` change; options (ii)/(iii) and the actual go/no-go on
    running a search here remain separate, later decisions.
+
+   **Scope stability rule — added 2026-08-25.** This 100→150 expansion silently reset the
+   champion lineage: candidate 52's ~26-generation history in the 100-star scope was abandoned
+   for a fresh candidate 166 lineage, because the archive is keyed by
+   `scope_key = manifest_hash:funnel_config_hash:seed` (`archive.py`) and nobody decided on
+   purpose to discard the old lineage — it was an unnoticed side effect of `manifest_hash`
+   changing. This has now happened twice (once here, once earlier via a funnel_config change).
+   **Any future change to the star manifest, funnel config, or seed resets the archive to a
+   fresh scope.** `evolve` now auto-detects a cold new scope and carries forward the prior
+   scope's surviving archive representatives automatically (re-evaluated against the new
+   universe — see `evolution/carry_over.py`); the person making the change must still call out
+   in the RESEARCH_LOG entry what carried over and what didn't, not rely on the log output alone.
 8. **Grazing-transit difficulty tier (b > 0.8)** — untested failure mode, real rework of
    `injection/sampling.py`'s rejection-sampling logic needed. Lower urgency than 1-6; a dataset-
    design improvement, not a selection-pressure one.

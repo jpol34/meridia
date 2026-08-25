@@ -21,6 +21,7 @@ from meridia.detectors.baseline.bls import BLSDetector
 from meridia.evaluation.baseline_benchmark import recall_by_case, run_baseline_benchmark
 from meridia.evaluation.controls import control_realization_seeds, scramble_control_flux
 from meridia.evolution.archive import (
+    ACTIVE_STATUS,
     REFERENCE_STATUS,
     Archive,
     ArchiveEntry,
@@ -28,6 +29,7 @@ from meridia.evolution.archive import (
     _hash64,
 )
 from meridia.evolution.budgets import Budgets, BudgetTracker
+from meridia.evolution.carry_over import carry_over_archive
 from meridia.evolution.context import (
     false_positive_rate,
     format_recall_delta,
@@ -225,6 +227,13 @@ def _hash_funnel_config(funnel_config: FunnelConfig) -> str:
     )
     payload = funnel_config.model_dump_json() + detector_payload
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def scope_key_for(manifest: DatasetManifest, funnel_config: FunnelConfig, seed: int) -> str:
+    """Public wrapper around the archive scope_key formula (see archive.py's module docstring) --
+    callers outside this module (CLI printing, carry-over) should compute it this way rather than
+    duplicating `_hash_manifest`/`_hash_funnel_config` calls inline."""
+    return f"{_hash_manifest(manifest)}:{_hash_funnel_config(funnel_config)}:{seed}"
 
 
 def _hash_selection_config(selection: SelectionConfig) -> str:
@@ -1080,6 +1089,7 @@ def run_evolution(
     on_progress: Callable[[str], None] | None = None,
     fresh_start: bool = False,
     resume: bool = False,
+    no_carry_over: bool = False,
 ) -> EvolutionSummary:
     """Thin wrapper around `_run_evolution_locked`: resolves the `run_id` (a fresh `uuid4()`, or
     -- under `resume=True` -- the most recent UNFINISHED prior run whose (manifest_hash, seed,
@@ -1156,6 +1166,7 @@ def run_evolution(
             on_progress=on_progress,
             fresh_start=fresh_start,
             resume=resume,
+            no_carry_over=no_carry_over,
             run_id=run_id,
             start_generation=start_generation,
             manifest_hash=manifest_hash,
@@ -1182,6 +1193,7 @@ def _run_evolution_locked(
     start_generation: int,
     manifest_hash: str,
     funnel_config_hash: str,
+    no_carry_over: bool = False,
 ) -> EvolutionSummary:
     """Archive-driven selection (see evolution/archive.py): every stage3-passing candidate joins
     a behavioral-signature-clustered archive seeded with the BLS baseline, each generation's
@@ -1263,6 +1275,46 @@ def _run_evolution_locked(
         f"Archive: {len(archive.sampleable())} cluster(s); baseline F(q={selection.q})="
         f"{baseline_scored.fitness:.3f} (tau={baseline_scored.threshold:.4g})"
     )
+
+    # Auto-carry-over (docs/ROADMAP.md's "Scope stability" note): if this run's own scope has no
+    # active archive entries yet (a genuinely cold target -- baseline-only is still cold) and this
+    # isn't a resume/fresh-start/--no-carry-over invocation, look for the most recent OTHER-scope
+    # run and re-seed this scope's archive from its surviving representatives rather than starting
+    # cold. Gating on "target scope is cold" (not "scope differs from the last run") is what makes
+    # this idempotent and immune to thrashing between alternating scopes (e.g. smoke vs. a real
+    # manifest) -- see carry_over.py's module docstring and the plan's design-decisions section.
+    if not resume and not fresh_start and not no_carry_over:
+        already_warm = any(e.status == ACTIVE_STATUS for e in archive.entries)
+        if not already_warm:
+            prior_run = store.most_recent_different_scope_run(
+                manifest_hash, funnel_config_hash, seed, run_id
+            )
+            if prior_run is not None:
+                from_scope_key = (
+                    f"{prior_run['manifest_hash']}:{prior_run['funnel_config_hash']}:"
+                    f"{prior_run['seed']}"
+                )
+                _log(
+                    f"New scope (was {from_scope_key}) -- auto-carrying over prior archive "
+                    "representatives before generation 1 ..."
+                )
+                carry_report = carry_over_archive(
+                    store,
+                    from_scope_key,
+                    archive,
+                    funnel_config,
+                    manifest,
+                    cache_dir,
+                    seed,
+                    run_id,
+                    baseline_dev_score,
+                    star_cache,
+                    budgets.max_candidate_runtime_seconds,
+                    budgets.max_concurrent_evaluations_per_candidate,
+                    log=_log,
+                )
+                for line in carry_report.summary_lines():
+                    _log(line)
 
     champion_val_rows = baseline_val_rows
     champion_fitness = baseline_scored.fitness or 0.0

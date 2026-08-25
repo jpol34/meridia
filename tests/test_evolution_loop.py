@@ -13,6 +13,7 @@ import pytest
 
 from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from meridia.data.splits import SplitName, SplitRatios
+from meridia.evolution import carry_over as carry_over_module
 from meridia.evolution import loop as loop_module
 from meridia.evolution.archive import SelectionConfig
 from meridia.evolution.budgets import Budgets
@@ -1559,13 +1560,16 @@ def test_two_seeds_same_manifest_and_funnel_config_do_not_pool_into_one_archive_
     from the ambient seed), so pooling them would compare signatures computed over incomparable
     universes."""
     _patch_baseline(monkeypatch)
-    monkeypatch.setattr(
-        loop_module,
-        "run_funnel",
-        lambda source_code, manifest, cache_dir, seed, *a, **kw: _passing_funnel_result_for_seed(
-            0.5, seed
-        ),
-    )
+
+    # Patched in BOTH loop_module's and carry_over_module's own imported bindings -- each module
+    # imports `run_funnel` directly from funnel.py, so patching one name doesn't intercept the
+    # other's calls. The second run_evolution call below has a different seed, which is itself a
+    # scope change, so evolve's auto-carry-over (see carry_over.py) also calls run_funnel.
+    def _fake_run_funnel(source_code, manifest, cache_dir, seed, *a, **kw):
+        return _passing_funnel_result_for_seed(0.5, seed)
+
+    monkeypatch.setattr(loop_module, "run_funnel", _fake_run_funnel)
+    monkeypatch.setattr(carry_over_module, "run_funnel", _fake_run_funnel)
 
     manifest = _manifest()
     funnel_config = FunnelConfig()
@@ -1685,9 +1689,16 @@ def test_different_seed_does_not_reuse_champion(monkeypatch, store):
     """A different seed on the second invocation must fall back to the fresh BLS baseline as
     gen-0's champion, despite a promoted champion existing for the original seed."""
     _patch_baseline(monkeypatch)
-    monkeypatch.setattr(
-        loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5, all_recovered=True)
-    )
+
+    # Patched in both loop_module's and carry_over_module's own imported bindings -- the second
+    # run below has a different seed (a scope change), so evolve's auto-carry-over also calls
+    # run_funnel; carrying a candidate over does not affect champion resumption (a separate
+    # mechanism), so this test's assertion is unaffected by carry-over being enabled.
+    def _fake_run_funnel(*a, **kw):
+        return _passing_funnel_result(0.5, all_recovered=True)
+
+    monkeypatch.setattr(loop_module, "run_funnel", _fake_run_funnel)
+    monkeypatch.setattr(carry_over_module, "run_funnel", _fake_run_funnel)
 
     budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
     funnel_config = FunnelConfig(min_champion_margin=0.0625)

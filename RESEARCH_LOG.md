@@ -1440,3 +1440,106 @@ explanations than they were. The real driver remains open. A follow-up run on th
 (this PR + the stage0-validation-repair fix, both merged after this run completed) is the natural
 next real-world check on whether either fix actually changes the pattern, not just a theoretical
 improvement.
+
+## 2026-08-25 — Archive scope-change carry-over, plus scope_key visibility
+
+Follow-up to the 100->150 dataset expansion above: reviewing that expansion surfaced that it had
+silently reset the champion lineage. The archive is scoped by `scope_key =
+manifest_hash:funnel_config_hash:seed` (`archive.py`), and `manifest_hash` changing when the star
+list grew meant candidate 52's ~26-generation, multi-run history in the 100-star scope was
+abandoned for a fresh candidate 166 lineage in the new 150-star scope -- confirmed via direct
+`evolve.db` queries, not just doc claims. Nobody decided this on purpose; it was an unnoticed side
+effect of the scoping mechanism, and it had already happened once before (an earlier
+`funnel_config_hash` change, `b147d8b5`->`5ccebc35`). A baseline BLS recall benchmark (segmenting
+the original 100 stars vs. the 50 new ones, Fisher's exact test per difficulty case) ruled out a
+sourcing-bias confound between the cohorts (all p > 0.1) -- the reset itself, not dataset
+composition, was the real problem.
+
+Three fork-dispatched research agents (before any code was written) confirmed: (a) a carry-over
+mechanism is technically feasible -- the item universe is a growable set
+(`fitness.py::item_universe_from_rows`), and every candidate's full source code is retained
+(`store.get_all_source_code`); (b) the reset was never a deliberate decision; (c) further near-term
+fragmentation is more likely to come from `funnel_config_hash` tuning than dataset growth, and the
+confirmatory holdout campaign needs a frozen scope anyway. Plan reviewed twice via `/plan-review`
+(plan-critic, adversarial) before and after a design change -- both passes caught real, code-
+grounded issues that materially changed the shipped design; see below.
+
+**What shipped:**
+
+1. **Scope visibility.** `analyze-run` (`run_health.py`'s `RunHealthReport`), `evaluate-holdout`,
+   and `evolve` now all print the run's `scope_key` unconditionally -- previously computed
+   internally in places but never surfaced to a human. `docs/ROADMAP.md` gained a "Scope
+   stability" rule documenting that any manifest/funnel-config/seed change resets the archive to a
+   fresh scope, and that this must be called out explicitly in the RESEARCH_LOG entry making the
+   change (this entry is that call-out, for the mechanism itself).
+
+2. **`evolution/carry_over.py`**: re-seeds a new scope's archive from an old scope's active
+   representatives (`store.get_active_archive`, deduplicated cluster survivors only -- not every
+   candidate ever tried), re-evaluating each one's stored source code through the real funnel
+   (`run_funnel` -> `score_rows`, the same path `replay-candidate` uses) against the NEW universe,
+   since a behavioral signature is only valid for the universe it was scored against -- there is no
+   shortcut, re-evaluation costs the same compute as any newly-generated candidate. Bounded by a
+   capacity preflight (never re-evaluates more than the target scope has room for, computed the
+   same way `Archive._evict_if_over_capacity` counts occupancy: active + baseline, excluding
+   reference entries) and a wall-clock ceiling (`max_wall_seconds`, since this step makes no LLM
+   calls and runs before generation 1, so `BudgetTracker` does not account for it at all).
+
+3. **`meridia carry-over-archive`** CLI command: the standalone/manual entry point, with
+   `--dry-run` (compute-free preview), `--top-k`, `--max-wall-seconds`, and a `--from-scope-key`
+   escape hatch for runs predating the hash migration. Creates a real `runs` row
+   (`dataset_name="carry-over"`) for its own operation so carried candidates are visible to every
+   run-scoped view (`serve/queries.py`, `run_health`) rather than orphaned or mislabeled.
+
+4. **`evolve` auto-trigger, no flag.** The first design (an opt-in `--seeded-from-run-id` flag)
+   was rejected during review: an opt-in flag reintroduces the exact "nobody remembered to do it"
+   failure mode as the original bug. The shipped design instead auto-detects a scope change and
+   carries over automatically, gated on the CURRENT run's own scope having zero active archive
+   entries yet (not merely "scope differs from the last run") -- this distinction matters because
+   `evolve`'s own default `--dataset-manifest` is the smoke manifest, so a naive "differs from last
+   run" trigger would auto-carry real-scope reps into the smoke scope on every quick smoke run and
+   then carry back on the next real run, an alternating-scope thrash loop found by the second
+   adversarial review pass. Gating on "target scope is cold" makes repeated/alternating invocations
+   idempotent instead. `--no-carry-over` (implied by the existing `--fresh-start`) opts out
+   entirely, for a deliberate cold start such as the confirmatory holdout campaign.
+
+**Issues the two `/plan-review` passes caught before this was built** (both via plan-critic on
+fable, code-grounded against the live `evolve.db` and source, not abstract critique):
+- Pass 1: carrying all 31 of the 100-star scope's active reps into the 150-star scope (which
+  already held 28 active reps against a capacity of 32) would have paid full funnel compute for
+  ~28 candidates only to have them evicted immediately -- fixed via the capacity preflight and
+  fitness-descending ordering. `status="carried_over"` would have crashed `serve/queries.py`'s
+  unguarded `effective_state` call (no status enum recognizes it) -- fixed by reusing the existing
+  `"stage3"` status. The originally-cited reuse target (`_evaluate_one_candidate`) was entangled
+  with LLM prompt-building and unusable -- the real reusable path is `replay-candidate`'s
+  (`ensure_baseline_rows` -> `run_funnel` -> `score_rows`). A missing `store.update_stage3_fitness`
+  call would have left carried candidates invisible to `replay.py`'s membership reconstruction.
+- Pass 2 (after the flag-to-auto-trigger redesign): the naive "most recent run regardless of
+  scope" trigger would thrash between the smoke and real manifests (above). A claimed `_run_lock`
+  re-acquisition inside `carry_over_archive` would have self-deadlocked (the lock is non-reentrant,
+  keyed by run_id, already held by the caller) -- removed; documented instead as a real, unsolved
+  concurrency gap for the standalone CLI path. `get_active_archive`'s filter is `status !=
+  'evicted'`, not "active only" -- it also returns the baseline/reference rows, which would have
+  been mis-counted as ordinary candidates and mis-counted in the capacity preflight (corrected
+  available-slots figure for the 150-star scope: 3, not the initially-assumed ~4). The standalone
+  command had nowhere to record a `run_id` for its own writes -- fixed via a dedicated `runs` row.
+
+**Verified live** (scratch copy of `evolve.db`, not the production file): `--dry-run` from the
+100-star scope into the current 150-star scope reported exactly 31 active reps considered and 3
+available slots -- matching the corrected preflight math derived during review. A real (non-dry-
+run), `--top-k 1` carry-over re-evaluated candidate 163 (fitness 0.521 in the 100-star scope)
+against the actual 150-star manifest and landed it as new candidate 196 with a real, DIFFERENT
+fitness (0.432) -- confirming re-evaluation (not signature copying) actually happened, and that
+the full write path (`insert_run` -> `insert_candidate` -> `insert_metrics` -> `archive.insert` ->
+`update_stage3_fitness`) is correct end to end. Running the dry-run again afterward correctly
+reported only 2 slots remaining and warned that a prior carry-over already targeted this scope.
+Full test suite (466 tests) passes; two pre-existing tests broke initially not from a logic bug but
+a monkeypatch-scoping gap (`carry_over.py` imports `run_funnel` independently from `funnel.py`,
+same as `loop.py` does, so patching `loop_module.run_funnel` didn't cover the new call site once a
+seed change -- itself a scope change -- triggered auto-carry-over inside those tests); fixed by
+patching both bindings, a legitimate test update given carry-over is now real `run_evolution`
+behavior, not a new bug.
+
+**Not yet verified live:** `evolve`'s auto-trigger firing organically against a genuinely fresh
+scope end-to-end (would require a real, billed `evolve` invocation against a new manifest/funnel-
+config) -- deferred pending explicit go-ahead, per this project's cost-awareness norm around real
+API spend.
