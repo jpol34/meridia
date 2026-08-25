@@ -1,4 +1,4 @@
-# Archive-selection dials for `transitforge evolve` (evolution/archive.py::SelectionConfig).
+# Archive-selection dials for `meridia evolve` (evolution/archive.py::SelectionConfig).
 #
 # q: target false-positive rate for the matched-FPR fitness F(q) = mean thresholded
 # weak/moderate recall, thresholding each candidate's detections at the (1-q) quantile of its

@@ -6,8 +6,8 @@ import dataclasses
 
 import pytest
 
-from transitforge.evolution.replay import format_report, replay_history
-from transitforge.evolution.store import EvolutionStore
+from meridia.evolution.replay import format_report, replay_history
+from meridia.evolution.store import EvolutionStore
 
 
 def _control_row(tic_id, seed, score):

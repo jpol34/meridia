@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import pytest
 
-from transitforge.evolution.pilot_criteria import (
+from meridia.evolution.pilot_criteria import (
     MIN_ACTIVE_CLUSTERS_BEYOND_BASELINE,
     build_pilot_criteria_report,
 )
-from transitforge.evolution.store import EvolutionStore
+from meridia.evolution.store import EvolutionStore
 
 
 @pytest.fixture

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from transitforge.llm.provider import LLMProvider, LLMResponse, estimate_cost_usd
+from meridia.llm.provider import LLMProvider, LLMResponse, estimate_cost_usd
 
 _PRICING = {
     "fake-model": {"input_usd_per_1k": 1.0, "output_usd_per_1k": 2.0},

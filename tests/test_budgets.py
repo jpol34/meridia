@@ -4,8 +4,8 @@ import threading
 
 import yaml
 
-from transitforge.evolution.budgets import Budgets, BudgetTracker, load_budgets
-from transitforge.evolution.store import EvolutionStore
+from meridia.evolution.budgets import Budgets, BudgetTracker, load_budgets
+from meridia.evolution.store import EvolutionStore
 
 _PRICING = {"fake-model": {"input_usd_per_1k": 1.0, "output_usd_per_1k": 1.0}}
 

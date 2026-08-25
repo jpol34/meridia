@@ -4,17 +4,17 @@ from datetime import UTC, datetime
 
 import pytest
 
-from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
-from transitforge.data.splits import SplitName, SplitRatios
-from transitforge.detectors.baseline.bls import BLSDetector
-from transitforge.evaluation import baseline_benchmark as bb_module
-from transitforge.evaluation.baseline_benchmark import (
+from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
+from meridia.data.splits import SplitName, SplitRatios
+from meridia.detectors.baseline.bls import BLSDetector
+from meridia.evaluation import baseline_benchmark as bb_module
+from meridia.evaluation.baseline_benchmark import (
     StarBenchmarkOutcome,
     compute_throughput,
     recall_by_case,
     run_baseline_benchmark,
 )
-from transitforge.preprocessing.clean import CleaningReport
+from meridia.preprocessing.clean import CleaningReport
 
 
 def _manifest_for(tic_ids):

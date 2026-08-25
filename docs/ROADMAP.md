@@ -86,7 +86,7 @@ TLS-like detector already exists and is already computed.
    contingent on what this run shows.
 
    **DONE — 2026-08-24, via existing data, no new run needed.** Before launching a fresh pilot,
-   `transitforge analyze-run --pilot-criteria` (added in #40, scope-key bug fixed in #41) was run
+   `meridia analyze-run --pilot-criteria` (added in #40, scope-key bug fixed in #41) was run
    against two runs already sitting in the shared `evolve.db` from an earlier session on current
    master: `a720b8a72b624ef08f552d2aad7f1b92` (5 gen, pop 4, $6.91, completed) and
    `88185e43554240edaea9f401acbaa5af` (5 gen requested, 3 run, $3.61, budget-capped). Both PASS

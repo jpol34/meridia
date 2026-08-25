@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import pytest
 
-from transitforge.cli.watch import (
+from meridia.cli.watch import (
     _anomalous_null_status_count,
     _candidates_dispatched_this_generation,
     _live_truncation_rate,
@@ -14,8 +14,8 @@ from transitforge.cli.watch import (
     _totals_unresolved_reason,
     expected_stage_evaluations,
 )
-from transitforge.evolution.funnel import FunnelConfig
-from transitforge.evolution.store import EvolutionStore
+from meridia.evolution.funnel import FunnelConfig
+from meridia.evolution.store import EvolutionStore
 
 
 def test_stage1_uses_min_of_configured_and_available_dev_stars():

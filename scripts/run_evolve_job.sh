@@ -13,7 +13,7 @@
 # upload whatever state exists, not abort silently and lose the run.
 set -uo pipefail
 
-CACHE_DIR="${CACHE_DIR:-.cache/transitforge}"
+CACHE_DIR="${CACHE_DIR:-.cache/meridia}"
 DATASET_MANIFEST="${DATASET_MANIFEST:?DATASET_MANIFEST env var is required (path under CACHE_DIR)}"
 BUDGETS_CONFIG="${BUDGETS_CONFIG:-configs/budgets.railway.yaml}"
 FUNNEL_CONFIG="${FUNNEL_CONFIG:-configs/funnel.yaml}"
@@ -88,13 +88,13 @@ upload_state() {
 }
 
 # --- 4. Start the serve sidecar ------------------------------------------------------------------
-# `transitforge serve` refuses to start (exit 1) unless evolve.db already exists, and evolve
+# `meridia serve` refuses to start (exit 1) unless evolve.db already exists, and evolve
 # won't create it until step 6 -- so ensure the schema exists now (idempotent: evolve's own
 # EvolutionStore().init_schema() call is a no-op against an already-initialized DB) rather than
 # racing evolve to create it or polling for a file that may not appear for a while.
-python -c "from transitforge.evolution.store import EvolutionStore; EvolutionStore('${CACHE_DIR}/experiments/evolve.db').init_schema()"
+python -c "from meridia.evolution.store import EvolutionStore; EvolutionStore('${CACHE_DIR}/experiments/evolve.db').init_schema()"
 
-transitforge serve --cache-dir "${CACHE_DIR}" --host 0.0.0.0 --port "${SERVE_PORT}" &
+meridia serve --cache-dir "${CACHE_DIR}" --host 0.0.0.0 --port "${SERVE_PORT}" &
 SERVE_PID=$!
 
 # --- periodic mid-run safety snapshot, backgrounded alongside the sidecar -----------------------
@@ -123,7 +123,7 @@ if [ "${EVOLVE_FRESH_START}" = "1" ]; then
     FRESH_START_FLAG="--fresh-start"
 fi
 
-transitforge evolve \
+meridia evolve \
     --generations "${EVOLVE_GENERATIONS}" \
     --population "${EVOLVE_POPULATION}" \
     --dataset-manifest "${CACHE_DIR}/${DATASET_MANIFEST}" \

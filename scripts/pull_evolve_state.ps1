@@ -12,10 +12,10 @@
     usage), then extract.
 
 .PARAMETER CacheDir
-    Local cache directory (default: .cache/transitforge).
+    Local cache directory (default: .cache/meridia).
 
 .PARAMETER StateRepo
-    GitHub repo the state release lives in, "owner/repo" (default: jpol34/transitforge).
+    GitHub repo the state release lives in, "owner/repo" (default: jpol34/meridia).
 
 .PARAMETER ReleaseTag
     Release tag to pull from (default: evolve-state).
@@ -24,8 +24,8 @@
     Release asset filename (default: evolve-state.tar.gz).
 #>
 param(
-    [string]$CacheDir = ".cache/transitforge",
-    [string]$StateRepo = "jpol34/transitforge",
+    [string]$CacheDir = ".cache/meridia",
+    [string]$StateRepo = "jpol34/meridia",
     [string]$ReleaseTag = "evolve-state",
     [string]$Asset = "evolve-state.tar.gz"
 )

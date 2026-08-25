@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typer.testing import CliRunner
 
-from transitforge.cli.main import app
+from meridia.cli.main import app
 
 runner = CliRunner()
 

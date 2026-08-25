@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from transitforge.injection.inject import InjectionParams
-from transitforge.render.ir_translate import build_organic_scene, build_transit_scene
+from meridia.injection.inject import InjectionParams
+from meridia.render.ir_translate import build_organic_scene, build_transit_scene
 
 
 def _params(**overrides) -> InjectionParams:

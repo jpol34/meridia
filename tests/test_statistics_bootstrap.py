@@ -13,8 +13,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from transitforge.evolution.context import paired_significance_test
-from transitforge.evolution.statistics import holm_reject, paired_bootstrap_delta
+from meridia.evolution.context import paired_significance_test
+from meridia.evolution.statistics import holm_reject, paired_bootstrap_delta
 
 N_STARS = 27
 SEEDS = (42, 1042)

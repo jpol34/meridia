@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from transitforge.evolution.context import (
+from meridia.evolution.context import (
     false_positive_rate,
     format_recall_delta,
     monotonicity_warning,

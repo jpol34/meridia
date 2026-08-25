@@ -11,4 +11,4 @@ RUN pip install --no-cache-dir ".[dashboard]"
 
 EXPOSE 8501
 
-ENTRYPOINT ["python", "-m", "transitforge.dashboard.entrypoint"]
+ENTRYPOINT ["python", "-m", "meridia.dashboard.entrypoint"]

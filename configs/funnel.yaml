@@ -1,4 +1,4 @@
-# Staged benchmarking funnel sizes and promotion thresholds for `transitforge evolve`, tuned to
+# Staged benchmarking funnel sizes and promotion thresholds for `meridia evolve`, tuned to
 # the 100-star smoke dataset (42 dev / 27 validation / 31 holdout stars; expanded from the
 # original ~50-star set -- 20/14/16 -- for better validation-split statistical resolution).
 #

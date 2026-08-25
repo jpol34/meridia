@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from transitforge.data import prepare as prepare_module
-from transitforge.data.cache import CacheManifestEntry
-from transitforge.data.dataset_config import DatasetConfig, StarConfig
-from transitforge.data.download import NoDataFoundError
-from transitforge.data.splits import SplitRatios
+from meridia.data import prepare as prepare_module
+from meridia.data.cache import CacheManifestEntry
+from meridia.data.dataset_config import DatasetConfig, StarConfig
+from meridia.data.download import NoDataFoundError
+from meridia.data.splits import SplitRatios
 
 
 def _fake_cache_entry(tic_id: str, sector: int) -> CacheManifestEntry:

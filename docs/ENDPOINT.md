@@ -1,6 +1,6 @@
 # Preregistered Endpoint: "Does the evolved detector rival BLS?"
 
-This document is the preregistration for TransitForge's single confirmatory analysis. It is
+This document is the preregistration for Meridia's single confirmatory analysis. It is
 written BEFORE the final evolution campaign and must not be edited after the holdout run begins
 (any amendment before that point must be recorded in the Amendments section with a date and
 reason). Everything computed mid-run on the validation split is a SELECTION metric — used to

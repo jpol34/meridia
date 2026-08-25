@@ -13,8 +13,8 @@ dropped -- `_cache_hit` would have returned None for it anyway (matches existing
 star, not a regression), and a future `evolve` run will simply re-download it once, cleanly.
 
 Usage:
-    .venv/Scripts/python.exe scripts/dedupe_cache_manifest.py --cache-dir .cache/transitforge
-    .venv/Scripts/python.exe scripts/dedupe_cache_manifest.py --cache-dir .cache/transitforge --dry-run
+    .venv/Scripts/python.exe scripts/dedupe_cache_manifest.py --cache-dir .cache/meridia
+    .venv/Scripts/python.exe scripts/dedupe_cache_manifest.py --cache-dir .cache/meridia --dry-run
 
 Writes a timestamped backup of the original manifest.json alongside it before overwriting, and is
 safe to re-run (a second run against an already-deduped manifest is a no-op). Run from the same
@@ -29,7 +29,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from transitforge.data.cache import CacheManifest
+from meridia.data.cache import CacheManifest
 
 
 def _parse_args() -> argparse.Namespace:

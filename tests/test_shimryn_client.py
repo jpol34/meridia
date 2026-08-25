@@ -7,8 +7,8 @@ import httpx
 import pytest
 import respx
 
-from transitforge.render.client import ShimrynClient
-from transitforge.render.errors import MissingShimrynURLError, ShimrynRenderError
+from meridia.render.client import ShimrynClient
+from meridia.render.errors import MissingShimrynURLError, ShimrynRenderError
 
 
 def test_missing_base_url_raises():

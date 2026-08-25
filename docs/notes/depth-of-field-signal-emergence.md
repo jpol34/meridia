@@ -30,7 +30,7 @@ follows, just used as a generative/accumulation technique rather than a lens sim
   a canvas across frames — the same primitive this technique needs. No new Shimryn
   capability may be required, or only a small one (adding per-point jitter-disc sampling
   before the additive composite).
-- **Potential simplification of the coherence knob.** TransitForge's current
+- **Potential simplification of the coherence knob.** Meridia's current
   `signal_emergence.py` lerps four separate constants (`harmonic_amp_scale`,
   `fuzz_amp_scale`, `curl_scale`, `elongation_scale`) between chaotic and structured
   endpoints — chosen somewhat ad hoc to get a good visual read. A defocus-radius

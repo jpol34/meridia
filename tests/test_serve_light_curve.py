@@ -3,9 +3,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from transitforge.data.download import DownloadError
-from transitforge.serve import light_curve as light_curve_module
-from transitforge.serve.light_curve import get_light_curve
+from meridia.data.download import DownloadError
+from meridia.serve import light_curve as light_curve_module
+from meridia.serve.light_curve import get_light_curve
 
 
 class _FakeCacheEntry:

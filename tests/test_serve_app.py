@@ -3,10 +3,10 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from transitforge.data.download import DownloadError
-from transitforge.evolution.store import EvolutionStore
-from transitforge.serve import light_curve as light_curve_module
-from transitforge.serve.app import create_app
+from meridia.data.download import DownloadError
+from meridia.evolution.store import EvolutionStore
+from meridia.serve import light_curve as light_curve_module
+from meridia.serve.app import create_app
 
 
 @pytest.fixture

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from transitforge.evolution.state import (
+from meridia.evolution.state import (
     CandidateState,
     InvalidStateTransition,
     assert_valid_transition,

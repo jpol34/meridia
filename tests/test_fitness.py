@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import pandas as pd
 
-from transitforge.evaluation.baseline_benchmark import recall_by_case
-from transitforge.evolution.fitness import (
+from meridia.evaluation.baseline_benchmark import recall_by_case
+from meridia.evolution.fitness import (
     behavioral_signature,
     fitness,
     hamming_distance,
@@ -21,7 +21,7 @@ from transitforge.evolution.fitness import (
     score_rows,
     thresholded_recall_by_case,
 )
-from transitforge.evolution.funnel import recall_score_from_recall_by_case
+from meridia.evolution.funnel import recall_score_from_recall_by_case
 
 STARS = [f"TIC{i}" for i in range(10)]
 SEEDS = (42, 1042)

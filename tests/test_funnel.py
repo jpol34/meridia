@@ -6,17 +6,17 @@ from datetime import UTC, datetime
 
 import pytest
 
-from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
-from transitforge.data.splits import SplitName, SplitRatios
-from transitforge.detectors.base import Candidate, DetectionResult
-from transitforge.evolution import funnel as fn_module
-from transitforge.evolution.funnel import FunnelConfig, _PreparedStarCache, run_funnel
-from transitforge.injection.inject import InjectionParams
-from transitforge.preprocessing.clean import CleaningReport
-from transitforge.sandbox.runner import SandboxResult
+from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
+from meridia.data.splits import SplitName, SplitRatios
+from meridia.detectors.base import Candidate, DetectionResult
+from meridia.evolution import funnel as fn_module
+from meridia.evolution.funnel import FunnelConfig, _PreparedStarCache, run_funnel
+from meridia.injection.inject import InjectionParams
+from meridia.preprocessing.clean import CleaningReport
+from meridia.sandbox.runner import SandboxResult
 
 _VALID_CANDIDATE_SOURCE = """
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class MyDetector:
     name = "test"
@@ -706,7 +706,7 @@ def test_star_cache_get_or_prepare_raises_on_download_timeout(monkeypatch):
     thread. A timed-out attempt must raise DownloadError (which `_eval_one`'s existing
     `except Exception` already treats as a skippable per-star infra failure) instead of blocking
     forever, and must not leave the lock held for other stars."""
-    from transitforge.data.download import DownloadError
+    from meridia.data.download import DownloadError
 
     cache = _PreparedStarCache()
     cache._PREPARE_TIMEOUT_SECONDS = 0.05
@@ -811,7 +811,7 @@ def test_star_cache_unrelated_stars_do_not_serialize(monkeypatch, make_synthetic
 def test_star_cache_timeout_leaves_key_retryable_and_others_unblocked(monkeypatch):
     """A timed-out star stays uncached (retryable) and does not block other stars -- the hang's
     blast radius is confined to its own key."""
-    from transitforge.data.download import DownloadError
+    from meridia.data.download import DownloadError
 
     cache = _PreparedStarCache()
     cache._PREPARE_TIMEOUT_SECONDS = 0.05
