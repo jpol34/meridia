@@ -417,8 +417,11 @@ def _evaluate_one_candidate(
 
         try:
             response = llm_provider.generate(SYSTEM_PROMPT, messages)
-        finally:
+        except Exception:
+            # Nothing was committed to the store -- safe (and necessary, or a failed call would
+            # hold its reservation forever) to release immediately.
             tracker.release_reservation(gen, llm_provider.model, joined)
+            raise
 
         cost = estimate_cost_usd(
             response.model,
@@ -440,6 +443,12 @@ def _evaluate_one_candidate(
             response.cache_creation_input_tokens,
             response.cache_read_input_tokens,
         )
+        # Release only AFTER the real call is committed (matches BudgetTracker's documented
+        # contract, budgets.py) -- releasing right after generate() returns, before the commit,
+        # opens a window where a concurrent candidate's check_before_llm_call sees the reservation
+        # already gone but the commit not yet visible in total_llm_calls_this_generation, letting
+        # it slip through and overshoot max_llm_calls_per_generation by one call.
+        tracker.release_reservation(gen, llm_provider.model, joined)
 
         last_response_text = response.text
         parsed = extract_hypothesis_and_code(response.text)
@@ -979,7 +988,7 @@ def run_reference_benchmark(
     star_cache = _PreparedStarCache()
     manifest_hash = _hash_manifest(manifest)
     funnel_config_hash = _hash_funnel_config(funnel_config)
-    scope_key = f"{manifest_hash}:{funnel_config_hash}"
+    scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
     run_id = "reference-benchmark"
 
     _, baseline_val_rows = ensure_baseline_rows(
@@ -1240,12 +1249,13 @@ def _run_evolution_locked(
     # diagnostic only, never affects promotion. Never touched by champion-resume below.
     baseline_val_recall = recall_by_case(pd.DataFrame(baseline_val_rows)).to_dict(orient="records")
 
-    # The behavioral archive: scoped by (manifest_hash, funnel_config_hash) -- signatures from
-    # different item universes are never comparable -- and persistent across invocations sharing
-    # this DB (same table the dashboard reads). The item universe comes from the baseline's
-    # injected rows: the full validation-star x stage3-seed x fitness-case battery.
+    # The behavioral archive: scoped by (manifest_hash, funnel_config_hash, seed) -- signatures
+    # from different item universes are never comparable, and the universe is itself seed-derived
+    # (stage3's injection realizations come from the ambient seed) -- and persistent across
+    # invocations sharing this DB (same table the dashboard reads). The item universe comes from
+    # the baseline's injected rows: the full validation-star x stage3-seed x fitness-case battery.
     selection = selection_config or SelectionConfig()
-    scope_key = f"{manifest_hash}:{funnel_config_hash}"
+    scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
     universe = item_universe_from_rows([baseline_val_rows])
     archive = Archive(store, scope_key, universe, selection, seed)
     baseline_scored = archive.seed_baseline(baseline_val_rows, run_id)

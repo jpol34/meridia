@@ -38,20 +38,27 @@ class PilotCriteriaReport:
 
 
 def _scope_key_for_run(conn, run_id: str) -> str | None:
-    """Archive entries are scoped by `f"{manifest_hash}:{funnel_config_hash}"`
+    """Archive entries are scoped by `f"{manifest_hash}:{funnel_config_hash}:{seed}"`
     (evolution/archive.py), NOT by run_id: `seed_baseline` inserts the baseline once per scope
     under a synthetic run_id ('reference-benchmark'), and a resumed run's active clusters keep
     whichever run_id first inserted their representative -- they are never re-tagged with a later
     resuming run's run_id. Filtering the archive by run_id therefore silently misses the shared
     baseline and undercounts the archive down to only clusters this run happened to originate,
     not the full pool its own parent-sampling actually drew from. Look up the run's scope from
-    `runs` instead, matching how Archive/replay.py already scope everything else."""
+    `runs` instead, matching how Archive/replay.py already scope everything else. `seed` is part
+    of the scope key because the behavioral-signature universe is itself seed-derived -- two runs
+    sharing a manifest+funnel but different seeds are not comparable."""
     row = conn.execute(
-        "SELECT manifest_hash, funnel_config_hash FROM runs WHERE run_id = ?", (run_id,)
+        "SELECT manifest_hash, funnel_config_hash, seed FROM runs WHERE run_id = ?", (run_id,)
     ).fetchone()
-    if row is None or row["manifest_hash"] is None or row["funnel_config_hash"] is None:
+    if (
+        row is None
+        or row["manifest_hash"] is None
+        or row["funnel_config_hash"] is None
+        or row["seed"] is None
+    ):
         return None
-    return f"{row['manifest_hash']}:{row['funnel_config_hash']}"
+    return f"{row['manifest_hash']}:{row['funnel_config_hash']}:{row['seed']}"
 
 
 def _archive_rows(conn, scope_key: str) -> list:

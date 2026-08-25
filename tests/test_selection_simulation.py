@@ -106,16 +106,16 @@ def test_load_final_archive_fitnesses_excludes_reference_and_evicted(tmp_path):
     )
 
     store.insert_archive_entry(
-        "mh1:fh1", "sig-active", 1, 0.5, 0.1, None, None, None, 10, "active", 1, "run1"
+        "mh1:fh1:42", "sig-active", 1, 0.5, 0.1, None, None, None, 10, "active", 1, "run1"
     )
     store.insert_archive_entry(
-        "mh1:fh1", "sig-baseline", None, 0.3, 0.1, None, None, None, 10, "baseline", 0, "run1"
+        "mh1:fh1:42", "sig-baseline", None, 0.3, 0.1, None, None, None, 10, "baseline", 0, "run1"
     )
     store.insert_archive_entry(
-        "mh1:fh1", "sig-reference", None, 0.9, 0.1, None, None, None, 10, "reference", 1, "run1"
+        "mh1:fh1:42", "sig-reference", None, 0.9, 0.1, None, None, None, 10, "reference", 1, "run1"
     )
     evicted_id = store.insert_archive_entry(
-        "mh1:fh1", "sig-evicted", 2, 0.1, 0.1, None, None, None, 10, "active", 1, "run1"
+        "mh1:fh1:42", "sig-evicted", 2, 0.1, 0.1, None, None, None, 10, "active", 1, "run1"
     )
     store.evict_archive_entry(evicted_id)
 
@@ -146,7 +146,7 @@ def test_load_final_archive_fitnesses_scoped_by_manifest_not_run_id(tmp_path):
     )
 
     store.insert_archive_entry(
-        "mh1:fh1",
+        "mh1:fh1:42",
         "sig-baseline",
         None,
         0.199,
@@ -160,7 +160,7 @@ def test_load_final_archive_fitnesses_scoped_by_manifest_not_run_id(tmp_path):
         "reference-benchmark",
     )
     store.insert_archive_entry(
-        "mh1:fh1", "sig-earlier", 1, 0.4, 0.1, None, None, None, 10, "active", 1, "earlier-run"
+        "mh1:fh1:42", "sig-earlier", 1, 0.4, 0.1, None, None, None, 10, "active", 1, "earlier-run"
     )
 
     fitnesses = load_final_archive_fitnesses(db_path, "run-resumed")
@@ -179,3 +179,47 @@ def test_load_final_archive_fitnesses_no_scope_returns_empty(tmp_path):
     store.close()
 
     assert fitnesses.tolist() == []
+
+
+def test_load_final_archive_fitnesses_isolated_by_seed(tmp_path):
+    """Two runs sharing manifest/funnel_config but differing only in seed must not pool archive
+    fitnesses -- their behavioral-signature universes are computed over different (tic_id, seed,
+    case) items, so comparing/mixing them would be an apples-to-oranges comparison."""
+    db_path = tmp_path / "evolve.db"
+    store = EvolutionStore(db_path)
+    store.init_schema()
+    store.insert_run(
+        "run-seed-1",
+        "2026-08-23T00:00:00",
+        8,
+        4,
+        "claude-sonnet-5",
+        "smoke",
+        1,
+        manifest_hash="mh1",
+        funnel_config_hash="fh1",
+    )
+    store.insert_run(
+        "run-seed-2",
+        "2026-08-23T00:00:00",
+        8,
+        4,
+        "claude-sonnet-5",
+        "smoke",
+        2,
+        manifest_hash="mh1",
+        funnel_config_hash="fh1",
+    )
+    store.insert_archive_entry(
+        "mh1:fh1:1", "sig-active-1", 1, 0.5, 0.1, None, None, None, 10, "active", 1, "run-seed-1"
+    )
+    store.insert_archive_entry(
+        "mh1:fh1:2", "sig-active-2", 1, 0.7, 0.1, None, None, None, 10, "active", 1, "run-seed-2"
+    )
+
+    fitnesses_1 = load_final_archive_fitnesses(db_path, "run-seed-1")
+    fitnesses_2 = load_final_archive_fitnesses(db_path, "run-seed-2")
+    store.close()
+
+    assert fitnesses_1.tolist() == pytest.approx([0.5])
+    assert fitnesses_2.tolist() == pytest.approx([0.7])

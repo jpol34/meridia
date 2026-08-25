@@ -117,8 +117,9 @@ CREATE TABLE IF NOT EXISTS promotion_attempts (
 -- rows since paired_significance_test needs row-level (tic_id, seed, case) pairing, not just the
 -- aggregated recall_score.
 -- Behavioral-signature archive (evolution/archive.py): one row per cluster, scoped by
--- scope_key = manifest_hash:funnel_config_hash (signatures from different item universes are
--- never comparable). status: 'active' | 'baseline' (never evicted, never undercut) |
+-- scope_key = manifest_hash:funnel_config_hash:seed (signatures from different item universes
+-- are never comparable -- and the universe is itself seed-derived, see funnel.py's stage3
+-- injection realizations). status: 'active' | 'baseline' (never evicted, never undercut) |
 -- 'reference' (displayed, never sampled as a parent) | 'evicted'. candidate_id NULL = the BLS
 -- baseline. Cluster MEMBERSHIP beyond the representative is reconstructible from
 -- candidate_metrics.signature -- not duplicated here.
@@ -393,6 +394,54 @@ _DEDUP_INDEX_MIGRATIONS = [
     "ON evaluation_events (candidate_id, stage)",
 ]
 
+# `archive.scope_key` used to be `f"{manifest_hash}:{funnel_config_hash}"` -- it omitted `seed`,
+# even though the behavioral-signature "universe" candidates are clustered/compared over
+# (fitness.py::item_universe_from_rows) is itself seed-derived: stage3 injection realizations are
+# `seed + 1000*i` (funnel.py::run_funnel). Two `evolve` runs launched with different `--seed`
+# (same manifest+funnel config) were therefore pooled into one archive scope despite having
+# computed signatures over different, non-comparable item universes -- an apples-to-oranges
+# comparison that could corrupt novelty detection, cluster membership, and parent sampling. Fixed
+# by folding `seed` into the key everywhere it's constructed (loop.py, cli/main.py,
+# selection_simulation.py, pilot_criteria.py, replay.py), matching the convention
+# get_resumable_champion already used. This is a one-time DATA rewrite (not just a new column), so
+# it follows the `_DEDUP_INDEX_MIGRATIONS` pattern -- guarded by the existence of a new index
+# rather than living in the unconditionally-reapplied `_MIGRATIONS` list above, since an UPDATE
+# touching every archive row must run exactly once, not on every init_schema() call.
+#
+# `archive.run_id` (set at insertion time, independent of `candidate_id`) resolves each row's
+# seed directly via `runs.seed` -- no need to go through `candidate_id`. Rows whose `run_id` isn't
+# present in `runs` (e.g. `run_reference_benchmark`'s synthetic `run_id = "reference-benchmark"`)
+# can't be resolved from stored data. For those: a 'baseline'/'reference' row is left COMPLETELY
+# UNTOUCHED (old scope_key, original status) rather than evicted -- archive.py's own docstring
+# states the baseline cluster must never be evicted ("so parent sampling always has a floor to
+# fall back to"), and flipping one to 'evicted' would both violate that invariant and misrepresent
+# *why* it left the live pool (ordinary fitness-pressure churn vs. an irreconcilable migration
+# artifact). Left alone, it simply becomes inert under a scope_key no future Archive instance will
+# ever construct again -- Archive.seed_baseline is already idempotent per-scope (first insert
+# wins), so the next real invocation against that manifest+funnel+seed correctly reseeds a fresh
+# baseline/reference entry under the new 3-part key. Any other unresolvable row (no invariant
+# protects it) is evicted as usual.
+_ARCHIVE_SCOPE_KEY_SEED_MIGRATIONS = [
+    # `NOT LIKE '%:%:%'` = exactly one colon = still the old 2-part format (safe: manifest_hash/
+    # funnel_config_hash are pure lowercase sha256 hex digests, structurally incapable of
+    # containing a colon, per loop.py::_hash_manifest/_hash_funnel_config) -- guards against
+    # double-applying if this migration is ever re-triggered. The trailing `IS NOT NULL` guard is
+    # defensive: `runs.seed` is nullable in the schema and SQLite's `||` propagates NULL, which
+    # would otherwise silently corrupt a matched row's scope_key to NULL; no current insert_run
+    # caller ever passes a NULL seed, but this makes that failure mode structurally impossible.
+    "UPDATE archive "
+    "SET scope_key = scope_key || ':' || (SELECT seed FROM runs WHERE runs.run_id = archive.run_id) "
+    "WHERE scope_key NOT LIKE '%:%:%' "
+    "AND run_id IN (SELECT run_id FROM runs) "
+    "AND (SELECT seed FROM runs WHERE runs.run_id = archive.run_id) IS NOT NULL",
+    "UPDATE archive "
+    "SET status = 'evicted', evicted_at = datetime('now') "
+    "WHERE scope_key NOT LIKE '%:%:%' "
+    "AND run_id NOT IN (SELECT run_id FROM runs) "
+    "AND status NOT IN ('baseline', 'reference')",
+    "CREATE INDEX IF NOT EXISTS idx_archive_scope_key ON archive (scope_key)",
+]
+
 
 class EvolutionStore:
     """Thin sqlite3 wrapper for candidate lineage, per-stage metrics, LLM call cost/token
@@ -553,6 +602,21 @@ class EvolutionStore:
                         self._conn.execute(migration)
                     except sqlite3.OperationalError:
                         pass  # index/dedup already applied
+            scope_key_index_exists = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+                "AND name = 'idx_archive_scope_key'"
+            ).fetchone()
+            if not scope_key_index_exists:
+                # One-time rewrite of old-format (manifest_hash:funnel_config_hash) scope_key
+                # values to the new (manifest_hash:funnel_config_hash:seed) format -- see
+                # _ARCHIVE_SCOPE_KEY_SEED_MIGRATIONS' comment. Only meaningful the first time this
+                # index is created; every producer writes 3-part keys from here on, so re-scanning
+                # the whole table on every future init_schema() call would be pure wasted I/O.
+                for migration in _ARCHIVE_SCOPE_KEY_SEED_MIGRATIONS:
+                    try:
+                        self._conn.execute(migration)
+                    except sqlite3.OperationalError:
+                        pass  # already applied, or index already exists
             self._conn.commit()
 
     def close(self) -> None:
@@ -1225,7 +1289,8 @@ class EvolutionStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT c.id AS candidate_id, c.generation, c.run_id, c.status, c.hypothesis, "
-                "       c.source_code, m.stage3_raw_rows, r.manifest_hash, r.funnel_config_hash "
+                "       c.source_code, m.stage3_raw_rows, r.manifest_hash, r.funnel_config_hash, "
+                "       r.seed "
                 "FROM candidates c "
                 "JOIN candidate_metrics m ON m.candidate_id = c.id AND m.stage = 'stage3' "
                 "LEFT JOIN runs r ON r.run_id = c.run_id "
@@ -1243,6 +1308,7 @@ class EvolutionStore:
                 "stage3_raw_rows": json.loads(row["stage3_raw_rows"]),
                 "manifest_hash": row["manifest_hash"],
                 "funnel_config_hash": row["funnel_config_hash"],
+                "seed": row["seed"],
             }
             for row in rows
         ]
@@ -1253,13 +1319,15 @@ class EvolutionStore:
         seeds the archive at generation 0."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT cache_key, manifest_hash, funnel_config_hash, val_raw_rows FROM baseline_cache",
+                "SELECT cache_key, manifest_hash, funnel_config_hash, seed, val_raw_rows "
+                "FROM baseline_cache",
             ).fetchall()
         return [
             {
                 "cache_key": row["cache_key"],
                 "manifest_hash": row["manifest_hash"],
                 "funnel_config_hash": row["funnel_config_hash"],
+                "seed": row["seed"],
                 "val_raw_rows": json.loads(row["val_raw_rows"]),
             }
             for row in rows

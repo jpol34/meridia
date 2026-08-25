@@ -337,6 +337,59 @@ def _passing_funnel_result(
     )
 
 
+def _passing_funnel_result_for_seed(score: float, seed: int) -> CandidateFunnelResult:
+    """Like `_passing_funnel_result`, but with the injection/control realization seeds derived
+    from the given ambient `seed` (`seed`, `seed + 1000` for weak/moderate; `seed + 500_000*i` for
+    control) instead of hardcoded to 1/1001 -- needed so a fake candidate's stage3_raw_rows land
+    on the SAME item universe `run_evolution` itself derives for that seed (funnel.py's real
+    `seed + 1000*i`/`_baseline_control_rows` convention), not always seed=1's universe regardless
+    of which seed the test is actually exercising."""
+    n_rec = round(score * 8)
+    items = [
+        (tic, sd, case)
+        for sd in (seed, seed + 1000)
+        for case in ("weak", "moderate")
+        for tic in ("v0", "v1")
+    ]
+    stage3_raw_rows = [
+        {
+            "tic_id": tic,
+            "seed": sd,
+            "case": case,
+            "status": "exact" if i < n_rec else "not_recovered",
+            "true_period_days": 3.5,
+            "top_score": 50.0 if i < n_rec else 3.0,
+        }
+        for i, (tic, sd, case) in enumerate(items)
+    ] + [
+        {
+            "tic_id": tic,
+            "seed": seed + 500_000 * i,
+            "case": "control",
+            "injected_rp_rs": None,
+            "true_period_days": None,
+            "recovered_period_days": None,
+            "status": None,
+            "top_score": 1.0 + 0.1 * i,
+        }
+        for tic in ("v0", "v1")
+        for i in range(8)
+    ]
+    return CandidateFunnelResult(
+        stage_reached="stage3",
+        passed=True,
+        recall_by_case={
+            "stage2": [{"case": "weak", "n": 3, "recall": score, "exact_recall": score}],
+            "stage3": [{"case": "weak", "n": 2, "recall": score, "exact_recall": score}],
+        },
+        recall_score=score,
+        error=None,
+        runtime_exceeded=False,
+        static_violations=[],
+        stage3_raw_rows=stage3_raw_rows,
+    )
+
+
 def test_population_runs_concurrently_and_picks_correct_best_regardless_of_completion_order(
     monkeypatch, store
 ):
@@ -1313,7 +1366,7 @@ def test_fpr_gated_candidate_is_tagged_in_archive_not_just_promotion_attempts(mo
     )
 
     scope_key = (
-        f"{loop_module._hash_manifest(manifest)}:{loop_module._hash_funnel_config(funnel_config)}"
+        f"{loop_module._hash_manifest(manifest)}:{loop_module._hash_funnel_config(funnel_config)}:1"
     )
     gen2_candidate_id = store._conn.execute(
         "SELECT candidate_id FROM promotion_attempts WHERE generation = 2"
@@ -1494,6 +1547,85 @@ def test_cache_miss_still_calls_run_baseline_benchmark_on_different_seed(monkeyp
         pricing=_PRICING,
     )
     assert call_counter["n"] > calls_after_first  # different seed -> real cache miss
+
+
+def test_two_seeds_same_manifest_and_funnel_config_do_not_pool_into_one_archive_scope(
+    monkeypatch, store
+):
+    """Regression test for the archive scope_key seed-scoping bug: two `run_evolution` calls
+    against the same manifest/funnel_config but different `--seed` must land in two disjoint
+    archive scopes, not one pooled scope -- their behavioral-signature universes are computed
+    over different (tic_id, seed, case) items (funnel.py's stage3 injection seeds are derived
+    from the ambient seed), so pooling them would compare signatures computed over incomparable
+    universes."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(
+        loop_module,
+        "run_funnel",
+        lambda source_code, manifest, cache_dir, seed, *a, **kw: _passing_funnel_result_for_seed(
+            0.5, seed
+        ),
+    )
+
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    # A fresh FakeLLMProvider's first call embeds the same "call 1" marker as the first run's --
+    # bump the call counter so the second run's candidate source is distinct, or
+    # Budgets.skip_duplicate_candidates (a GLOBAL, not per-seed, dedup) would skip it before it
+    # ever reaches stage3/gets archived, which is not what this test is checking.
+    provider_2 = FakeLLMProvider()
+    provider_2.calls = 100
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=Path("."),
+        seed=2,
+        llm_provider=provider_2,
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+
+    manifest_hash = loop_module._hash_manifest(manifest)
+    funnel_config_hash = loop_module._hash_funnel_config(funnel_config)
+    old_scope_key = f"{manifest_hash}:{funnel_config_hash}"  # pre-fix, seed-less format
+    scope_key_seed1 = f"{old_scope_key}:1"
+    scope_key_seed2 = f"{old_scope_key}:2"
+
+    assert store.get_active_archive(old_scope_key) == []
+
+    entries_1 = store.get_active_archive(scope_key_seed1)
+    entries_2 = store.get_active_archive(scope_key_seed2)
+    assert entries_1
+    assert entries_2
+
+    candidate_ids_1 = {row["candidate_id"] for row in entries_1 if row["candidate_id"] is not None}
+    candidate_ids_2 = {row["candidate_id"] for row in entries_2 if row["candidate_id"] is not None}
+    assert candidate_ids_1
+    assert candidate_ids_2
+    assert candidate_ids_1.isdisjoint(candidate_ids_2)
+
+    # Each seed's own baseline row is independent -- not shared/pooled across scopes.
+    baseline_1 = [row for row in entries_1 if row["status"] == "baseline"]
+    baseline_2 = [row for row in entries_2 if row["status"] == "baseline"]
+    assert len(baseline_1) == 1
+    assert len(baseline_2) == 1
 
 
 def test_resumed_champion_equals_prior_invocations_promoted_candidate(monkeypatch, store):

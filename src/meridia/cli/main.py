@@ -578,7 +578,7 @@ def evaluate_holdout(
         Path(".cache/meridia/datasets/smoke.json"),
         help="Manifest produced by prepare-data. Must be the SAME manifest the campaign being "
         "evaluated was searched on -- entrant selection resolves the archive scope from "
-        "(manifest, funnel-config), so a different manifest silently finds no candidate.",
+        "(manifest, funnel-config, seed), so a different manifest silently finds no candidate.",
     ),
     cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
     funnel_config_path: Path = typer.Option(
@@ -638,7 +638,7 @@ def evaluate_holdout(
     )
     budgets = load_budgets(budgets_config)
     manifest = DatasetManifest.load(dataset_manifest)
-    scope_key = f"{_hash_manifest(manifest)}:{_hash_funnel_config(funnel_config)}"
+    scope_key = f"{_hash_manifest(manifest)}:{_hash_funnel_config(funnel_config)}:{seed}"
 
     store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
     store.init_schema()

@@ -491,6 +491,93 @@ def test_get_resumable_champion_scoped_by_funnel_config_hash(store):
     assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a") is not None
 
 
+def test_archive_scope_key_seed_migration_backfills_and_evicts(tmp_path):
+    """Legacy archive rows built under the pre-fix `manifest_hash:funnel_config_hash` scope_key
+    format must be backfilled to `manifest_hash:funnel_config_hash:seed` when the seed is
+    resolvable via the row's own run_id -> runs.seed join, and evicted (not backfilled) when it
+    isn't -- EXCEPT baseline/reference rows, which must be left completely untouched rather than
+    evicted (archive.py's own invariant: the baseline cluster must never be evicted). Also checks
+    the migration is idempotent -- a second init_schema() call is a no-op."""
+    import sqlite3
+
+    from meridia.evolution.store import _MIGRATIONS, _SCHEMA
+
+    db_path = tmp_path / "evolve.db"
+    seed_store = EvolutionStore(db_path)
+    # Build the raw schema plus the plain column-adding migrations (needed for runs.manifest_hash/
+    # funnel_config_hash below) WITHOUT running init_schema()'s GUARDED migrations, so the
+    # idx_archive_scope_key completion marker doesn't exist yet when we seed pre-migration rows.
+    seed_store._conn.executescript(_SCHEMA)
+    for migration in _MIGRATIONS:
+        try:
+            seed_store._conn.execute(migration)
+        except sqlite3.OperationalError:
+            pass
+
+    seed_store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "fake-model",
+        "smoke",
+        7,
+        "manifest-hash-a",
+        "funnel-hash-a",
+    )
+    now = "2026-01-01T00:00:00"
+    seed_store._conn.execute(
+        "INSERT INTO archive (scope_key, cluster_signature, candidate_id, fitness, q, "
+        "source_len, status, run_id, created_at) VALUES "
+        "('manifest-hash-a:funnel-hash-a', 'sig-resolvable', 1, 0.5, 0.1, 100, 'active', "
+        "'run1', ?)",
+        (now,),
+    )
+    seed_store._conn.execute(
+        "INSERT INTO archive (scope_key, cluster_signature, candidate_id, fitness, q, "
+        "source_len, status, run_id, created_at) VALUES "
+        "('manifest-hash-a:funnel-hash-a', 'sig-unresolvable-active', 2, 0.5, 0.1, 100, "
+        "'active', 'reference-benchmark', ?)",
+        (now,),
+    )
+    seed_store._conn.execute(
+        "INSERT INTO archive (scope_key, cluster_signature, candidate_id, fitness, q, "
+        "source_len, status, run_id, created_at) VALUES "
+        "('manifest-hash-a:funnel-hash-a', 'sig-baseline', NULL, 0.3, 0.1, 0, "
+        "'baseline', 'reference-benchmark', ?)",
+        (now,),
+    )
+    seed_store._conn.commit()
+
+    seed_store.init_schema()  # first real call -- triggers the guarded backfill/eviction migration
+
+    def _rows():
+        return {
+            row["cluster_signature"]: dict(row)
+            for row in seed_store._conn.execute(
+                "SELECT scope_key, cluster_signature, status, evicted_at FROM archive"
+            ).fetchall()
+        }
+
+    rows = _rows()
+    assert rows["sig-resolvable"]["scope_key"] == "manifest-hash-a:funnel-hash-a:7"
+    assert rows["sig-resolvable"]["status"] == "active"
+    assert rows["sig-resolvable"]["evicted_at"] is None
+
+    assert rows["sig-unresolvable-active"]["scope_key"] == "manifest-hash-a:funnel-hash-a"
+    assert rows["sig-unresolvable-active"]["status"] == "evicted"
+    assert rows["sig-unresolvable-active"]["evicted_at"] is not None
+
+    assert rows["sig-baseline"]["scope_key"] == "manifest-hash-a:funnel-hash-a"
+    assert rows["sig-baseline"]["status"] == "baseline"
+    assert rows["sig-baseline"]["evicted_at"] is None
+
+    seed_store.init_schema()  # idempotency: second call must be a no-op
+    assert _rows() == rows
+
+    seed_store.close()
+
+
 def test_insert_promotion_attempt_round_trip_including_near_miss(store):
     store.insert_run("run1", "2026-01-01T00:00:00", 2, 3, "claude-sonnet-5", "smoke", 42)
     # near-miss: margin not even met

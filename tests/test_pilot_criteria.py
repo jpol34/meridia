@@ -27,13 +27,13 @@ def db_path(store, tmp_path):
 
 def _seed_baseline(store, run_id, fitness=0.199):
     store.insert_archive_entry(
-        "mh1:fh1", "sig-baseline", None, fitness, 0.10, 0.5, 0.4, 0.3, 0, "baseline", 0, run_id
+        "mh1:fh1:42", "sig-baseline", None, fitness, 0.10, 0.5, 0.4, 0.3, 0, "baseline", 0, run_id
     )
 
 
 def _seed_active_cluster(store, run_id, signature, fitness, generation=1):
     store.insert_archive_entry(
-        "mh1:fh1",
+        "mh1:fh1:42",
         signature,
         generation,
         fitness,
@@ -178,7 +178,7 @@ def test_evicted_archive_entries_excluded(store, db_path):
     _seed_baseline(store, run_id, fitness=0.199)
     for i in range(MIN_ACTIVE_CLUSTERS_BEYOND_BASELINE):
         archive_id = store.insert_archive_entry(
-            "mh1:fh1", f"sig-{i}", i + 1, 0.5, 0.10, 0.5, 0.4, 0.3, 200, "active", 1, run_id
+            "mh1:fh1:42", f"sig-{i}", i + 1, 0.5, 0.10, 0.5, 0.4, 0.3, 200, "active", 1, run_id
         )
         if i == 0:
             store.evict_archive_entry(archive_id)
@@ -187,4 +187,70 @@ def test_evicted_archive_entries_excluded(store, db_path):
 
     # One of the three seeded clusters was evicted -- only 2 remain, below the threshold.
     assert report.n_active_clusters == MIN_ACTIVE_CLUSTERS_BEYOND_BASELINE - 1
+
+
+def test_scope_key_isolated_by_seed(store, db_path):
+    """Two runs sharing a manifest/funnel_config but differing only in seed must resolve to
+    disjoint archive scopes -- their behavioral-signature universes are computed over different
+    (tic_id, seed, case) items (funnel.py's stage3 injection seeds derive from the ambient seed),
+    so pooling them would compare incomparable universes."""
+    store.insert_run(
+        "run-seed-1",
+        "2026-08-23T00:00:00",
+        8,
+        4,
+        "claude-sonnet-5",
+        "smoke",
+        1,
+        manifest_hash="mh1",
+        funnel_config_hash="fh1",
+    )
+    store.insert_run(
+        "run-seed-2",
+        "2026-08-23T00:00:00",
+        8,
+        4,
+        "claude-sonnet-5",
+        "smoke",
+        2,
+        manifest_hash="mh1",
+        funnel_config_hash="fh1",
+    )
+    store.insert_archive_entry(
+        "mh1:fh1:1",
+        "sig-baseline-1",
+        None,
+        0.199,
+        0.10,
+        0.5,
+        0.4,
+        0.3,
+        0,
+        "baseline",
+        0,
+        "run-seed-1",
+    )
+    for i in range(MIN_ACTIVE_CLUSTERS_BEYOND_BASELINE):
+        store.insert_archive_entry(
+            "mh1:fh1:1",
+            f"sig1-{i}",
+            i + 1,
+            0.5,
+            0.10,
+            0.5,
+            0.4,
+            0.3,
+            200,
+            "active",
+            1,
+            "run-seed-1",
+        )
+    store.insert_llm_call(None, 1, "claude-sonnet-5", 1000, 500, 1.0, "run-seed-2")
+
+    report = build_pilot_criteria_report(db_path, "run-seed-2", max_external_spend_usd=25.0)
+
+    # run-seed-2's own scope ("mh1:fh1:2") has no archive rows at all -- seed 1's clusters must
+    # not leak in.
+    assert report.n_active_clusters == 0
+    assert report.baseline_fitness is None
     assert not report.clusters_pass

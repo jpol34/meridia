@@ -10,10 +10,14 @@ the same DB twice must produce identical output, because everything here is a pu
 stored rows.
 
 Scoping: signatures are bit-vectors over a (tic_id, seed, case) item universe, so they are only
-comparable between row sets produced under the same dataset manifest and funnel config. Row sets
-are grouped by (manifest_hash, funnel_config_hash) from the `runs` table; legacy rows whose run
-predates those columns group under a shared 'legacy' scope. Universes are the union of items
-seen in a scope -- a candidate missing an item scores 0 for it (crash = not recovered)."""
+comparable between row sets produced under the same dataset manifest, funnel config, AND seed
+(seed is part of the universe's identity too -- stage3's injection realizations, and thus the
+`seed` component of every item, are derived from the ambient run seed). Row sets are grouped by
+(manifest_hash, funnel_config_hash, seed) from the `runs` table; legacy rows whose run predates
+the hash columns group under a shared 'legacy' scope regardless of seed (seed predates the hash
+columns, so a pre-hash-migration row has no meaningful hash pairing to combine it with anyway).
+Universes are the union of items seen in a scope -- a candidate missing an item scores 0 for it
+(crash = not recovered)."""
 
 from __future__ import annotations
 
@@ -54,10 +58,10 @@ class ScopeReport:
     clusters: list[ReplayCluster] = field(default_factory=list)
 
 
-def _scope_key(manifest_hash: str | None, funnel_config_hash: str | None) -> str:
+def _scope_key(manifest_hash: str | None, funnel_config_hash: str | None, seed: int | None) -> str:
     if manifest_hash is None and funnel_config_hash is None:
         return "legacy"
-    return f"{manifest_hash}:{funnel_config_hash}"
+    return f"{manifest_hash}:{funnel_config_hash}:{seed}"
 
 
 def _representative_sort_key(entry: ReplayEntry) -> tuple:
@@ -74,10 +78,10 @@ def replay_history(store: EvolutionStore, q: float = 0.10) -> list[ScopeReport]:
 
     scopes: dict[str, list[tuple[dict, bool]]] = {}
     for entry in baselines:
-        key = _scope_key(entry["manifest_hash"], entry["funnel_config_hash"])
+        key = _scope_key(entry["manifest_hash"], entry["funnel_config_hash"], entry["seed"])
         scopes.setdefault(key, []).append((entry, True))
     for entry in candidates:
-        key = _scope_key(entry["manifest_hash"], entry["funnel_config_hash"])
+        key = _scope_key(entry["manifest_hash"], entry["funnel_config_hash"], entry["seed"])
         scopes.setdefault(key, []).append((entry, False))
 
     reports = []

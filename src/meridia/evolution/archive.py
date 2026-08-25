@@ -14,9 +14,14 @@ run seed, generation, slot). Sampling RNG is seeded per (run_seed, generation, s
 eviction and representative choice break on (source_len, candidate_id). Nothing reads a clock
 or unseeded RNG.
 
-Scoping: an archive instance is bound to one scope_key = f"{manifest_hash}:{funnel_config_hash}"
--- signatures from different item universes are never comparable (different star lists, seed
-counts, or funnel settings change the bit layout), so cross-scope rows are invisible here.
+Scoping: an archive instance is bound to one
+scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}" -- signatures from different item
+universes are never comparable (different star lists, seed values, or funnel settings change the
+bit layout), so cross-scope rows are invisible here. `seed` is part of the key (not just the
+star/funnel-derived components) because stage3's injection realizations -- and therefore every
+ItemKey's `seed` field -- are themselves derived from the run's ambient seed; two runs sharing a
+manifest and funnel config but launched with different `--seed` compute signatures over different,
+non-comparable universes.
 """
 
 from __future__ import annotations
