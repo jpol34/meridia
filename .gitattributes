@@ -1,0 +1,12 @@
+# Force LF line endings for shell scripts, regardless of a checkout machine's core.autocrlf
+# setting -- scripts/run_evolve_job.sh shipped to Railway with CRLF once (a local Windows
+# checkout's autocrlf=true silently rewrote it on pull) and broke bash on the container
+# ($'\r': command not found, then a fatal syntax error). Scoping to the text formats this repo
+# actually ships into Linux containers/CI, not a blanket `* text=auto`, which risks mangling
+# binary fixtures elsewhere in the repo.
+.gitattributes text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+Dockerfile* text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
