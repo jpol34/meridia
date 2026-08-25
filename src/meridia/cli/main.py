@@ -39,6 +39,7 @@ from meridia.evolution.loop import (
     ResumeTargetNotFoundError,
     RunAlreadyInProgressError,
     run_evolution,
+    scope_key_for,
 )
 from meridia.evolution.store import EvolutionStore
 from meridia.injection.inject import InjectionParams, inject_transit
@@ -383,6 +384,18 @@ def evolve(
             "conflicts with --fresh-start."
         ),
     ),
+    no_carry_over: bool = typer.Option(
+        False,
+        "--no-carry-over",
+        help=(
+            "Skip the automatic scope-change carry-over (see docs/ROADMAP.md's 'Scope stability' "
+            "note): normally, if this run's own scope has no active archive entries yet, evolve "
+            "auto-carries-over the most recent other-scope run's surviving representatives before "
+            "generation 1. Pass this for a deliberate cold start (e.g. the confirmatory holdout "
+            "campaign, which needs a frozen scope with no inherited history by design). Implied "
+            "by --fresh-start."
+        ),
+    ),
 ) -> None:
     """Run the autonomous LLM research loop: propose detector variants, sandbox-execute them,
     benchmark through the staged funnel, and select each generation's champion. Never touches
@@ -412,6 +425,9 @@ def evolve(
     store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
     store.init_schema()
 
+    scope_key = scope_key_for(manifest, funnel_config, seed)
+    typer.echo(f"Scope: {scope_key}")
+
     if resume:
         typer.echo(
             f"Resuming evolve: up to {generations} more generation(s) "
@@ -440,6 +456,7 @@ def evolve(
             on_progress=lambda msg: typer.echo(msg),
             fresh_start=fresh_start,
             resume=resume,
+            no_carry_over=no_carry_over or fresh_start,
         )
     except (ResumeTargetNotFoundError, RunAlreadyInProgressError, ResumeConfigMismatchError) as exc:
         store.close()
@@ -620,7 +637,6 @@ def evaluate_holdout(
     on identical holdout items, and report the primary paired-bootstrap decision. Refuses to run
     without --allow-holdout. No archive/store mutation."""
     from meridia.evaluation.holdout import holdout_funnel_config, run_holdout_evaluation
-    from meridia.evolution.loop import _hash_funnel_config, _hash_manifest
 
     if not allow_holdout:
         typer.echo(
@@ -638,7 +654,8 @@ def evaluate_holdout(
     )
     budgets = load_budgets(budgets_config)
     manifest = DatasetManifest.load(dataset_manifest)
-    scope_key = f"{_hash_manifest(manifest)}:{_hash_funnel_config(funnel_config)}:{seed}"
+    scope_key = scope_key_for(manifest, funnel_config, seed)
+    typer.echo(f"Scope: {scope_key}")
 
     store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
     store.init_schema()
@@ -848,6 +865,180 @@ def replay(
     reports = replay_history(store, q=q)
     store.close()
     typer.echo(format_report(reports, q))
+
+
+@app.command(name="carry-over-archive")
+def carry_over_archive_cmd(
+    from_run_id: str | None = typer.Option(
+        None,
+        "--from-run-id",
+        help="A run whose scope to carry FROM (its manifest_hash/funnel_config_hash/seed are "
+        "looked up in evolve.db). Mutually exclusive with --from-scope-key; required unless "
+        "--from-scope-key is given.",
+    ),
+    from_scope_key_opt: str | None = typer.Option(
+        None,
+        "--from-scope-key",
+        help="Escape hatch: the source scope_key directly (manifest_hash:funnel_config_hash:seed) "
+        "-- needed when the source run predates the hash migration and has no queryable hashes.",
+    ),
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/meridia/datasets/smoke.json"), help="The NEW manifest to carry INTO"
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"), "--funnel-config", help="The NEW funnel config to carry INTO"
+    ),
+    selection_config_path: Path = typer.Option(
+        Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
+    ),
+    budgets_config: Path = typer.Option(Path("configs/budgets.yaml"), help="Budget limits YAML"),
+    seed: int = typer.Option(42, help="Injection-parameter sampling seed for the NEW scope"),
+    workers: int = typer.Option(
+        os.cpu_count() or 4, "--workers", help="Per-star process pool size for the baseline pass"
+    ),
+    top_k: int | None = typer.Option(
+        None,
+        "--top-k",
+        help="Cap how many source-scope representatives to re-evaluate (highest fitness first). "
+        "Always additionally capped by the target scope's real available capacity -- passing a "
+        "larger number than that wastes compute on candidates that would just be evicted.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Report which entries would be selected and the target scope's occupancy, without "
+        "evaluating or writing anything. Always run this first.",
+    ),
+    max_wall_seconds: float = typer.Option(
+        3600.0,
+        "--max-wall-seconds",
+        help="Stop starting new re-evaluations once this much wall-clock time has been spent on "
+        "this carry-over operation; remaining entries are reported as skipped, not run.",
+    ),
+) -> None:
+    """Re-seed a NEW scope's archive from an OLD scope's surviving active representatives,
+    re-evaluating each one's stored source code through the real funnel against the new manifest/
+    funnel-config/seed (there is no shortcut: a behavioral signature is only valid for the universe
+    it was scored against). Complements `evolve`'s automatic carry-over (which only fires into a
+    scope with zero active entries) -- this command also works against an already-warm scope, and
+    supports --dry-run for a compute-free preview first."""
+    import uuid
+    from datetime import datetime
+
+    from meridia.evolution.archive import Archive
+    from meridia.evolution.carry_over import carry_over_archive
+    from meridia.evolution.funnel import _PreparedStarCache
+    from meridia.evolution.loop import ensure_baseline_rows, scope_key_for
+
+    if bool(from_run_id) == bool(from_scope_key_opt):
+        typer.echo(
+            "Pass exactly one of --from-run-id or --from-scope-key.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    db_path = cache_dir / "experiments" / "evolve.db"
+    if not db_path.exists():
+        typer.echo(f"No evolve.db found at {db_path}", err=True)
+        raise typer.Exit(code=1)
+
+    store = EvolutionStore(db_path)
+    store.init_schema()
+
+    if from_scope_key_opt is not None:
+        from_scope_key = from_scope_key_opt
+    else:
+        scope = store.get_run_scope(from_run_id)
+        if scope is None:
+            store.close()
+            typer.echo(
+                f"Run {from_run_id!r} not found, or predates the hash migration (NULL "
+                "manifest_hash/funnel_config_hash) -- use --from-scope-key instead.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        from_scope_key = f"{scope[0]}:{scope[1]}:{scope[2]}"
+
+    funnel_config = load_funnel_config(funnel_config_path)
+    selection_config = (
+        load_selection_config(selection_config_path)
+        if selection_config_path.exists()
+        else SelectionConfig()
+    )
+    budgets = load_budgets(budgets_config)
+    manifest = DatasetManifest.load(dataset_manifest)
+    to_scope_key = scope_key_for(manifest, funnel_config, seed)
+    manifest_hash, funnel_config_hash, _ = to_scope_key.split(":", 2)
+    typer.echo(f"Carrying from scope {from_scope_key} into {to_scope_key}")
+
+    if store.has_prior_carry_over(manifest_hash, funnel_config_hash, seed):
+        typer.echo(
+            "Warning: a prior carry-over already targeted this exact scope -- re-running is safe "
+            "(deterministic signatures dedupe as cluster_member) but will re-pay full compute."
+        )
+
+    from meridia.evolution.fitness import item_universe_from_rows
+
+    star_cache = _PreparedStarCache()
+    baseline_dev_score, baseline_val_rows = ensure_baseline_rows(
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        star_cache,
+        log=lambda m: typer.echo(m),
+        max_workers=workers,
+    )
+    universe = item_universe_from_rows([baseline_val_rows])
+
+    if dry_run:
+        # No `runs` row, no baseline-seed write -- a dry run must not touch the store. This means
+        # the reported "available slots" can undercount by up to 1 versus the real run IF the
+        # target scope has never been seeded at all yet (the baseline would occupy one more slot
+        # once genuinely seeded) -- acceptable for a preview; the real run always seeds it first.
+        run_id = "dry-run"
+        target_archive = Archive(store, to_scope_key, universe, selection_config, seed)
+    else:
+        run_id = uuid.uuid4().hex
+        store.insert_run(
+            run_id,
+            datetime.now().isoformat(),
+            0,
+            0,
+            "carry-over",
+            "carry-over",
+            seed,
+            manifest_hash,
+            funnel_config_hash,
+            None,
+        )
+        target_archive = Archive(store, to_scope_key, universe, selection_config, seed)
+        target_archive.seed_baseline(baseline_val_rows, run_id)
+
+    report = carry_over_archive(
+        store,
+        from_scope_key,
+        target_archive,
+        funnel_config,
+        manifest,
+        cache_dir,
+        seed,
+        run_id,
+        baseline_dev_score,
+        star_cache,
+        budgets.max_candidate_runtime_seconds,
+        budgets.max_concurrent_evaluations_per_candidate,
+        top_k=top_k,
+        dry_run=dry_run,
+        max_wall_seconds=max_wall_seconds,
+        log=lambda m: typer.echo(m),
+    )
+    store.close()
+
+    for line in report.summary_lines():
+        typer.echo(line)
 
 
 @app.command(name="analyze-run")

@@ -141,6 +141,7 @@ def _runtime_percentiles(conn: sqlite3.Connection, run_id: str) -> dict[str, flo
 @dataclass
 class RunHealthReport:
     run_id: str
+    scope_key: str | None
     total_cost_usd: float
     total_llm_calls: int
     truncation_rate: float
@@ -172,6 +173,18 @@ def _total_llm_calls(conn: sqlite3.Connection, run_id: str) -> int:
     return int(row["n"])
 
 
+def _scope_key(conn: sqlite3.Connection, run_id: str) -> str | None:
+    """f"{manifest_hash}:{funnel_config_hash}:{seed}" -- see archive.py's module docstring for why
+    this identifies the (non-)comparable universe a run's archive/champion lives in. None when the
+    run predates the hash migration (manifest_hash/funnel_config_hash NULL)."""
+    row = conn.execute(
+        "SELECT manifest_hash, funnel_config_hash, seed FROM runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if row is None or row["manifest_hash"] is None or row["funnel_config_hash"] is None:
+        return None
+    return f"{row['manifest_hash']}:{row['funnel_config_hash']}:{row['seed']}"
+
+
 def build_run_health_report(
     db_path: Path,
     run_id: str,
@@ -182,6 +195,7 @@ def build_run_health_report(
     connection), safe to run against a live-writing `evolve.db` or a `snapshot_once()` copy."""
     conn = _connect(db_path)
     try:
+        scope_key = _scope_key(conn, run_id)
         total_cost_usd = _total_cost_usd(conn, run_id)
         total_llm_calls = _total_llm_calls(conn, run_id)
         truncation_rate_value = truncation_rate(conn, run_id, llm_max_output_tokens)
@@ -232,6 +246,7 @@ def build_run_health_report(
 
     return RunHealthReport(
         run_id=run_id,
+        scope_key=scope_key,
         total_cost_usd=total_cost_usd,
         total_llm_calls=total_llm_calls,
         truncation_rate=truncation_rate_value,
@@ -258,6 +273,7 @@ def most_recent_run_id(db_path: Path) -> str | None:
 def format_report(report: RunHealthReport) -> str:
     lines = [
         f"Run health report: {report.run_id}",
+        f"  Scope: {report.scope_key or '(unknown -- run predates the hash migration)'}",
         f"  Total cost: ${report.total_cost_usd:.4f} ({report.total_llm_calls} LLM calls)",
         f"  Truncation rate: {report.truncation_rate:.1%} "
         "(against the currently-configured cap -- pass the historical cap explicitly for an "
