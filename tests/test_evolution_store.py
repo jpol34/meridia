@@ -5,7 +5,7 @@ import threading
 
 import pytest
 
-from transitforge.evolution.store import EvolutionStore
+from meridia.evolution.store import EvolutionStore
 
 
 @pytest.fixture

@@ -14,8 +14,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from transitforge.data.dataset_manifest import DatasetManifest
-from transitforge.data.download import DownloadError, NoDataFoundError, download_light_curve
+from meridia.data.dataset_manifest import DatasetManifest
+from meridia.data.download import DownloadError, NoDataFoundError, download_light_curve
 
 
 def main() -> int:

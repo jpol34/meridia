@@ -1,6 +1,6 @@
-# TransitForge
+# Meridia
 
-TransitForge is an experiment in whether an LLM-driven **generate → evaluate → analyze failures
+Meridia is an experiment in whether an LLM-driven **generate → evaluate → analyze failures
 → modify → re-evaluate** loop can discover exoplanet transit-detection pipelines that outperform
 a conventional Box Least Squares (BLS) baseline on **weak** transits in real NASA TESS
 light-curve data, at a fixed false-positive rate.
@@ -18,11 +18,11 @@ accounting) — most of that is **not yet built**; see Limitations below.
 
 ## Current status: Milestones 1-4, plus a post-M4 archive-selection redesign
 
-This repository implements the first four milestones: a `transitforge demo` command proving the
-scientific harness works end-to-end on real data (Milestone 1); `transitforge prepare-data` (a
+This repository implements the first four milestones: a `meridia demo` command proving the
+scientific harness works end-to-end on real data (Milestone 1); `meridia prepare-data` (a
 curated, reproducible ~150-star smoke dataset with deterministic dev/validation/holdout splits by
-TIC ID) and `transitforge benchmark-baseline` (BLS baseline recall-by-difficulty metrics and
-throughput measurement across that dataset) (Milestone 2); `transitforge evolve` — an
+TIC ID) and `meridia benchmark-baseline` (BLS baseline recall-by-difficulty metrics and
+throughput measurement across that dataset) (Milestone 2); `meridia evolve` — an
 autonomous LLM research loop that proposes detector variants, executes them in a subprocess
 sandbox, benchmarks them through a staged funnel, and selects each generation's champion
 (Milestone 3); and a Streamlit/Altair evolution dashboard plus expanded SQLite schema
@@ -45,13 +45,13 @@ accurately described by "Milestone 3" above:
   stage3-passing challenger with F above the champion's gets a paired star-level bootstrap
   p-value, Holm-corrected across the family at alpha=0.10, and the highest-F rejector is
   promoted (replacing the earlier uncorrected argmax gate).
-- **A hand-written TLS-like reference detector** (`transitforge benchmark-reference`) runs under
+- **A hand-written TLS-like reference detector** (`meridia benchmark-reference`) runs under
   the exact stage3 protocol and is inserted into the archive as a quarantined positive control
   (`status='reference'` — displayed on the dashboard, never sampled as a parent, never shown to
   the LLM; see `docs/ENDPOINT.md`), giving the archive a real second reference point beyond BLS.
-- **`transitforge replay`** re-scores every stored stage3 candidate under F(q) with zero LLM
+- **`meridia replay`** re-scores every stored stage3 candidate under F(q) with zero LLM
   calls, purely from `evolve.db` — running it twice must produce byte-identical output (the
-  project's determinism check). **`transitforge replay-candidate`** re-runs one stored
+  project's determinism check). **`meridia replay-candidate`** re-runs one stored
   candidate's exact source through the funnel against a different dataset/sample size, as a
   stress test for whether its measured margin holds up.
 - **Per-evaluation idempotent resume**: `evolve --resume` recovers at the level of individual
@@ -73,7 +73,7 @@ accurately described by "Milestone 3" above:
 None of this changes the FPR-gating status noted below (still display-only, not wired into
 promotion) or the dataset-scale limitation.
 
-What `transitforge demo` does:
+What `meridia demo` does:
 
 1. Downloads and locally caches a real TESS SPOC PDCSAP light curve (default target: TIC
    261136679, Pi Mensae, Sector 1) via `lightkurve`.
@@ -95,7 +95,7 @@ What `transitforge demo` does:
 ## Architecture
 
 ```
-src/transitforge/
+src/meridia/
     data/            download.py (lightkurve wrapper + error handling), cache.py (per-file
                         JSON download cache), dataset_config.py (curated star-list YAML schema),
                         splits.py (deterministic dev/validation/holdout assignment by TIC ID),
@@ -163,7 +163,7 @@ recent PyPI wheel of `batman-package`.
 
 ## Environment variables
 
-`ANTHROPIC_API_KEY` is required for `transitforge evolve` (Milestone 3) — it makes real, billed
+`ANTHROPIC_API_KEY` is required for `meridia evolve` (Milestone 3) — it makes real, billed
 calls to the Anthropic API. The CLI loads a `.env` file in the repo root at startup (via
 `python-dotenv`) if present, so the simplest setup is a local `.env` with a single line:
 
@@ -177,29 +177,29 @@ need it.
 ## CLI commands
 
 ```powershell
-transitforge demo [--tic-id TEXT] [--sector INT] [--cache-dir PATH] [--output-dir PATH] [--seed INT]
+meridia demo [--tic-id TEXT] [--sector INT] [--cache-dir PATH] [--output-dir PATH] [--seed INT]
 
-transitforge prepare-data [--dataset-config PATH] [--cache-dir PATH] [--output-manifest PATH]
+meridia prepare-data [--dataset-config PATH] [--cache-dir PATH] [--output-manifest PATH]
     [--seed INT] [--dev-ratio FLOAT] [--validation-ratio FLOAT] [--holdout-ratio FLOAT]
 
-transitforge benchmark-baseline [--dataset-manifest PATH] [--cache-dir PATH] [--output-dir PATH]
+meridia benchmark-baseline [--dataset-manifest PATH] [--cache-dir PATH] [--output-dir PATH]
     [--split dev|validation|holdout ...] [--allow-holdout] [--seed INT]
 
-transitforge evolve [--generations INT] [--population INT] [--dataset-manifest PATH]
+meridia evolve [--generations INT] [--population INT] [--dataset-manifest PATH]
     [--cache-dir PATH] [--model TEXT] [--budgets-config PATH] [--funnel-config PATH]
     [--pricing-config PATH] [--seed INT] [--output-dir PATH] [--fresh-start] [--resume]
 
-transitforge evaluate-holdout [--dataset-manifest PATH] [--cache-dir PATH] [--funnel-config PATH]
+meridia evaluate-holdout [--dataset-manifest PATH] [--cache-dir PATH] [--funnel-config PATH]
     [--selection-config PATH] [--budgets-config PATH] [--seed INT] [--workers INT]
     [--include-secondary-tls-like / --exclude-secondary-tls-like] [--allow-holdout]
 
-transitforge analyze-run --run-id TEXT [--cache-dir PATH]
+meridia analyze-run --run-id TEXT [--cache-dir PATH]
 
-transitforge watch --run-id TEXT [--cache-dir PATH]
+meridia watch --run-id TEXT [--cache-dir PATH]
 
-transitforge serve [--cache-dir PATH] [--host TEXT] [--port INT] [--poll-interval-ms INT]
+meridia serve [--cache-dir PATH] [--host TEXT] [--port INT] [--poll-interval-ms INT]
 
-transitforge dashboard [--cache-dir PATH]
+meridia dashboard [--cache-dir PATH]
 ```
 
 `benchmark-baseline` refuses to include the `holdout` split unless `--allow-holdout` is passed —
@@ -221,7 +221,7 @@ from its examples.
 
 ## Live particle viewer
 
-`transitforge serve` starts a small read-only FastAPI server directly over the live `evolve.db`
+`meridia serve` starts a small read-only FastAPI server directly over the live `evolve.db`
 (no separate copy/sync step — see `serve/queries.py`'s docstring for why it opens its own
 `?mode=ro` connection rather than sharing `EvolutionStore`'s writer). It exists to give a browser
 real-time visibility into an `evolve` run *while it's still running*, instead of only after the
@@ -243,7 +243,7 @@ Two independent frontends are served as static files off the same API:
 
 This is explicitly a PoC: mechanism-correctness over polish, `evolve.db`-only (no auth, meant for
 local/dev use), and no automated browser test harness — verified by real, manual smoke testing
-(start a real `evolve` run, run `transitforge serve`, open the page, watch it update live) rather
+(start a real `evolve` run, run `meridia serve`, open the page, watch it update live) rather
 than only unit tests.
 
 **A full rewrite of `/particles.html` is in progress** on the `particle-viewer-rewrite` branch
@@ -299,7 +299,7 @@ Candidate code is untrusted. Two independent layers, not one:
 
 1. **Stage 0 AST static check** (`sandbox/validate.py`) — import allowlist (numpy/scipy/pandas/
    astropy/sklearn/math/itertools/collections/functools/dataclasses/typing/time/
-   transitforge.detectors.base only) plus rejection of `os`/`sys`/`subprocess`/`socket`/`shutil`/
+   meridia.detectors.base only) plus rejection of `os`/`sys`/`subprocess`/`socket`/`shutil`/
    etc. and calls to `open`/`eval`/`exec`/`compile`/`__import__`/dunder-`getattr`. **This alone is
    not sufficient** — an allowed import can expose `os`/`subprocess` as a plain attribute of its
    own internals (e.g. reaching the real `os` module via `sys.modules["os"]` or a library's
@@ -504,15 +504,15 @@ only the 50 new stars were freshly assigned. `min_champion_margin` was recalcula
 
 ## Current results
 
-**Milestone 1** — a single `transitforge demo` run against Pi Mensae Sector 1 (18,264 cadences,
+**Milestone 1** — a single `meridia demo` run against Pi Mensae Sector 1 (18,264 cadences,
 injected period 3.5 d, Rp/Rs sweep 0.12/0.06/0.025): BLS baseline recovered the injected period
 **exactly** at all three injected difficulty levels, with no spuriously strong candidate on the
 no-injection control. Total wall-clock: ~3.4s (including the real MAST download); CPU: ~2.9s; peak
 memory: ~244MB.
 
-**Milestone 2** — `transitforge prepare-data` against the real 24-star smoke dataset: **24/24
+**Milestone 2** — `meridia prepare-data` against the real 24-star smoke dataset: **24/24
 stars downloaded successfully**, no failures, split 9 dev / 8 validation / 7 holdout.
-`transitforge benchmark-baseline` (dev+validation, 17 stars, 68 injection/recovery evaluations):
+`meridia benchmark-baseline` (dev+validation, 17 stars, 68 injection/recovery evaluations):
 
 | Case | n | Recall (exact+harmonic) | Exact-only |
 |------|---|--------------------------|------------|
@@ -527,7 +527,7 @@ evaluations/hour end-to-end** (including per-star MAST search + cleaning overhea
 evaluations/hour detector-only** (pure BLS compute). Total wall-clock: ~184s; CPU: ~45s; peak
 memory: ~253MB.
 
-**Milestone 3** — `transitforge evolve --generations 3 --population 3` against the real smoke
+**Milestone 3** — `meridia evolve --generations 3 --population 3` against the real smoke
 dataset, using `claude-sonnet-5`: baseline (generation 0) validation `recall_score` (mean of
 weak+moderate recall over 8 validation stars) = **0.500**. Of 9 candidate slots across 3
 generations: 1 reached full validation (Stage 3), 2 crashed at the Stage 1 smoke test, 1 was

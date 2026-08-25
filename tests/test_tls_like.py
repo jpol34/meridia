@@ -1,7 +1,7 @@
 """Tests for the hand-written TLS-like reference detector (detectors/reference/tls_like.py).
 
 These validate the detector as a DETECTOR (recovery, score separation, runtime). They are not
-the positive control itself -- that verdict comes from `transitforge benchmark-reference` on
+the positive control itself -- that verdict comes from `meridia benchmark-reference` on
 real photometry; a synthetic white-noise curve is deliberately kind to BLS, so the ranking test
 below only asserts the reference is not WORSE under F(q), with pinned seeds."""
 
@@ -10,11 +10,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from transitforge.detectors.baseline.bls import BLSDetector
-from transitforge.detectors.reference.tls_like import TLSLikeDetector
-from transitforge.evaluation.recovery import RecoveryStatus, classify_recovery
-from transitforge.evolution.fitness import fitness
-from transitforge.injection.inject import InjectionParams, inject_transit
+from meridia.detectors.baseline.bls import BLSDetector
+from meridia.detectors.reference.tls_like import TLSLikeDetector
+from meridia.evaluation.recovery import RecoveryStatus, classify_recovery
+from meridia.evolution.fitness import fitness
+from meridia.injection.inject import InjectionParams, inject_transit
 
 
 def test_tls_like_recovers_obvious_signal(synthetic_light_curve):

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from transitforge.render.signal_emergence import (
+from meridia.render.signal_emergence import (
     _coherent_points_for_frame,
     build_signal_emergence_scene,
 )

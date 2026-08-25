@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import numpy as np
 
+from meridia.detectors.base import Candidate, DetectionResult
+from meridia.evaluation.controls import control_realization_seeds, scramble_control_flux
+from meridia.evolution import funnel as fn_module
+from meridia.evolution.funnel import FunnelConfig, run_funnel
+from meridia.sandbox.runner import SandboxResult
 from tests.test_funnel import _VALID_CANDIDATE_SOURCE, _manifest, _patch_data_layer
-from transitforge.detectors.base import Candidate, DetectionResult
-from transitforge.evaluation.controls import control_realization_seeds, scramble_control_flux
-from transitforge.evolution import funnel as fn_module
-from transitforge.evolution.funnel import FunnelConfig, run_funnel
-from transitforge.sandbox.runner import SandboxResult
 
 
 def test_scramble_preserves_values_changes_order():

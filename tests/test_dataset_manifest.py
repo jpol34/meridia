@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
-from transitforge.data.splits import SplitName, SplitRatios
+from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
+from meridia.data.splits import SplitName, SplitRatios
 
 
 def _sample_manifest() -> DatasetManifest:

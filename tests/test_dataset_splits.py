@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from transitforge.data.splits import SplitName, SplitRatios, assign_split
+from meridia.data.splits import SplitName, SplitRatios, assign_split
 
 
 def test_assign_split_is_deterministic():

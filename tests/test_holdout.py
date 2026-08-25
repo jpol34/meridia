@@ -14,10 +14,10 @@ from datetime import UTC, datetime
 
 import pytest
 
-from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
-from transitforge.data.splits import SplitName, SplitRatios
-from transitforge.evaluation import holdout as holdout_module
-from transitforge.evaluation.holdout import (
+from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
+from meridia.data.splits import SplitName, SplitRatios
+from meridia.evaluation import holdout as holdout_module
+from meridia.evaluation.holdout import (
     HOLDOUT_CONTROL_REALIZATIONS,
     HOLDOUT_INJECTION_SEEDS,
     holdout_funnel_config,
@@ -25,10 +25,10 @@ from transitforge.evaluation.holdout import (
     run_holdout_evaluation,
     select_entrant,
 )
-from transitforge.evolution.archive import SelectionConfig
-from transitforge.evolution.funnel import FunnelConfig
-from transitforge.evolution.statistics import PairedBootstrapResult
-from transitforge.evolution.store import EvolutionStore
+from meridia.evolution.archive import SelectionConfig
+from meridia.evolution.funnel import FunnelConfig
+from meridia.evolution.statistics import PairedBootstrapResult
+from meridia.evolution.store import EvolutionStore
 
 
 def _bootstrap(ci_lower: float, ci_upper: float) -> PairedBootstrapResult:

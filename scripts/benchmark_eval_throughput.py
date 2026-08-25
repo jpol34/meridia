@@ -35,8 +35,8 @@ live run and corrupt the measurement).
 
 Usage (repo root):
     .venv/Scripts/python.exe scripts/benchmark_eval_throughput.py \
-        --dataset-manifest .cache/transitforge/datasets/smoke.json \
-        --cache-dir .cache/transitforge --candidates 3 --evals 2 --candidate heavy-bls
+        --dataset-manifest .cache/meridia/datasets/smoke.json \
+        --cache-dir .cache/meridia --candidates 3 --evals 2 --candidate heavy-bls
     # trimmed quick pass: --max-validation-stars 5; full stage3 shape: omit it.
 
 Interpretation note (updated 2026-08-23): evaluations no longer dispatch in lock-step batches --
@@ -57,18 +57,18 @@ from pathlib import Path
 
 import psutil
 
-from transitforge.data.cache import CacheManifest
-from transitforge.data.dataset_manifest import DatasetManifest
-from transitforge.data.splits import SplitName
-from transitforge.evolution.funnel import (
+from meridia.data.cache import CacheManifest
+from meridia.data.dataset_manifest import DatasetManifest
+from meridia.data.splits import SplitName
+from meridia.evolution.funnel import (
     _PreparedStarCache,
     load_funnel_config,
     run_funnel,
 )
-from transitforge.sandbox.pool import CandidateWorkerPool
+from meridia.sandbox.pool import CandidateWorkerPool
 
 _CHEAP_SOURCE = """
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class FixedPeriodDetector:
     name = "bench_cheap"
@@ -90,7 +90,7 @@ DETECTOR = FixedPeriodDetector()
 _HEAVY_BLS_SOURCE = """
 import numpy as np
 from astropy.timeseries import BoxLeastSquares
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class BlsSnrDetector:
     name = "bench_heavy_bls"
@@ -118,7 +118,7 @@ DETECTOR = BlsSnrDetector()
 
 _HEAVY_BLAS_SOURCE = """
 import numpy as np
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class LinalgHeavyDetector:
     name = "bench_heavy_blas"

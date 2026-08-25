@@ -4,7 +4,7 @@ import sqlite3
 import threading
 import time
 
-from transitforge.dashboard.snapshot import run_snapshot_loop, snapshot_once
+from meridia.dashboard.snapshot import run_snapshot_loop, snapshot_once
 
 
 def _write_row(db_path, value):

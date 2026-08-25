@@ -4,9 +4,9 @@ from datetime import UTC, datetime
 
 import pytest
 
-from transitforge.data import download as download_module
-from transitforge.data.cache import CacheManifest, CacheManifestEntry
-from transitforge.data.download import download_light_curve
+from meridia.data import download as download_module
+from meridia.data.cache import CacheManifest, CacheManifestEntry
+from meridia.data.download import download_light_curve
 
 
 def test_cached_resolved_sector_skips_mast_search(tmp_path, monkeypatch):

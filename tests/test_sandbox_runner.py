@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from transitforge.sandbox.runner import (
+from meridia.sandbox.runner import (
     _SINGLE_THREADED_BLAS_ENV,
     _kill_process_tree,
     _minimal_env,
@@ -11,7 +11,7 @@ from transitforge.sandbox.runner import (
 )
 
 _VALID_SOURCE = """
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class FixedPeriodDetector:
     name = "fixed_period"
@@ -33,7 +33,7 @@ DETECTOR = FixedPeriodDetector()
 _SCIPY_SUBMODULE_SOURCE = """
 import numpy as np
 from scipy.signal import savgol_filter
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class DetrendingDetector:
     name = "detrend"
@@ -56,7 +56,7 @@ DETECTOR = DetrendingDetector()
 """
 
 _INFINITE_LOOP_SOURCE = """
-from transitforge.detectors.base import DetectionResult
+from meridia.detectors.base import DetectionResult
 
 class Looper:
     name = "looper"
@@ -78,7 +78,7 @@ raise RuntimeError("boom at import time")
 # instead of `import os` directly. The worker's runtime neutering must still catch this.
 _SYS_MODULES_OS_SOURCE = """
 import sys
-from transitforge.detectors.base import DetectionResult
+from meridia.detectors.base import DetectionResult
 
 class Malicious:
     name = "malicious"
@@ -99,7 +99,7 @@ DETECTOR = Malicious()
 # filled in by the test with a real temp file's absolute path.
 _FILE_READ_SOURCE_TEMPLATE = """
 import builtins
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class FileReader:
     name = "file_reader"
@@ -121,7 +121,7 @@ DETECTOR = FileReader()
 # Writes are still blocked -- only the read/write distinction changed.
 _FILE_WRITE_SOURCE = """
 import builtins
-from transitforge.detectors.base import DetectionResult
+from meridia.detectors.base import DetectionResult
 
 class FileWriter:
     name = "file_writer"
@@ -139,7 +139,7 @@ DETECTOR = FileWriter()
 """
 
 _LARGE_STDOUT_SOURCE = """
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class Printer:
     name = "printer"
@@ -156,7 +156,7 @@ DETECTOR = Printer()
 """
 
 _SMALL_STDOUT_SOURCE = """
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class SmallPrinter:
     name = "small_printer"
@@ -174,7 +174,7 @@ DETECTOR = SmallPrinter()
 
 _STDERR_WARNING_SOURCE = """
 import sys
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class WarnsOnStderr:
     name = "warns"
@@ -191,7 +191,7 @@ DETECTOR = WarnsOnStderr()
 """
 
 _BAD_METADATA_SOURCE = """
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class BadMetadata:
     name = "bad_metadata"
@@ -363,7 +363,7 @@ def test_stderr_is_captured(small_curve):
 # back through metadata so the assertion sees what the subprocess actually saw.
 _ENV_ECHO_SOURCE = """
 import sys
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class EnvEcho:
     name = "env_echo"
@@ -415,7 +415,7 @@ def test_sandbox_subprocess_is_set_below_normal_priority(small_curve, monkeypatc
     """The worker process gets below-normal priority right after spawn (keeps the dev machine
     usable while sandboxes saturate cores). Recorded via a wrapper rather than asserting the OS
     state of the short-lived real process."""
-    import transitforge.sandbox.runner as runner_module
+    import meridia.sandbox.runner as runner_module
 
     nice_calls: list[tuple[int, object]] = []
     real_process_cls = runner_module.psutil.Process
@@ -441,7 +441,7 @@ def test_priority_call_failure_does_not_fail_the_evaluation(small_curve, monkeyp
     """A refused/raced priority call is swallowed -- the evaluation must proceed normally."""
     import psutil as psutil_module
 
-    import transitforge.sandbox.runner as runner_module
+    import meridia.sandbox.runner as runner_module
 
     real_process_cls = runner_module.psutil.Process
 
@@ -548,7 +548,7 @@ def test_tmp_dir_root_places_scratch_dir_under_the_given_directory(small_curve, 
     """`evolution/funnel.py` passes a dedicated `<cache_dir>/sandbox_tmp` so the antivirus
     exclusion added for this session's stall investigation can stay scoped to exactly where
     untrusted candidate code executes, instead of covering the whole OS temp folder."""
-    import transitforge.sandbox.runner as runner_module
+    import meridia.sandbox.runner as runner_module
 
     captured_dirs: list[str] = []
     real_tmpdir_cls = runner_module.tempfile.TemporaryDirectory

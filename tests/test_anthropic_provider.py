@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from transitforge.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
+from meridia.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
 
 
 @dataclass
@@ -54,9 +54,7 @@ class _FakeAnthropicClient:
 
 def _make_provider(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setattr(
-        "transitforge.llm.anthropic_provider.anthropic.Anthropic", _FakeAnthropicClient
-    )
+    monkeypatch.setattr("meridia.llm.anthropic_provider.anthropic.Anthropic", _FakeAnthropicClient)
     return AnthropicProvider(model="claude-sonnet-5")
 
 

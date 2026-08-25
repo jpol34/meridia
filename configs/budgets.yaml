@@ -2,7 +2,7 @@
 # Railway job (see that file's header). Any future tune here that should also apply remotely
 # must be manually mirrored there -- no automated sync exists.
 #
-# Hard limits enforced by `transitforge evolve`. Exceeding any of these stops the run safely
+# Hard limits enforced by `meridia evolve`. Exceeding any of these stops the run safely
 # (persists current state, reports why) rather than silently continuing or scaling up. Raise a
 # value explicitly and re-run to continue past a stop.
 max_external_spend_usd: 25.0
@@ -56,7 +56,7 @@ max_llm_calls_per_generation: 30
 # malformed-output parsing failures. Anthropic prices output tokens by tokens actually
 # generated, not the cap, so this doesn't raise per-call cost unless a response genuinely needed
 # the room. Effect (does the truncation rate actually drop?) should be monitored via a future
-# live run's `transitforge analyze-run` truncation-rate metric, not assumed here.
+# live run's `meridia analyze-run` truncation-rate metric, not assumed here.
 # Raised 12000 -> 20000 on 2026-08-23: `analyze-run` on a720b8a7's 35 calls found 15 (42.9%)
 # still hitting the 12000 cap exactly, every one of them a first attempt (never a repair-retry
 # continuation, which in this same run landed 4754-10999 tokens without exception) -- the model's

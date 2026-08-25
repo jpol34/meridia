@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from transitforge.sandbox.validate import validate_candidate_source
+from meridia.sandbox.validate import validate_candidate_source
 
 _VALID_SOURCE = """
 import numpy as np
 from astropy.timeseries import BoxLeastSquares
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class MyDetector:
     name = "my_detector"

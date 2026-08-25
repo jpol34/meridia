@@ -6,14 +6,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from transitforge.evolution.archive import SelectionConfig
-from transitforge.evolution.selection_simulation import (
+from meridia.evolution.archive import SelectionConfig
+from meridia.evolution.selection_simulation import (
     gini,
     load_final_archive_fitnesses,
     simulate_configs,
     top_n_share,
 )
-from transitforge.evolution.store import EvolutionStore
+from meridia.evolution.store import EvolutionStore
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "pilot_archive_fitnesses.json"
 
@@ -45,7 +45,7 @@ def test_simulate_configs_returns_empty_for_empty_archive():
 def test_simulate_configs_uses_same_temperature_schedule_as_archive(monkeypatch):
     """Load-bearing check: the simulation must call the exact same `anneal_temperature` the live
     sampler uses, not an independently-drifting reimplementation."""
-    import transitforge.evolution.selection_simulation as sim_module
+    import meridia.evolution.selection_simulation as sim_module
 
     calls = []
     original = sim_module.anneal_temperature

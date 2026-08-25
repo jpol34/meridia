@@ -8,7 +8,7 @@ import os
 # --help output even though CliRunner's captured stream is never a real terminal. Those codes can
 # land in the middle of an option name (e.g. "dataset-config" -> "dataset\x1b[0m\x1b[36m-config"),
 # breaking every `test_cli_*_smoke.py` substring assertion -- reproduced locally by simply setting
-# GITHUB_ACTIONS=true, unrelated to terminal width. Must be popped before transitforge (and
+# GITHUB_ACTIONS=true, unrelated to terminal width. Must be popped before meridia (and
 # therefore typer) is imported anywhere, including by other conftest fixtures/plugins, since the
 # `FORCE_TERMINAL` constant is fixed at typer.rich_utils's first import.
 for _var in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS"):

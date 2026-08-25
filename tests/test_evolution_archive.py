@@ -11,20 +11,20 @@ from pathlib import Path
 
 import pytest
 
+from meridia.evolution import loop as loop_module
+from meridia.evolution.archive import Archive, SelectionConfig
+from meridia.evolution.budgets import Budgets
+from meridia.evolution.fitness import item_universe_from_rows
+from meridia.evolution.funnel import FunnelConfig
+from meridia.evolution.loop import run_evolution
+from meridia.evolution.store import EvolutionStore
+from meridia.llm.provider import LLMResponse
 from tests.test_evolution_loop import (
     _PRICING,
     _manifest,
     _passing_funnel_result,
     _patch_baseline,
 )
-from transitforge.evolution import loop as loop_module
-from transitforge.evolution.archive import Archive, SelectionConfig
-from transitforge.evolution.budgets import Budgets
-from transitforge.evolution.fitness import item_universe_from_rows
-from transitforge.evolution.funnel import FunnelConfig
-from transitforge.evolution.loop import run_evolution
-from transitforge.evolution.store import EvolutionStore
-from transitforge.llm.provider import LLMResponse
 
 
 def _rows(
@@ -172,7 +172,7 @@ def test_sampling_is_deterministic_and_pressure_favors_fitness(archive_env):
 def test_softmax_probs_deterministic():
     import numpy as np
 
-    from transitforge.evolution.archive import _softmax_probs
+    from meridia.evolution.archive import _softmax_probs
 
     fitnesses = np.array([0.5, 0.3, 0.1])
     p1 = _softmax_probs(fitnesses, 0.1)
@@ -184,7 +184,7 @@ def test_softmax_probs_deterministic():
 def test_softmax_probs_lower_temperature_concentrates_on_best():
     import numpy as np
 
-    from transitforge.evolution.archive import _softmax_probs
+    from meridia.evolution.archive import _softmax_probs
 
     fitnesses = np.array([0.6, 0.5, 0.4])
     p_low_temp = _softmax_probs(fitnesses, 0.05)
@@ -199,7 +199,7 @@ def test_softmax_probs_lower_temperature_concentrates_on_best():
 def test_sample_parents_and_softmax_probs_are_the_same_function(archive_env, monkeypatch):
     """Load-bearing check: `sample_parents` must call the exact same `_softmax_probs` a
     simulation would call, not an independently-drifting reimplementation."""
-    import transitforge.evolution.archive as archive_module
+    import meridia.evolution.archive as archive_module
 
     store, archive, _ = archive_env
     for recovered, src in (({0, 1, 2, 3, 4, 5}, "a" * 10), ({0}, "b" * 10)):
@@ -286,7 +286,7 @@ class _FakeReferenceDetector:
 
 
 def test_run_reference_benchmark_inserts_quarantined_reference(tmp_path, monkeypatch):
-    from transitforge.evolution.loop import run_reference_benchmark
+    from meridia.evolution.loop import run_reference_benchmark
 
     _patch_baseline(monkeypatch)
     store = EvolutionStore(tmp_path / "evolve.db")
@@ -522,7 +522,7 @@ def test_fpr_gated_entries_remain_in_sampleable_pool_with_unchanged_weight(archi
 
     import numpy as np
 
-    from transitforge.evolution.archive import _softmax_probs
+    from meridia.evolution.archive import _softmax_probs
 
     pool = archive.sampleable()
     gated_idx = next(i for i, e in enumerate(pool) if e.candidate_id == gated_id)
@@ -548,7 +548,7 @@ def test_fpr_regression_tolerance_defaults_to_point_zero_five_and_round_trips(tm
     """Default gates a legacy-FPR regression beyond 0.05 (5 points) -- chosen against real
     post-redesign archive data, see the field's own docstring for the full reasoning -- and
     survives a YAML round trip like every other SelectionConfig field."""
-    from transitforge.evolution.archive import load_selection_config
+    from meridia.evolution.archive import load_selection_config
 
     assert SelectionConfig().fpr_regression_tolerance == 0.05
 

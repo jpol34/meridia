@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from transitforge.injection.inject import InjectionParams, inject_transit
+from meridia.injection.inject import InjectionParams, inject_transit
 
 
 def test_injection_is_deterministic(synthetic_light_curve):

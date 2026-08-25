@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from transitforge.evolution.statistics import bootstrap_recall_ci
+from meridia.evolution.statistics import bootstrap_recall_ci
 
 
 def _rows(star_statuses: dict) -> list[dict]:

@@ -5,11 +5,11 @@ import time as time_module
 import numpy as np
 import psutil
 
-from transitforge.sandbox._pid_registry import kill_all_active_sandboxes
-from transitforge.sandbox.pool import CandidateWorkerPool
+from meridia.sandbox._pid_registry import kill_all_active_sandboxes
+from meridia.sandbox.pool import CandidateWorkerPool
 
 _VALID_CANDIDATE_SOURCE = """
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class MyDetector:
     name = "test"
@@ -29,7 +29,7 @@ DETECTOR = MyDetector()
 """
 
 _CRASHING_CANDIDATE_SOURCE = """
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class CrashingDetector:
     name = "crash"
@@ -43,7 +43,7 @@ DETECTOR = CrashingDetector()
 
 _HANGING_CANDIDATE_SOURCE = """
 import time
-from transitforge.detectors.base import Candidate, DetectionResult
+from meridia.detectors.base import Candidate, DetectionResult
 
 class HangingDetector:
     name = "hang"

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from transitforge.evolution.run_health import (
+from meridia.evolution.run_health import (
     CACHE_FLAG_MIN_CALLS,
     CACHE_HIT_RATE_FLAG,
     DUPLICATE_EVAL_EVENTS_FLAG,
@@ -13,7 +13,7 @@ from transitforge.evolution.run_health import (
     count_duplicate_evaluation_events,
     most_recent_run_id,
 )
-from transitforge.evolution.store import EvolutionStore
+from meridia.evolution.store import EvolutionStore
 
 
 @pytest.fixture

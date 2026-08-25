@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from transitforge.evolution.store import EvolutionStore
-from transitforge.serve import queries
+from meridia.evolution.store import EvolutionStore
+from meridia.serve import queries
 
 
 @pytest.fixture

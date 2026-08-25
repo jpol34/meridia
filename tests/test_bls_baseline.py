@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from transitforge.detectors.baseline.bls import BLSDetector
-from transitforge.injection.inject import InjectionParams, inject_transit
+from meridia.detectors.baseline.bls import BLSDetector
+from meridia.injection.inject import InjectionParams, inject_transit
 
 
 def test_bls_recovers_obvious_signal(synthetic_light_curve):

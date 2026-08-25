@@ -11,15 +11,15 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
-from transitforge.data.splits import SplitName, SplitRatios
-from transitforge.evolution import loop as loop_module
-from transitforge.evolution.archive import SelectionConfig
-from transitforge.evolution.budgets import Budgets
-from transitforge.evolution.funnel import CandidateFunnelResult, FunnelConfig
-from transitforge.evolution.loop import run_evolution
-from transitforge.evolution.store import EvolutionStore
-from transitforge.llm.provider import LLMResponse
+from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
+from meridia.data.splits import SplitName, SplitRatios
+from meridia.evolution import loop as loop_module
+from meridia.evolution.archive import SelectionConfig
+from meridia.evolution.budgets import Budgets
+from meridia.evolution.funnel import CandidateFunnelResult, FunnelConfig
+from meridia.evolution.loop import run_evolution
+from meridia.evolution.store import EvolutionStore
+from meridia.llm.provider import LLMResponse
 
 _PRICING = {"fake-model": {"input_usd_per_1k": 0.0, "output_usd_per_1k": 0.0}}
 
@@ -29,7 +29,7 @@ Try a different detrending window.
 </hypothesis>
 
 ```python
-from transitforge.detectors.base import DetectionResult
+from meridia.detectors.base import DetectionResult
 
 class Dummy:
     name = "dummy"
@@ -92,7 +92,7 @@ Try a dynamic-import based approach.
 </hypothesis>
 
 ```python
-from transitforge.detectors.base import DetectionResult
+from meridia.detectors.base import DetectionResult
 
 class Dummy:
     name = "dummy"
@@ -2324,7 +2324,7 @@ def test_run_funnel_called_with_on_evaluation_and_it_writes_to_store(monkeypatch
     invoking that callback must result in a persisted `evaluation_events` row (via
     `store.insert_evaluation_event`) -- the loop.py <-> funnel.py wiring for PR2's live event
     stream."""
-    from transitforge.evolution.funnel import EvaluationEvent
+    from meridia.evolution.funnel import EvaluationEvent
 
     _patch_baseline(monkeypatch)
     captured_kwargs = {}
@@ -2377,7 +2377,7 @@ def test_run_funnel_called_with_on_evaluation_and_it_writes_to_store(monkeypatch
 
 
 def test_fpr_gate_note_is_none_for_a_clean_entry():
-    from transitforge.evolution.archive import ArchiveEntry
+    from meridia.evolution.archive import ArchiveEntry
 
     entry = ArchiveEntry(
         archive_id=1,
@@ -2394,7 +2394,7 @@ def test_fpr_gate_note_is_none_for_a_clean_entry():
 
 
 def test_fpr_gate_note_names_the_fpr_values_for_a_gated_entry():
-    from transitforge.evolution.archive import ArchiveEntry
+    from meridia.evolution.archive import ArchiveEntry
 
     entry = ArchiveEntry(
         archive_id=1,
@@ -2418,7 +2418,7 @@ def test_fpr_gate_note_names_the_fpr_values_for_a_gated_entry():
 
 
 def test_program_block_for_includes_fpr_gate_note_for_a_gated_entry():
-    from transitforge.evolution.archive import ArchiveEntry
+    from meridia.evolution.archive import ArchiveEntry
 
     gated = ArchiveEntry(
         archive_id=1,
@@ -2453,7 +2453,7 @@ def test_program_block_for_includes_fpr_gate_note_for_a_gated_entry():
 
 
 def test_program_block_for_omits_note_for_a_clean_entry():
-    from transitforge.evolution.archive import ArchiveEntry
+    from meridia.evolution.archive import ArchiveEntry
 
     clean = ArchiveEntry(
         archive_id=1,
@@ -2473,7 +2473,7 @@ def test_program_block_for_omits_note_for_a_clean_entry():
 
 
 def test_archive_digest_tags_gated_entries_and_leaves_clean_ones_untagged(monkeypatch):
-    from transitforge.evolution.archive import ArchiveEntry
+    from meridia.evolution.archive import ArchiveEntry
 
     class _FakeArchive:
         def sampleable(self):

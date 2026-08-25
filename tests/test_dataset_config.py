@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from transitforge.data.dataset_config import load_dataset_config
+from meridia.data.dataset_config import load_dataset_config
 
 YAML_OK = """
 name: smoke

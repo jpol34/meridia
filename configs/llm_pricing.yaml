@@ -1,4 +1,4 @@
-# Approximate per-1k-token USD pricing, used only for budget estimation in `transitforge evolve`.
+# Approximate per-1k-token USD pricing, used only for budget estimation in `meridia evolve`.
 # These are placeholder figures -- verify against current Anthropic published pricing before
 # relying on them for anything beyond a rough budget guard. Not used for billing; Anthropic's
 # actual invoice is the source of truth for real spend.

@@ -5,10 +5,10 @@ from datetime import datetime, timedelta
 import pytest
 from rich.console import Console
 
-from transitforge.cli import watch
-from transitforge.data.dataset_manifest import DatasetManifest, DatasetStarEntry
-from transitforge.data.splits import SplitName, SplitRatios
-from transitforge.evolution.store import EvolutionStore
+from meridia.cli import watch
+from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
+from meridia.data.splits import SplitName, SplitRatios
+from meridia.evolution.store import EvolutionStore
 
 
 def _manifest(tmp_path, n_dev=4, n_validation=2):

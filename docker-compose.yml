@@ -6,12 +6,12 @@ services:
     ports:
       - "8501:8501"
     volumes:
-      - ./.cache/transitforge:/data:ro
+      - ./.cache/meridia:/data:ro
       - ./output:/app/output:ro
     environment:
-      TRANSITFORGE_CACHE_DIR: /data
+      MERIDIA_CACHE_DIR: /data
       # Snapshot fallback (Phase 3a): direct WAL reads across this bind mount throw
       # `disk I/O error`, so the entrypoint periodically backs up the live DB to a
       # container-local snapshot and the dashboard reads that instead.
-      TRANSITFORGE_DASHBOARD_LIVE_DB: /data/experiments/evolve.db
-      TRANSITFORGE_DASHBOARD_SNAPSHOT_DB: /tmp/evolve_snapshot.db
+      MERIDIA_DASHBOARD_LIVE_DB: /data/experiments/evolve.db
+      MERIDIA_DASHBOARD_SNAPSHOT_DB: /tmp/evolve_snapshot.db

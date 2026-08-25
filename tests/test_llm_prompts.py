@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from transitforge.llm.prompts import build_program_block
+from meridia.llm.prompts import build_program_block
 
 
 def test_build_program_block_includes_fpr_gate_note_when_provided():

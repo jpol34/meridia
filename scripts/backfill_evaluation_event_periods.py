@@ -21,9 +21,9 @@ else about it is deterministic/reconstructible), and it has no downstream consum
 
 Usage:
     .venv/Scripts/python.exe scripts/backfill_evaluation_event_periods.py \\
-        --db-path .cache/transitforge/experiments/evolve.db \\
-        --dataset-manifest .cache/transitforge/datasets/smoke.json \\
-        --cache-dir .cache/transitforge
+        --db-path .cache/meridia/experiments/evolve.db \\
+        --dataset-manifest .cache/meridia/datasets/smoke.json \\
+        --cache-dir .cache/meridia
 
 Safe to re-run: only touches rows still NULL for a non-control case, so an interrupted or repeated
 run just resumes/no-ops on what's already been filled in. Read-only with respect to every table
@@ -36,11 +36,11 @@ import argparse
 import sqlite3
 from pathlib import Path
 
-from transitforge.data.dataset_manifest import DatasetManifest
-from transitforge.data.download import download_light_curve
-from transitforge.evaluation.benchmark import DEFAULT_CASES
-from transitforge.injection.sampling import sample_base_params
-from transitforge.preprocessing.clean import clean_light_curve
+from meridia.data.dataset_manifest import DatasetManifest
+from meridia.data.download import download_light_curve
+from meridia.evaluation.benchmark import DEFAULT_CASES
+from meridia.injection.sampling import sample_base_params
+from meridia.preprocessing.clean import clean_light_curve
 
 
 def _parse_args() -> argparse.Namespace:

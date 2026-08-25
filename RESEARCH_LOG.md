@@ -16,7 +16,7 @@ deterministic `batman`-based injection, real TESS download + local JSON cache ma
 (NaN/quality/sigma-clip/normalize), `BLSDetector` baseline with an explicit bounded period
 (0.5–15 d) and duration grid, exact/harmonic/not-recovered classification, a small
 easy/moderate/weak/control injection-recovery benchmark, wall/CPU/peak-memory timing, and a
-`transitforge` CLI exposing all of this as `demo`.
+`meridia` CLI exposing all of this as `demo`.
 
 **Findings:**
 
@@ -128,7 +128,7 @@ the rejection-sampling bound), and the resulting recall curve is a believable, d
 result rather than an artifact of bad sampling.
 
 **Next:** Per the spec's own staging, the LLM provider abstraction, sandboxed candidate execution,
-and the generate→evaluate→modify evolution loop (`transitforge evolve --generations 3
+and the generate→evaluate→modify evolution loop (`meridia evolve --generations 3
 --population 3`), sized using the throughput numbers measured here. Sealed-holdout enforcement
 should be extended in code as that loop is built (currently only a CLI-level gate on
 `benchmark-baseline`). The ~200-500 star "default" dataset remains deferred until there's a clear
@@ -136,7 +136,7 @@ reason to scale past the smoke dataset, per the spec's stop/go criteria.
 
 ## 2026-08-21 — Milestone 3: `evolve` built, adversarially reviewed, and run live
 
-**Scope:** Build the autonomous LLM research loop (`transitforge evolve --generations 3
+**Scope:** Build the autonomous LLM research loop (`meridia evolve --generations 3
 --population 3`) — LLM provider abstraction, subprocess sandbox for untrusted candidate code, a
 staged benchmarking funnel, champion promotion, SQLite lineage/cost tracking, and budget
 enforcement — per the spec's "Third milestone" section specifically (not the full spec's later
@@ -165,8 +165,8 @@ The actual security boundary is runtime neutering inside the worker subprocess
 callables are monkeypatched to raise unconditionally, on the actual module objects — so however
 candidate code reaches one of those modules, the function it calls is already disabled. This
 required pre-importing everything a legitimate candidate is allowed to use (numpy/scipy/pandas/
-astropy/transitforge.detectors.base) *before* neutering — the first implementation attempt
-neutered too early and broke even fully benign candidates, because `transitforge.detectors.base`
+astropy/meridia.detectors.base) *before* neutering — the first implementation attempt
+neutered too early and broke even fully benign candidates, because `meridia.detectors.base`
 (and its pydantic dependency) had never been imported in the worker process yet, so the
 candidate's own `import` statement triggered disk I/O through the now-patched `io.open`. Caught
 immediately by the test suite (all sandbox tests failed with a spurious "SandboxViolation" on
@@ -523,7 +523,7 @@ symptom -- `candidates_tried=0`, zero candidates evaluated, exactly 10/10 LLM ca
 any candidate completed. This time the DB was inspected directly: the "new" run's `llm_calls`
 rows were byte-identical to the *first* live run's, timestamps included (02:42-03:25, over an
 hour before this third run started). The debug run that failed to reproduce the bug had used
-`--cache-dir .cache/transitforge_debug` (a fresh DB); the two live runs that hit it both used the
+`--cache-dir .cache/meridia_debug` (a fresh DB); the two live runs that hit it both used the
 default cache dir, sharing the same persistent `evolve.db`.
 
 The actual bug: `BudgetTracker.check_before_llm_call` enforces `max_llm_calls_per_generation` via
@@ -691,7 +691,7 @@ adding tests for: the `stage3_injection_seeds` dial's eval-count scaling, stage3
 tic_id/seed identity, per-seed crash-error diagnosability, and `paired_significance_test`'s
 significant/not-significant/zero-discordant/shared-keys-only behavior.
 
-Next: live-verify (a real `transitforge evolve` run, not just unit tests) that stage3 eval counts
+Next: live-verify (a real `meridia evolve` run, not just unit tests) that stage3 eval counts
 match `stars x cases x seeds` and that a real p-value shows up in logs for a generation-1 promotion
 attempt, then build Lever 1 (dataset expansion 50 -> ~100 stars) once 2+3 are confirmed live.
 
@@ -977,7 +977,7 @@ endpoint, `docs/ENDPOINT.md`) remain.
   Two errors canceling is not error control (the offset depends on unmonitored concordance), but
   the plan's original "old procedure exceeds alpha" hypothesis was NOT confirmed at these
   settings; the test asserts the honest version (tests/test_statistics_bootstrap.py).
-- **Replay of the real evolve.db** (`transitforge replay`): baseline F(0.10)=0.13 vs 0.50
+- **Replay of the real evolve.db** (`meridia replay`): baseline F(0.10)=0.13 vs 0.50
   unthresholded — quantifying exactly how much of current "recall" was trigger-happiness. And
   candidates 2/13 turned out behaviorally IDENTICAL (one cluster) — a duplicate invisible to
   exact-hash dedup, live confirmation of the signature approach's premise. Legacy candidates 4
@@ -1010,7 +1010,7 @@ docs/ENDPOINT.md.
 each peak gets a fine local period refinement plus a smoothed-trapezoid fit
 (`scipy.least_squares`; free t0/duration/depth/ingress; smoothstep ingress stands in for limb
 darkening). ~0.7 s/star on a 19k-cadence sector, well inside the 20 s target. Scored under the
-EXACT stage3 protocol candidates get, via new `transitforge benchmark-reference` (reuses the
+EXACT stage3 protocol candidates get, via new `meridia benchmark-reference` (reuses the
 extracted `stage3_rows_for_trusted_detector` + `ensure_baseline_rows`; rows cached in a new
 `reference_cache` table — deliberately not `baseline_cache`, which replay renders as "the BLS
 baseline"). Inserted into the archive as `status='reference'`: displayed, never sampled, never
@@ -1135,7 +1135,7 @@ by `_eval_one`'s existing `except Exception: return None` as an ordinary skippab
 failure -- no new error-handling path needed.
 
 **Second bug found while investigating the first:** the on-disk `CacheManifest`
-(`.cache/transitforge/manifest.json`) had accumulated 563 duplicate download entries across 69 of
+(`.cache/meridia/manifest.json`) had accumulated 563 duplicate download entries across 69 of
 the dataset's 100 stars (up to 18 repeats for one star, dating back to 2026-08-21) -- real wasted
 MAST round-trips on every fresh `evolve` process, and the likely root cause of candidate 63's
 specific hang (repeatedly re-fetching a star that should have been a disk-cache hit).
@@ -1352,7 +1352,7 @@ reason to touch the sealed comparison set.
 Ran `prepare-data` against the expanded 150-star config: 150 ok, 0 failed (all 50 new stars had a
 usable SPOC light curve, confirming the "confirmed discovery -> usable early-sector light curve"
 assumption held through disc_year 2022). Verified split stability by diffing the new
-`.cache/transitforge/datasets/smoke.json` manifest against a pre-expansion snapshot: all 100
+`.cache/meridia/datasets/smoke.json` manifest against a pre-expansion snapshot: all 100
 original TIC IDs kept byte-identical split assignments (0 mismatches); all 50 new stars landed
 dev/validation as intended (0 in holdout). Final composition: 73 dev / 46 validation / 31 holdout
 (was 42/27/31) -- HOLDOUT count is unchanged.

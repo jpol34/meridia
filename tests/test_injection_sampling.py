@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from transitforge.injection.sampling import (
+from meridia.injection.sampling import (
     _DURATION_CHECK_RP_RS,
     _DURATION_MAX_DAYS,
     _DURATION_MIN_DAYS,

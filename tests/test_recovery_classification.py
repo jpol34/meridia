@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from transitforge.evaluation.recovery import RecoveryStatus, classify_recovery
+from meridia.evaluation.recovery import RecoveryStatus, classify_recovery
 
 
 @pytest.mark.parametrize(
