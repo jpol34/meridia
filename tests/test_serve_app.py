@@ -29,6 +29,18 @@ def client(db_path, tmp_path):
     return TestClient(app)
 
 
+def test_token_auth_blocks_and_allows(db_path, tmp_path, monkeypatch):
+    monkeypatch.setenv("SERVE_API_TOKEN", "secret123")
+    app = create_app(db_path, cache_dir=tmp_path / "cache")
+    client = TestClient(app)
+
+    assert client.get("/runs").status_code == 401
+    assert client.get("/runs", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/runs", headers={"Authorization": "Bearer secret123"}).status_code == 200
+    assert client.get("/runs?token=secret123").status_code == 200
+    assert client.get("/").status_code == 401
+
+
 def test_list_runs(client):
     resp = client.get("/runs")
     assert resp.status_code == 200

@@ -6,16 +6,65 @@ that replays any gap since a client's last-seen cursor and then live-tails. Read
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers, QueryParams
 
 from transitforge.data.download import DownloadError, NoDataFoundError
 from transitforge.serve import light_curve, queries
 from transitforge.serve.tailer import Tailer
 
 _STATIC_DIR = Path(__file__).parent / "static"
+
+
+class _TokenAuthMiddleware:
+    """Gates every request -- HTTP and WebSocket alike -- behind a shared token. A pure ASGI
+    middleware, not `BaseHTTPMiddleware`: that class only wraps `http` scopes and passes
+    `websocket` scopes straight through unauthenticated, which would leave the live `/stream`
+    endpoint wide open. Accepts either an `Authorization: Bearer <token>` header (for
+    programmatic polling) or a `?token=...` query param (so a plain bookmarked/clicked browser
+    link works, and so a browser's native WebSocket client -- which can't set custom headers --
+    can authenticate too)."""
+
+    def __init__(self, app, token: str) -> None:
+        self._app = app
+        self._token = token
+
+    def _is_authorized(self, scope) -> bool:
+        headers = Headers(scope=scope)
+        query = QueryParams(scope.get("query_string", b""))
+        auth_header = headers.get("authorization", "")
+        supplied = (
+            auth_header.removeprefix("Bearer ").strip()
+            if auth_header.startswith("Bearer ")
+            else query.get("token", "")
+        )
+        return supplied == self._token
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self._app(scope, receive, send)
+            return
+
+        if self._is_authorized(scope):
+            await self._app(scope, receive, send)
+            return
+
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 4401})
+        else:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [(b"content-type", b"text/plain")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"unauthorized"})
+
 
 # Default poll interval for the WS tailer loop. 200ms is well under perceptible staleness for a
 # browser animation, and cheap against a `?mode=ro` connection with busy_timeout set (see
@@ -27,7 +76,7 @@ def create_app(
     db_path: Path,
     cache_dir: Path,
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
-) -> FastAPI:
+):
     app = FastAPI(title="transitforge serve")
     app.state.db_path = Path(db_path)
     app.state.cache_dir = Path(cache_dir)
@@ -87,4 +136,7 @@ def create_app(
 
     app.mount("/", StaticFiles(directory=_STATIC_DIR, html=True), name="static")
 
+    token = os.environ.get("SERVE_API_TOKEN", "")
+    if token:
+        return _TokenAuthMiddleware(app, token)
     return app

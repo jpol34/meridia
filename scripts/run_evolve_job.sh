@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Entrypoint for the `evolve-job` Railway service (Dockerfile.evolve). Naming convention:
+# Dockerfile.<service>, railway.<service>.json, scripts/run_<service>.sh -- see Dockerfile.dashboard
+# for the other deployable in this repo.
+#
+# Runs `evolve` to completion on Railway's rented CPU, using GitHub Releases (via `gh`) as the
+# state-transport mechanism instead of a Railway Volume or a Postgres migration -- state is
+# downloaded before the run and uploaded after (and periodically during, see step 7 below), so
+# the container itself is fully disposable. All run parameters come from environment variables
+# (Railway service variables), never image rebuilds.
+#
+# Deliberately NOT `set -e` around the evolve step: a budget-stop or a runtime error must still
+# upload whatever state exists, not abort silently and lose the run.
+set -uo pipefail
+
+CACHE_DIR="${CACHE_DIR:-.cache/transitforge}"
+DATASET_MANIFEST="${DATASET_MANIFEST:?DATASET_MANIFEST env var is required (path under CACHE_DIR)}"
+BUDGETS_CONFIG="${BUDGETS_CONFIG:-configs/budgets.railway.yaml}"
+FUNNEL_CONFIG="${FUNNEL_CONFIG:-configs/funnel.yaml}"
+SELECTION_CONFIG="${SELECTION_CONFIG:-configs/selection.yaml}"
+PRICING_CONFIG="${PRICING_CONFIG:-configs/llm_pricing.yaml}"
+EVOLVE_GENERATIONS="${EVOLVE_GENERATIONS:-3}"
+EVOLVE_POPULATION="${EVOLVE_POPULATION:-8}"
+EVOLVE_MODEL="${EVOLVE_MODEL:-claude-sonnet-5}"
+EVOLVE_SEED="${EVOLVE_SEED:-42}"
+EVOLVE_FRESH_START="${EVOLVE_FRESH_START:-0}"
+EVOLVE_EXTRA_ARGS="${EVOLVE_EXTRA_ARGS:-}"
+STATE_REPO="${STATE_REPO:?STATE_REPO env var is required (owner/repo)}"
+STATE_RELEASE_TAG="${STATE_RELEASE_TAG:-evolve-state}"
+STATE_ASSET="${STATE_ASSET:-evolve-state.tar.gz}"
+SNAPSHOT_INTERVAL_SECONDS="${SNAPSHOT_INTERVAL_SECONDS:-600}"
+SERVE_PORT="${SERVE_PORT:-8000}"
+
+echo "[run_evolve_job] starting: generations=${EVOLVE_GENERATIONS} population=${EVOLVE_POPULATION} model=${EVOLVE_MODEL}"
+
+# --- 1. Fail fast on missing auth --------------------------------------------------------------
+: "${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY env var is required}"
+: "${GH_TOKEN:?GH_TOKEN env var is required}"
+if ! gh auth status >/dev/null 2>&1; then
+    echo "[run_evolve_job] gh auth status failed -- aborting before burning any compute" >&2
+    exit 1
+fi
+
+# --- 2. Download prior state, if any ------------------------------------------------------------
+mkdir -p "${CACHE_DIR}"
+if gh release download "${STATE_RELEASE_TAG}" -R "${STATE_REPO}" -p "${STATE_ASSET}" -O "/tmp/${STATE_ASSET}" 2>/tmp/gh_download.log; then
+    echo "[run_evolve_job] downloaded prior state (${STATE_RELEASE_TAG}/${STATE_ASSET}), extracting"
+    tar -xzf "/tmp/${STATE_ASSET}" -C "${CACHE_DIR}"
+    # Defensive: a downloaded DB should never carry a stale WAL/SHM (see pull_evolve_state.ps1's
+    # matching precaution) -- if the uploader's checkpoint-before-tar step is ever skipped, a
+    # stale WAL replayed against this DB is real corruption, not a theoretical risk.
+    rm -f "${CACHE_DIR}/experiments/evolve.db-wal" "${CACHE_DIR}/experiments/evolve.db-shm"
+else
+    if grep -qi "release not found\|no release found\|404" /tmp/gh_download.log; then
+        echo "[run_evolve_job] no prior state release found -- starting cold"
+    else
+        echo "[run_evolve_job] gh release download failed unexpectedly:" >&2
+        cat /tmp/gh_download.log >&2
+        exit 1
+    fi
+fi
+
+# --- 3. Serially pre-warm the star cache -------------------------------------------------------
+echo "[run_evolve_job] pre-warming star cache from ${DATASET_MANIFEST} (serial, correctness-required)"
+python scripts/prewarm_star_cache.py "${CACHE_DIR}/${DATASET_MANIFEST}" "${CACHE_DIR}"
+
+# --- helper: tar + upload current state ---------------------------------------------------------
+# Only experiments/ (evolve.db) and datasets/ (manifest JSON) are included -- manifest.json (the
+# machine-specific MAST download-cache index) and mastDownload/ (the star-FITS cache) both live
+# at CACHE_DIR's root, sibling to these two dirs, so they're excluded by construction, not by an
+# explicit --exclude.
+upload_state() {
+    tar -czf "/tmp/${STATE_ASSET}" -C "${CACHE_DIR}" experiments datasets 2>/dev/null
+    gh release upload "${STATE_RELEASE_TAG}" "/tmp/${STATE_ASSET}" -R "${STATE_REPO}" --clobber
+}
+
+# --- 4. Start the serve sidecar ------------------------------------------------------------------
+# `transitforge serve` refuses to start (exit 1) unless evolve.db already exists, and evolve
+# won't create it until step 6 -- so ensure the schema exists now (idempotent: evolve's own
+# EvolutionStore().init_schema() call is a no-op against an already-initialized DB) rather than
+# racing evolve to create it or polling for a file that may not appear for a while.
+python -c "from transitforge.evolution.store import EvolutionStore; EvolutionStore('${CACHE_DIR}/experiments/evolve.db').init_schema()"
+
+transitforge serve --cache-dir "${CACHE_DIR}" --host 0.0.0.0 --port "${SERVE_PORT}" &
+SERVE_PID=$!
+
+# --- periodic mid-run safety snapshot, backgrounded alongside the sidecar -----------------------
+(
+    while true; do
+        sleep "${SNAPSHOT_INTERVAL_SECONDS}"
+        echo "[run_evolve_job] periodic snapshot upload"
+        upload_state || echo "[run_evolve_job] periodic snapshot upload failed (non-fatal, retrying next interval)" >&2
+    done
+) &
+SNAPSHOT_LOOP_PID=$!
+
+# --- 5. Forward SIGTERM/SIGINT to evolve's child so its existing graceful-shutdown path runs ----
+EVOLVE_PID=""
+forward_signal() {
+    if [ -n "${EVOLVE_PID}" ]; then
+        echo "[run_evolve_job] forwarding signal to evolve (pid ${EVOLVE_PID})"
+        kill -TERM "${EVOLVE_PID}" 2>/dev/null
+    fi
+}
+trap forward_signal SIGTERM SIGINT
+
+# --- 6. Run evolve --------------------------------------------------------------------------
+FRESH_START_FLAG=""
+if [ "${EVOLVE_FRESH_START}" = "1" ]; then
+    FRESH_START_FLAG="--fresh-start"
+fi
+
+transitforge evolve \
+    --generations "${EVOLVE_GENERATIONS}" \
+    --population "${EVOLVE_POPULATION}" \
+    --dataset-manifest "${CACHE_DIR}/${DATASET_MANIFEST}" \
+    --cache-dir "${CACHE_DIR}" \
+    --model "${EVOLVE_MODEL}" \
+    --budgets-config "${BUDGETS_CONFIG}" \
+    --funnel-config "${FUNNEL_CONFIG}" \
+    --pricing-config "${PRICING_CONFIG}" \
+    --selection-config "${SELECTION_CONFIG}" \
+    --seed "${EVOLVE_SEED}" \
+    ${FRESH_START_FLAG} \
+    ${EVOLVE_EXTRA_ARGS} &
+EVOLVE_PID=$!
+wait "${EVOLVE_PID}"
+EVOLVE_EXIT_CODE=$?
+echo "[run_evolve_job] evolve exited with code ${EVOLVE_EXIT_CODE}"
+
+# --- 7/8. Stop the snapshot loop, final upload regardless of exit code --------------------------
+kill "${SNAPSHOT_LOOP_PID}" 2>/dev/null
+echo "[run_evolve_job] uploading final state"
+if ! upload_state; then
+    echo "[run_evolve_job] final state upload FAILED -- run's results may be lost" >&2
+    EVOLVE_EXIT_CODE=1
+fi
+
+# --- 9. Stop the sidecar, exit with evolve's real status -----------------------------------------
+kill "${SERVE_PID}" 2>/dev/null
+exit "${EVOLVE_EXIT_CODE}"

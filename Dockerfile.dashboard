@@ -1,3 +1,5 @@
+# Naming convention: Dockerfile.<service>, railway.<service>.json, scripts/run_<service>.sh
+# See Dockerfile.evolve for the other deployable in this repo.
 FROM python:3.12-slim
 
 WORKDIR /app

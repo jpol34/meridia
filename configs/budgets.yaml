@@ -1,3 +1,7 @@
+# NOTE: configs/budgets.railway.yaml is a hand-forked copy of this file tuned for a 32-vCPU
+# Railway job (see that file's header). Any future tune here that should also apply remotely
+# must be manually mirrored there -- no automated sync exists.
+#
 # Hard limits enforced by `transitforge evolve`. Exceeding any of these stops the run safely
 # (persists current state, reports why) rather than silently continuing or scaling up. Raise a
 # value explicitly and re-run to continue past a stop.

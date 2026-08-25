@@ -1,0 +1,36 @@
+# Naming convention: Dockerfile.<service>, railway.<service>.json, scripts/run_<service>.sh
+# See Dockerfile.dashboard for the other deployable in this repo.
+#
+# Job image for the on-demand `evolve-job` Railway service (railway.evolve.json,
+# scripts/run_evolve_job.sh). Runs `transitforge evolve` to completion on rented CPU, using
+# GitHub Releases (via `gh`) rather than a Railway Volume to transport SQLite state in/out.
+FROM python:3.12-slim
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates tar \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pinned gh CLI binary (no official apt package on Debian bookworm; pinning beats an unpinned
+# third-party apt repo).
+ARG GH_CLI_VERSION=2.63.2
+RUN curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/gh_${GH_CLI_VERSION}_linux_amd64.tar.gz" \
+    -o /tmp/gh.tar.gz \
+    && tar -xzf /tmp/gh.tar.gz -C /tmp \
+    && mv "/tmp/gh_${GH_CLI_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh \
+    && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_CLI_VERSION}_linux_amd64"
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+
+# [serve] extra is required here: the entrypoint runs `transitforge serve` as an in-container
+# sidecar for live monitoring parity (see scripts/run_evolve_job.sh step 4).
+RUN pip install --no-cache-dir ".[serve]"
+
+COPY configs ./configs
+COPY scripts ./scripts
+
+EXPOSE 8000
+
+ENTRYPOINT ["bash", "/app/scripts/run_evolve_job.sh"]

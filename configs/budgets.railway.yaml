@@ -1,0 +1,29 @@
+# Hand-forked copy of configs/budgets.yaml, retuned for the on-demand Railway `evolve-job`
+# service (see Dockerfile.evolve / scripts/run_evolve_job.sh / railway.evolve.json). Any future
+# tune to budgets.yaml that should also apply remotely must be manually mirrored here -- no
+# automated sync exists between the two files (accepted tradeoff, see the plan).
+#
+# Every sandbox worker is provably single-threaded (BLAS/OpenMP/MKL/NUMEXPR/VECLIB capped to 1,
+# see sandbox/_pid_registry.py, PRs #21/#25), so a 1-worker-per-vCPU heuristic is correct on
+# Railway's 32 vCPU (logical cores already -- unlike the local dev box, no hyperthread-doubling
+# reasoning applies here). Candidate-level concurrency is kept as the coarser axis (8x4, not
+# 4x8) since it keeps budget/crash-rate accounting cleaner per funnel.py's `_run_stage`
+# docstring -- but this only pays off with population >= 8, so that's the default for remote
+# runs (see EVOLVE_POPULATION in scripts/run_evolve_job.sh).
+#
+# Spend cap, per-candidate/per-generation runtime, token limits, and repair attempts are left
+# identical to budgets.yaml pending Phase 6's empirical smoke-run validation (watch
+# service_metrics for CPU saturation and memory headroom at this concurrency) -- do not assume
+# these are correctly tuned for 32-way concurrency until that's been measured.
+max_external_spend_usd: 25.0
+max_storage_gb: 10.0
+max_candidate_runtime_seconds: 16500.0
+max_generation_runtime_minutes: 550.0
+llm_max_output_tokens: 20000
+llm_max_repair_attempts: 2
+# Scaled 30 -> 60 alongside max_concurrent_candidates 4 -> 8, so per-generation LLM-call headroom
+# keeps the same ratio as the local config.
+max_llm_calls_per_generation: 60
+max_concurrent_candidates: 8
+skip_duplicate_candidates: true
+max_concurrent_evaluations_per_candidate: 4
