@@ -30,8 +30,21 @@ STATE_RELEASE_TAG="${STATE_RELEASE_TAG:-evolve-state}"
 STATE_ASSET="${STATE_ASSET:-evolve-state.tar.gz}"
 SNAPSHOT_INTERVAL_SECONDS="${SNAPSHOT_INTERVAL_SECONDS:-600}"
 SERVE_PORT="${SERVE_PORT:-8000}"
+RUN_MODE="${RUN_MODE:-noop}"
 
-echo "[run_evolve_job] starting: generations=${EVOLVE_GENERATIONS} population=${EVOLVE_POPULATION} model=${EVOLVE_MODEL}"
+echo "[run_evolve_job] starting: generations=${EVOLVE_GENERATIONS} population=${EVOLVE_POPULATION} model=${EVOLVE_MODEL} run_mode=${RUN_MODE}"
+
+# --- 0. Run gate: a deployment only runs evolve when explicitly armed --------------------------
+# Every deployment of this job service runs this entrypoint, so without this gate, deploying a
+# new image (e.g. to verify a merged PR builds cleanly) is indistinguishable from requesting a
+# real evolve run -- and both cost real Anthropic API spend the moment step 6 starts. RUN_MODE
+# defaults to "noop" (safe): the container boots, then exits 0 without touching auth, state, or
+# the LLM. Set RUN_MODE=evolve as a service variable immediately before triggering deploy (and
+# unset/reset it after) to actually run evolve.
+if [ "${RUN_MODE}" != "evolve" ]; then
+    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not 'evolve') -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job."
+    exit 0
+fi
 
 # --- 1. Fail fast on missing auth --------------------------------------------------------------
 : "${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY env var is required}"
