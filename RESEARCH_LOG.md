@@ -1504,3 +1504,35 @@ leaves `case` set unchanged; on, adds a `"grazing"` row for a synthetic star tha
 Full suite (`pytest`, 463 tests including the 20 new/changed ones) and `ruff check`/`ruff format`
 pass. No `ANTHROPIC_API_KEY` in this environment, so nothing here made any billed LLM call or
 touched `evolve.db`.
+
+## 2026-08-24 — Follow-up `evolve` run blocked: this cloud environment can't reach MAST
+
+Later the same session, the user supplied an `ANTHROPIC_API_KEY` specifically to run the
+follow-up `evolve` pass the previous entry called for (confirming/refuting whether #47+#48 move
+the champion plateau). Before spending real budget on the full 150-star run, smoke-tested this
+environment's network path with `transitforge demo` (a single-star MAST download) as a fast,
+cheap check.
+
+**Blocked at the network layer, not a compute/config issue:** this environment (`env_
+01WqBBJFGDXr7YzHAebp165C`, `anthropic_cloud`, launched from the iOS app) proxies all outbound
+traffic through an allowlist that covers the Anthropic API and package registries (PyPI, npm,
+etc.) but not `mast.stsci.edu` -- every MAST request 403s at the proxy
+(`ProxyError('Unable to connect to proxy', OSError('Tunnel connection failed: 403 Forbidden'))`).
+`prepare-data`/`evolve` cannot download any TESS light curve from a session on this environment
+as currently configured, regardless of dataset size, budget, or LLM key. No workaround attempted
+(bypassing a configured network policy isn't an appropriate response to a permissions boundary,
+not just an inconvenience to route around) -- the fix, if wanted, is loosening this environment's
+network policy in its settings, which requires the user, not something reachable from inside a
+session.
+
+**Decision:** the user will run this follow-up `evolve` pass on their own machine instead, where
+prior runs' `evolve.db`/dataset cache already live (see e.g. this same log's "shared `evolve.db`
+from an earlier session" language in the 2026-08-24 pilot-criteria entry above -- that was
+already local, not this cloud environment). Session cleaned up afterward: the `.env` written
+earlier this session (gitignored, holding the now-superseded `ANTHROPIC_API_KEY`) and the
+partial `.cache/transitforge/` directories from the failed `demo` smoke test were both removed --
+neither is needed now that the run is moving elsewhere, and the key should be rotated regardless
+per the exposure note when it was first shared in chat.
+
+No code change from this entry. Recorded so a future session on this same cloud environment
+doesn't waste another API key/budget cycle rediscovering the same network block.
