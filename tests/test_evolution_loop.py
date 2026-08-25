@@ -747,12 +747,17 @@ def test_clean_candidate_costs_no_extra_calls_from_the_validation_check(monkeypa
     assert funnel_calls["n"] == 1
 
 
-def test_initial_prompt_puts_archive_digest_behind_a_cache_control_breakpoint(monkeypatch, store):
+def test_initial_prompt_puts_archive_digest_and_rest_behind_cache_control_breakpoints(
+    monkeypatch, store
+):
     """The archive digest is identical across every candidate a generation samples concurrently
     (and across a candidate's own repair-retry continuations), unlike the parent/inspiration
     blocks or the budget summary -- it needs its own `cache_control` breakpoint, as the first
     content block of the first user message, so those calls can share a cache read on it instead
-    of reprocessing it from scratch every time."""
+    of reprocessing it from scratch every time. `rest` (the second block) gets its own breakpoint
+    too: Anthropic's breakpoints are cumulative, so this caches digest+rest together, letting a
+    candidate's own repair-retry continuations (which resend both blocks byte-identical) read the
+    whole first message from cache instead of rebilling it at full price."""
     _patch_baseline(monkeypatch)
     provider = _MessageRecordingLLMProvider()
 
@@ -775,7 +780,7 @@ def test_initial_prompt_puts_archive_digest_behind_a_cache_control_breakpoint(mo
     assert len(content) == 2
     assert content[0]["cache_control"] == {"type": "ephemeral"}
     assert "Archive digest" in content[0]["text"]
-    assert "cache_control" not in content[1]
+    assert content[1]["cache_control"] == {"type": "ephemeral"}
 
 
 def test_champion_promotes_only_on_significant_fitness_improvement(monkeypatch, store):

@@ -14,11 +14,18 @@ class _FakeBlock:
 
 
 @dataclass
+class _FakeCacheCreation:
+    ephemeral_1h_input_tokens: int
+    ephemeral_5m_input_tokens: int
+
+
+@dataclass
 class _FakeUsage:
     input_tokens: int
     output_tokens: int
     cache_creation_input_tokens: int = 0
     cache_read_input_tokens: int = 0
+    cache_creation: _FakeCacheCreation | None = None
 
 
 @dataclass
@@ -73,7 +80,11 @@ def test_generate_sends_cache_control_on_system_prompt(monkeypatch):
 
     call = provider._client.messages.calls[0]
     assert call["system"] == [
-        {"type": "text", "text": "a system prompt", "cache_control": {"type": "ephemeral"}}
+        {
+            "type": "text",
+            "text": "a system prompt",
+            "cache_control": {"type": "ephemeral", "ttl": "1h"},
+        }
     ]
     assert call["messages"] == messages
 
@@ -89,6 +100,7 @@ def test_generate_returns_parsed_response(monkeypatch):
     assert response.model == "claude-sonnet-5"
     assert response.cache_creation_input_tokens == 0
     assert response.cache_read_input_tokens == 0
+    assert response.cache_creation_1h_input_tokens == 0
 
 
 def test_generate_captures_cache_token_usage(monkeypatch):
@@ -112,3 +124,54 @@ def test_generate_captures_cache_token_usage(monkeypatch):
 
     assert response.cache_creation_input_tokens == 200
     assert response.cache_read_input_tokens == 1800
+    assert response.cache_creation_1h_input_tokens == 0
+
+
+def test_generate_captures_1h_cache_breakdown(monkeypatch):
+    provider = _make_provider(monkeypatch)
+
+    def _create_with_1h_breakdown(**kwargs):
+        provider._client.messages.calls.append(kwargs)
+        return _FakeMessage(
+            content=[_FakeBlock(type="text", text="ok")],
+            usage=_FakeUsage(
+                input_tokens=10,
+                output_tokens=5,
+                cache_creation_input_tokens=200,
+                cache_read_input_tokens=1800,
+                cache_creation=_FakeCacheCreation(
+                    ephemeral_1h_input_tokens=150, ephemeral_5m_input_tokens=50
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(provider._client.messages, "create", _create_with_1h_breakdown)
+
+    response = provider.generate("system", [{"role": "user", "content": "hi"}])
+
+    assert response.cache_creation_1h_input_tokens == 150
+
+
+def test_generate_handles_missing_cache_creation_breakdown(monkeypatch):
+    """Older/mocked responses may have cache_creation_input_tokens but no `cache_creation`
+    breakdown object at all -- the getattr chain must not raise."""
+    provider = _make_provider(monkeypatch)
+
+    def _create_without_breakdown(**kwargs):
+        provider._client.messages.calls.append(kwargs)
+        return _FakeMessage(
+            content=[_FakeBlock(type="text", text="ok")],
+            usage=_FakeUsage(
+                input_tokens=10,
+                output_tokens=5,
+                cache_creation_input_tokens=200,
+                cache_read_input_tokens=1800,
+                cache_creation=None,
+            ),
+        )
+
+    monkeypatch.setattr(provider._client.messages, "create", _create_without_breakdown)
+
+    response = provider.generate("system", [{"role": "user", "content": "hi"}])
+
+    assert response.cache_creation_1h_input_tokens == 0

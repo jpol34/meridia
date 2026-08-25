@@ -178,8 +178,8 @@ def _joined(messages: list[dict]) -> str:
     """Flattens a conversation into one string for the budget tracker's length-based worst-case
     cost estimate -- it only needs "roughly how much text," not the real wire format. `content`
     is usually a plain string, but the first user message uses a list of content blocks (to place
-    a `cache_control` breakpoint on the shared archive-digest prefix -- see
-    `build_generation_prompt`), so both shapes need handling here."""
+    `cache_control` breakpoints on the shared archive-digest prefix and on the remaining
+    parent/inspiration text -- see `build_generation_prompt`), so both shapes need handling here."""
     parts = []
     for m in messages:
         content = m["content"]
@@ -389,16 +389,22 @@ def _evaluate_one_candidate(
     # for a CandidateWorkerPool spin-up on code already known to fail. Reset to None on every parse
     # failure so a parse-failure-then-give-up sequence can't be misread as a validation failure.
     final_violations: list[str] | None = None
-    # First user message is split into two content blocks so the archive-digest prefix (shared
-    # across this generation's concurrently-sampled candidates, and across a candidate's own
-    # repair-retry continuations) sits behind its own `cache_control` breakpoint -- see
-    # `build_generation_prompt`'s docstring for why it has to be the prefix, not `rest`.
+    # First user message is split into two content blocks, each behind its own `cache_control`
+    # breakpoint (cumulative, so the second one covers digest+rest together): the archive-digest
+    # prefix is shared across this generation's concurrently-sampled candidates (see
+    # `build_generation_prompt`'s docstring for why it has to be the prefix, not `rest`), and both
+    # blocks are byte-identical across a candidate's own repair-retry continuations -- appended to,
+    # never rebuilt, by the loop below -- so a validation- or parse-failure retry reads the whole
+    # first message from cache instead of rebilling ~10-20k tokens of parent/inspiration source at
+    # full price. Known limitation: the first wave of a generation's concurrent dispatch
+    # (ThreadPoolExecutor fan-out below) races the cache write, so none of those initial calls see
+    # a warm cache from each other -- only later repair-retry calls within the same candidate do.
     messages: list[dict] = [
         {
             "role": "user",
             "content": [
                 {"type": "text", "text": cached_prefix, "cache_control": {"type": "ephemeral"}},
-                {"type": "text", "text": rest},
+                {"type": "text", "text": rest, "cache_control": {"type": "ephemeral"}},
             ],
         }
     ]
@@ -422,6 +428,7 @@ def _evaluate_one_candidate(
             pricing,
             response.cache_creation_input_tokens,
             response.cache_read_input_tokens,
+            response.cache_creation_1h_input_tokens,
         )
         store.insert_llm_call(
             None,

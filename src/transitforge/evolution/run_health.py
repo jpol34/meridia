@@ -23,6 +23,8 @@ from transitforge.dashboard.queries import _connect, load_promotion_attempts
 TRUNCATION_RATE_FLAG = 0.15
 TOP2_PARENT_SHARE_FLAG = 0.40
 DUPLICATE_EVAL_EVENTS_FLAG = 0  # any > 0 flags -- the unique index should make this impossible
+CACHE_HIT_RATE_FLAG = 0.05
+CACHE_FLAG_MIN_CALLS = 5  # below this, one or two cold calls can swing the rate wildly
 
 
 def count_anomalous_null_status(
@@ -208,6 +210,15 @@ def build_run_health_report(
         flags.append(
             f"{duplicate_evaluation_events} duplicate evaluation_events rows -- the "
             "(candidate_id, stage, tic_id, case_label, seed) unique index may be missing"
+        )
+    if (
+        cache_hit_rate is not None
+        and cache_hit_rate < CACHE_HIT_RATE_FLAG
+        and total_llm_calls >= CACHE_FLAG_MIN_CALLS
+    ):
+        flags.append(
+            f"cache_hit_rate {cache_hit_rate:.1%} below {CACHE_HIT_RATE_FLAG:.0%} across "
+            f"{total_llm_calls} calls -- prompt caching may have silently regressed"
         )
 
     budget_proximity_warnings = []
