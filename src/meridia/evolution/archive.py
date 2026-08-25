@@ -141,6 +141,12 @@ class ArchiveEntry:
     fpr: float | None = None
     fpr_gated_vs_champion_fpr: float | None = None
     fpr_gated: bool | None = None
+    # Display-only recall on the "easy" case (fitness.py::DISPLAY_CASES) -- never part of
+    # fitness/signature/selection, just surfaced in the LLM prompt (loop.py::_program_block_for)
+    # so a "recall gets worse on easier signals" bug is visible to the model, not just the deploy
+    # log's monotonicity_warning. Defaults to None so existing positional/keyword construction
+    # sites (including tests predating this field) don't need updating.
+    recall_easy: float | None = None
 
     @property
     def is_baseline(self) -> bool:
@@ -198,6 +204,7 @@ class Archive:
             status=BASELINE_STATUS,
             generation=0,
             run_id=run_id,
+            recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
         )
         self.entries.append(
             ArchiveEntry(
@@ -210,6 +217,7 @@ class Archive:
                 (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
                 0,
                 BASELINE_STATUS,
+                recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
             )
         )
         return scored
@@ -302,6 +310,7 @@ class Archive:
             fpr=fpr,
             fpr_gated_vs_champion_fpr=fpr_gated_vs_champion_fpr,
             fpr_gated=fpr_gated,
+            recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
         )
         self.entries.append(
             ArchiveEntry(
@@ -319,6 +328,7 @@ class Archive:
                 fpr,
                 fpr_gated_vs_champion_fpr,
                 fpr_gated,
+                recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
             )
         )
         self._evict_if_over_capacity()

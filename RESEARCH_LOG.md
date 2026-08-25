@@ -1543,3 +1543,51 @@ behavior, not a new bug.
 scope end-to-end (would require a real, billed `evolve` invocation against a new manifest/funnel-
 config) -- deferred pending explicit go-ahead, per this project's cost-awareness norm around real
 API spend.
+
+## 2026-08-25 — Live 8x8 evolve run + transcript logging; `easy` recall wired into the LLM prompt
+
+**Context:** After the on-demand Railway `evolve-job` infra shipped (see HANDOFF.md), ran a real
+`population=8 generations=8` `evolve` job on Railway (a planned `population=32 generations=16` run
+was killed pre-spend after the user reconsidered the size; see `configs/budgets.railway.yaml`'s
+"Reverted 2026-08-25" comment). Before launching the 8x8 run, added transcript logging
+(`llm_calls.prompt_text`/`response_text`, new nullable columns, `evolution/store.py`/`loop.py`) so
+the actual prompt/response text sent to and from the model could be inspected after the run, not
+just token counts/cost — the goal being to check whether the prompts "make sense" and are
+"forwarding the project's goals," not just whether the run finished cheaply.
+
+**Run result:** Completed cleanly (`stop_reason=completed all generations`), $18.18, 76 LLM calls.
+One promotion (generation 3, candidate 226, F(q) 0.438→0.495); generations 4-8 found no further
+promotable challenger despite two later candidates showing real improvement (one missed Holm
+significance, one was FPR-gated).
+
+**Transcript review (all 76 calls pulled from the `evolve-state` release asset's `evolve.db`):**
+zero `<hypothesis>`/fenced-python format violations across the whole run. Every generation-3
+hypothesis (the promoted generation) named a specific, real weakness in the archive digest and
+proposed a structurally distinct fix (half-split consistency tests, matched-filter re-scoring,
+cross-detrending-method agreement, rank-based non-Gaussian-robust tests) rather than templated
+filler — the prompts are well-constructed and the model is engaging with the actual scientific
+problem, not just pattern-matching on TESS keywords.
+
+**Real gap found and fixed:** deploy logs repeatedly showed `WARNING: non-monotonic recall by
+difficulty` (easy recall lower than moderate/weak) across many candidates this run, and the user
+asked why the model wasn't addressing it. Root cause: two independent recall computations exist.
+`fitness.py::thresholded_recall_by_case` (FPR-matched-threshold recall) was scoped to
+`FITNESS_CASES = ("weak", "moderate")` only — `easy` was structurally absent from `ScoredRows`,
+`archive.py`'s archived per-case fields, and therefore the prompt's per-candidate recall
+breakdown. The *other* recall computation (`evaluation/baseline_benchmark.py::recall_by_case`,
+raw/unthresholded, all cases) is what actually fed the "vs baseline: easy X%..." log line and
+`monotonicity_warning` — computed fresh each generation in `loop.py`, then discarded, never
+archived or shown to the LLM. The model wasn't ignoring a pattern it could see; the pattern was
+never in its input at all.
+
+**Fix (not a hardcoded nudge):** extended the already-generic path instead of adding a bespoke
+"watch for non-monotonic recall" instruction. `fitness.py` gained `DISPLAY_CASES = FITNESS_CASES +
+("easy",)`; `thresholded_recall_by_case` now returns an `easy` entry too (fitness/signature/
+selection untouched — `fitness()` explicitly sums only `FITNESS_CASES` regardless of what else is
+in the returned dict). `archive.py`/`store.py` gained a nullable `recall_easy` column (migration,
+`ArchiveEntry` field defaulted to `None` so no existing call site or test needed updating).
+`loop.py::_program_block_for` adds it to the per-case view it already builds; `prompts.py`'s
+existing `sorted(recall_by_case.items())` loop picks up the new key automatically — the digest now
+shows a real `easy recall X%` number alongside weak/moderate, with no new prompt text authored.
+442/442 tests passing. Whether/how the model responds to seeing the number is now up to the model,
+not dictated by the prompt.

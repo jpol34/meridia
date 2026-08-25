@@ -453,7 +453,12 @@ Three dials cut this without changing `recall_score`'s definition or the promoti
   excluded from `recall_score` — it feeds `evolution/context.py`'s `monotonicity_warning`, which has
   already caught a real candidate bug, and most candidates never reach stage3, so disabling it early
   would silently remove that bug-catcher for the majority of every run. Stage3 always runs the full
-  4-case battery.
+  4-case battery. Its thresholded recall (`fitness.py::DISPLAY_CASES`) is now also archived
+  (`archive.recall_easy`) and shown in the LLM prompt's per-case breakdown alongside weak/moderate
+  (2026-08-25) — previously it only ever reached a deploy-log line and the monotonicity warning,
+  never the model itself, so a real "recall gets worse on easier signals" pattern was invisible to
+  the LLM even though the number was already being computed every generation. Still excluded from
+  `recall_score`/the archive signature/selection — display-only, same as before.
 - **In-process star-data cache** (`_PreparedStarCache` in `evolution/funnel.py`): `clean_light_curve`
   and `sample_base_params` are pure functions of `(tic_id, resolved_sector, seed)` with a fixed seed
   per run, but previously reran from scratch for every star, every candidate, every generation —

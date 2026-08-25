@@ -15,6 +15,9 @@
 # identical to budgets.yaml pending Phase 6's empirical smoke-run validation (watch
 # service_metrics for CPU saturation and memory headroom at this concurrency) -- do not assume
 # these are correctly tuned for 32-way concurrency until that's been measured.
+#
+# Reverted 2026-08-25 back to the population=8 tuning below after a planned population=32/
+# generations=16 run was killed pre-spend; see git history for the 130/240 values used there.
 max_external_spend_usd: 25.0
 max_storage_gb: 10.0
 max_candidate_runtime_seconds: 16500.0
