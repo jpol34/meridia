@@ -979,7 +979,7 @@ def run_reference_benchmark(
     star_cache = _PreparedStarCache()
     manifest_hash = _hash_manifest(manifest)
     funnel_config_hash = _hash_funnel_config(funnel_config)
-    scope_key = f"{manifest_hash}:{funnel_config_hash}"
+    scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
     run_id = "reference-benchmark"
 
     _, baseline_val_rows = ensure_baseline_rows(
@@ -1240,12 +1240,13 @@ def _run_evolution_locked(
     # diagnostic only, never affects promotion. Never touched by champion-resume below.
     baseline_val_recall = recall_by_case(pd.DataFrame(baseline_val_rows)).to_dict(orient="records")
 
-    # The behavioral archive: scoped by (manifest_hash, funnel_config_hash) -- signatures from
-    # different item universes are never comparable -- and persistent across invocations sharing
-    # this DB (same table the dashboard reads). The item universe comes from the baseline's
-    # injected rows: the full validation-star x stage3-seed x fitness-case battery.
+    # The behavioral archive: scoped by (manifest_hash, funnel_config_hash, seed) -- signatures
+    # from different item universes are never comparable, and the universe is itself seed-derived
+    # (stage3's injection realizations come from the ambient seed) -- and persistent across
+    # invocations sharing this DB (same table the dashboard reads). The item universe comes from
+    # the baseline's injected rows: the full validation-star x stage3-seed x fitness-case battery.
     selection = selection_config or SelectionConfig()
-    scope_key = f"{manifest_hash}:{funnel_config_hash}"
+    scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
     universe = item_universe_from_rows([baseline_val_rows])
     archive = Archive(store, scope_key, universe, selection, seed)
     baseline_scored = archive.seed_baseline(baseline_val_rows, run_id)

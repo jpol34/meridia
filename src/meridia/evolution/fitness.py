@@ -100,7 +100,9 @@ def item_universe_from_rows(row_sets: list[list[dict]]) -> list[ItemKey]:
     """The canonical, sorted list of (tic_id, seed, case) items a signature is computed over --
     the union across all supplied row sets, restricted to the fitness cases. Sorting fixes bit
     order, so signatures are only comparable between candidates sharing the same universe;
-    callers scope universes by (manifest_hash, funnel_config_hash) and must never mix scopes."""
+    callers scope universes by (manifest_hash, funnel_config_hash, seed) and must never mix
+    scopes -- seed is part of the universe's identity too, since stage3's injection realizations
+    (and thus the `seed` component of every ItemKey) are derived from the ambient run seed."""
     items: set[ItemKey] = set()
     for rows in row_sets:
         for row in rows:

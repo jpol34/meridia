@@ -105,7 +105,7 @@ def test_distinct_behavior_lands_in_distinct_cluster(populated_store):
     reports = replay_history(store, q=0.25)
     assert len(reports) == 1
     report = reports[0]
-    assert report.scope_key == "mh1:fh1"
+    assert report.scope_key == "mh1:fh1:42"
 
     clusters_by_members = {frozenset(c.member_candidate_ids) for c in report.clusters}
     # Baseline + c1 + c3 share one behavior; c2's weak-regime trade is its own cluster.
@@ -161,7 +161,7 @@ def test_legacy_rows_scope_separately(tmp_path):
 
     reports = replay_history(store, q=0.25)
     store.close()
-    assert sorted(r.scope_key for r in reports) == ["legacy", "mh1:fh1"]
+    assert sorted(r.scope_key for r in reports) == ["legacy", "mh1:fh1:42"]
 
 
 def test_empty_db_formats_cleanly(tmp_path):
