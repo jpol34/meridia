@@ -257,14 +257,29 @@ spent on a champion and a metric that have both been stress-tested. (5) is delib
 irreversible (starts the sealed-holdout window, `docs/ENDPOINT.md`'s own rule) and only worth
 running once the earlier items give real confidence in what's being tested.
 
-1. **Widen the stage3 injection-seed distribution beyond 2 realizations.** Currently every
-   candidate in a run is judged against the same fixed `stage3_injection_seeds` (default 2) —
+1. **DONE (2026-08-27). Widen the stage3 injection-seed distribution beyond 4 realizations.**
+   Every candidate in a run was judged against the same fixed `stage3_injection_seeds` (live config
+   value was already 4, not the pydantic default of 2 — several docs had drifted stale on this) —
    closer to hill-climbing a fixed answer key than measuring generalization (see README's
-   "Statistical resolution of the promotion decision" honesty note). Raise the seed count (config
-   dial, `configs/funnel.yaml`), re-verify cost/wall-clock scaling (stage3 cost scales linearly
-   with seed count, per the existing Lever 2 design), and confirm no regression in the paired
-   significance test's behavior at the new n. Cheapest, lowest-risk item on this list — no new
-   mechanism, just a dial and its downstream verification.
+   "Statistical resolution of the promotion decision" honesty note). Raised `stage3_injection_seeds`
+   4 → 8 in `configs/funnel.yaml`, matching `HOLDOUT_INJECTION_SEEDS` (`evaluation/holdout.py`) to
+   narrow (not eliminate — `stage3_control_seeds`/`q` still differ) the search-vs-holdout protocol
+   gap. Scaled `configs/budgets.yaml`/`budgets.railway.yaml`'s per-candidate/per-generation runtime
+   ceilings proportionally to the +48% stage3 eval-count increase (1148 → 1700 evals/candidate at
+   the live 73/46 dev/validation split); added a scope-key regression test
+   (`tests/test_evolution_loop.py`); fixed stale "27 validation stars"/"default 2"/"100-star"
+   references across `README.md`, `configs/selection.yaml`, `configs/funnel.yaml`, and
+   `evaluation/holdout.py`. Confirmed via code reading (not assumed) that raising seed count does
+   NOT add power to the live promotion gate (`paired_bootstrap_delta` resamples over unique
+   `tic_id`s, not seed×case items) — the real benefit is a wider, less-gameable answer key and
+   reduced per-star measurement noise; `configs/funnel.yaml`'s prior comment claiming otherwise was
+   also corrected. **Measured** (not scaled-estimated) throughput via `replay-candidate` against
+   the current champion: 30.3 minutes wall-clock for a full stage1-3 funnel pass at 8-wide
+   concurrency (1,697 evals). **Real result**: F(q=0.1) candidate 0.501 vs. baseline 0.130, paired
+   bootstrap Δ=+0.370, 95% CI [0.259, 0.491], p=0.0005 — the champion's margin holds up decisively
+   under the widened answer key. Archive/champion scope reset via `carry-over-archive` — **not yet
+   executed**, deferred pending go-ahead (see RESEARCH_LOG's 2026-08-27 entry). Also flagged there:
+   the pre-existing (unrelated) lack of a `reference`/TLS-like archive entry in the new scope.
 2. **Build a structural-diversity mechanism and re-run the plateau experiment.** The core
    unresolved question: candidate 52/166-style champion plateaus persisted across three separate
    live runs (24-star, 100-star pre-retune, 150-star) despite over-exploitation being independently

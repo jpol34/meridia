@@ -2,8 +2,10 @@
 # See Dockerfile.dashboard for the other deployable in this repo.
 #
 # Job image for the on-demand `evolve-job` Railway service (railway.evolve.json,
-# scripts/run_evolve_job.sh). Runs `meridia evolve` to completion on rented CPU, using
-# GitHub Releases (via `gh`) rather than a Railway Volume to transport SQLite state in/out.
+# scripts/run_evolve_job.sh). Serves two modes gated by RUN_MODE: "evolve" runs `meridia evolve`
+# to completion on rented CPU; "replay" runs a single-candidate `meridia replay-candidate`
+# diagnostic (scripts/run_replay_job.sh). Both use GitHub Releases (via `gh`) rather than a
+# Railway Volume to transport SQLite state in/out.
 FROM python:3.12-slim
 
 WORKDIR /app

@@ -299,13 +299,12 @@ retry on malformed output) given a compact context (current champion's source + 
 its single weakest case, up to 5 recent candidates' outcomes, remaining budget) — never the full
 benchmark CSV or raw light curves. Each candidate runs through a staged funnel sized to the smoke
 dataset: Stage 0 AST static validation → Stage 1 smoke test (3 dev stars, any crash rejects) →
-Stage 2 development benchmark (all 9 dev stars; must reach `dev_promotion_fraction` × the
-champion's dev `recall_score` to advance) → Stage 3 validation benchmark (all 8 validation stars).
+Stage 2 development benchmark (all dev stars; must reach `dev_promotion_fraction` × the
+champion's dev `recall_score` to advance) → Stage 3 validation benchmark (all validation stars).
 `recall_score = mean(weak_recall, moderate_recall)` — the spec's stated primary objective. A
-generation's best Stage-3 survivor becomes champion only on improvement of at least
-`min_champion_margin` (default 1/16) over the incumbent — not just any positive delta, since 8
-validation stars gives only 1/16 resolution and a fixed injection seed reused every generation
-(see Limitations). Holdout is never touched by any of this. All candidates run out-of-process in
+generation's best Stage-3 survivor becomes champion only on a statistically significant F(q)
+improvement over the incumbent, per the paired bootstrap gate described below — not just any
+positive delta (see Limitations). Holdout is never touched by any of this. All candidates run out-of-process in
 `sandbox/worker.py` (see Limitations and Sandbox security below), with a per-star timeout
 (`funnel.per_star_timeout_seconds`) and a per-candidate cumulative runtime cap
 (`budgets.max_candidate_runtime_seconds`, enforced as a running total across every star/case a
@@ -486,44 +485,35 @@ Three dials cut this without changing `recall_score`'s definition or the promoti
 
 ### Statistical resolution of the promotion decision
 
-The smoke dataset (currently ~150 stars: 73 dev / 46 validation / 31 holdout, expanded from 100 on
-2026-08-24 — see `docs/ROADMAP.md` item 7) bounds how finely `evolve` can
-resolve "did this candidate actually get better" — `min_champion_margin` is literally the smallest
-net-recall change the current design can express. A deeper issue than raw star count: every
-generation was evaluated against the exact same fixed injection seed, so a candidate was tested
-against one static answer key for a whole run, not a distribution — closer to hill-climbing a
-fixed target than measuring generalization. Two dials address this without changing
-`recall_score`'s definition or what counts as a pass at stage1/stage2 — only how rigorously the
-*stage3 promotion decision* is justified:
+The live promotion gate is `evolution/statistics.py::paired_bootstrap_delta` — a paired
+star-level bootstrap (resampling over unique `tic_id`s, not seed×case items) with Holm correction
+across the champion-vs-candidate family, computed over the F(q) matched-FPR fitness
+(`evolution/fitness.py`). Its statistical power is bounded by the number of *validation stars*
+(currently 46, of ~150 total: 73 dev / 46 validation / 31 holdout — see `docs/ROADMAP.md` item 7),
+not by injection-seed count: resampling more items per star (more seeds) reduces per-star
+measurement noise going into the bootstrap, but does not add resampling power the way more stars
+would. `min_champion_margin` (`configs/funnel.yaml`) and `context.py::paired_significance_test`
+(the item-level McNemar's-test gate this bootstrap procedure superseded) are both dead code, unread
+by any `src/` gate — kept in the repo as historical record, not as active thresholds.
 
-- **`stage3_injection_seeds`** (`configs/funnel.yaml`, default `2`): stage3 (the validation pass
+- **`stage3_injection_seeds`** (`configs/funnel.yaml`, currently `8`): stage3 (the validation pass
   that drives promotion) evaluates each star/case against this many distinct injection
   realizations — seeds `[seed, seed+1000, ..., seed+1000*(k-1)]`, derived deterministically from
   the CLI `--seed`, via `sample_base_params(tic_id, time, seed)` (`injection/sampling.py`), which
   genuinely varies period/impact-parameter/geometry per seed, not just noise. Stage1/stage2 stay
   single-seed — full rigor only where the promotion number actually comes from, same reasoning as
-  `skip_control_before_stage3`. Roughly doubles stage3 cost at the default. **Honesty note:** this
-  reduces, but does not eliminate, the fixed-answer-key risk — every generation and candidate in
-  one `evolve` invocation still sees the same fixed (now 2, not 1) injection realizations, not a
-  true distribution.
-- **Paired significance test** (`context.py::paired_significance_test`): a new champion must clear
-  BOTH `min_champion_margin` (recalibrated to `1/(2 × n_validation_stars × stage3_injection_seeds)`
-  — "one evaluation item's worth" of margin, not "one star's worth", now that a star contributes
-  more than one item) AND a paired McNemar's exact test (`scipy.stats.binomtest` on discordant
-  weak/moderate pairs, pairing champion vs. candidate by shared `(tic_id, seed, case)` identity,
-  alpha=0.05). This guards against both a large-looking-but-noisy margin and a
-  significant-but-practically-trivial one. The generation-0 BLS baseline is benchmarked once per
-  stage3 seed (tagged with a `seed` column) specifically so it's paired-compatible with candidates
-  from generation 1 onward, not just from whenever a candidate first gets promoted.
+  `skip_control_before_stage3`. Raised from 4 to 8 on 2026-08-27 to widen the answer key and match
+  `HOLDOUT_INJECTION_SEEDS` (`evaluation/holdout.py`), narrowing (not eliminating) the
+  search-vs-holdout protocol gap — `stage3_control_seeds` and `q` still differ between the two.
+  **Honesty note:** every generation and candidate in one `evolve` invocation still sees the same
+  fixed set of injection realizations, not a true distribution — widening the seed count reduces,
+  but doesn't eliminate, this fixed-answer-key risk.
 
-**Dataset expansion** (the third lever, done): the smoke dataset grew from 50 to 100 stars (50 new
-TIC IDs queried live from the NASA Exoplanet Archive TAP API, deduplicated against the existing 50,
-earliest-discovered-first), taking the validation split from 14 to 27 stars — done last, after the
-two levers above were validated on the original dataset, so a bug in the paired-test machinery
-wouldn't be tangled up with a simultaneously-changed dataset. Split assignment is a pure hash of
-`(seed, tic_id)`, so the original 50 stars kept their exact prior dev/validation/holdout split;
-only the 50 new stars were freshly assigned. `min_champion_margin` was recalculated to `0.00926`
-(`1 / (2 × 27 × 2)`) to match the new validation-split size.
+**Dataset expansion** (done): the smoke dataset grew from 50 to 100 stars, then 100 to 150 (50 new
+TIC IDs queried live from the NASA Exoplanet Archive TAP API each time, deduplicated against the
+existing set, earliest-discovered-first), taking the validation split to its current 46 stars.
+Split assignment is a pure hash of `(seed, tic_id)`, so existing stars keep their exact prior
+dev/validation/holdout split when new stars are added.
 
 ## Current results
 
@@ -663,11 +653,11 @@ below. Total cost: $6.22, 32 LLM calls, `stop_reason=completed all generations`.
   call (see `evolution/funnel.py::StageOutcome`) — the vast majority of invocations' stdout is
   captured, capped, and discarded once evaluated, never touching disk.
 - Champion promotion has real statistical guardrails now (multi-seed stage3 validation + a paired
-  significance test — see "Statistical resolution of the promotion decision" above) but is still
-  not genuine generalization evidence: every candidate in one `evolve` invocation is judged against
-  the same fixed, small set of injection seeds (2 by default), not a true random distribution of
-  scenarios. Treat any "the champion beat baseline" result as a hypothesis a larger/differently-
-  seeded run could still overturn, not a settled finding.
+  bootstrap significance gate — see "Statistical resolution of the promotion decision" above) but
+  is still not genuine generalization evidence: every candidate in one `evolve` invocation is judged
+  against the same fixed set of injection seeds (`stage3_injection_seeds`, currently 8), not a true
+  random distribution of scenarios. Treat any "the champion beat baseline" result as a hypothesis a
+  larger/differently-seeded run could still overturn, not a settled finding.
 - Up to `1 + llm_max_repair_attempts` LLM calls per candidate (default 2 repair attempts,
   `configs/budgets.yaml`), bounded, no further retries. Originally just unparseable-output repair;
   since 2026-08-24 the same repair budget also covers a candidate whose code parsed fine but failed
@@ -676,10 +666,10 @@ below. Total cost: $6.22, 32 LLM calls, `stop_reason=completed all generations`.
   parse-failure path. A high failure rate on either path still burns budget without reaching the
   funnel.
 - BLS baseline uses one fixed period/duration grid; not yet tuned against a broader benchmark.
-- `download_light_curve` always performs a `lightkurve.search_lightcurve` MAST query even on a
-  cache hit (only the actual file download is cached) — `benchmark-baseline` is therefore not
-  fully network-free even when every star is already cached; a pre-existing M1 behavior, not
-  something M2 changes.
+- `download_light_curve` skips the MAST search entirely when a star's sector is already resolved
+  (the normal case for anything run off a `prepare-data` manifest) and the cache has a hit — no
+  network call in that path. A MAST `search_lightcurve` query only happens when the sector is
+  still unresolved or the cache actually misses.
 - `CacheManifestEntry.preprocessing_version` (the per-file download cache) is still never written
   back after cleaning — a pre-existing M1 gap. `benchmark-baseline`'s own results CSV does record
   the preprocessing version used, so benchmark output itself is traceable even though the download

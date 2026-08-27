@@ -3,7 +3,7 @@
 # q: target false-positive rate for the matched-FPR fitness F(q) = mean thresholded
 # weak/moderate recall, thresholding each candidate's detections at the (1-q) quantile of its
 # OWN control-realization score distribution. 0.10 is the mid-run floor -- the control sample is
-# star-limited (27 validation stars x stage3_control_seeds realizations); q=0.05 is reserved for
+# star-limited (46 validation stars x stage3_control_seeds realizations); q=0.05 is reserved for
 # the holdout endpoint, and q=0.01 is unreachable at this dataset size (docs/ENDPOINT.md).
 q: 0.10
 

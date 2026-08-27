@@ -7,6 +7,7 @@ matplotlib.use("Agg")
 import json
 import os
 import signal
+import time
 from pathlib import Path
 
 import httpx
@@ -732,7 +733,17 @@ def replay_candidate(
     ),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
     workers: int = typer.Option(
-        os.cpu_count() or 4, "--workers", help="Per-star process pool size for the baseline pass"
+        os.cpu_count() or 4,
+        "--workers",
+        help="Per-star process pool size for the baseline pass ONLY -- the funnel replay itself "
+        "is concurrency-controlled by --budgets-config's max_concurrent_evaluations_per_candidate",
+    ),
+    result_json: Path | None = typer.Option(
+        None,
+        "--result-json",
+        help="Also write a machine-readable result (stage reached, F(q), bootstrap comparison, "
+        "eval counts, timings) to this path -- lets a remote (e.g. Railway) invocation report "
+        "results in the same shape as a local run.",
     ),
 ) -> None:
     """Re-run one previously-generated candidate's exact stored source code through the full
@@ -748,6 +759,7 @@ def replay_candidate(
     from meridia.evolution.funnel import _PreparedStarCache, run_funnel
     from meridia.evolution.loop import ensure_baseline_rows
     from meridia.evolution.statistics import paired_bootstrap_delta
+    from meridia.sandbox.pool import CandidateWorkerPool
 
     db_path = cache_dir / "experiments" / "evolve.db"
     if not db_path.exists():
@@ -767,7 +779,18 @@ def replay_candidate(
         )
         raise typer.Exit(code=1)
 
-    typer.echo(
+    def _safe_echo(msg: str, err: bool = False) -> None:
+        # A long-running replay (potentially over an hour) with stdout redirected has hit a
+        # transient "I/O operation on closed file" ValueError more than once this session, at
+        # more than one call site -- every echo in this command past this point must be
+        # non-fatal so a transient stream hiccup can't lose a completed run's whole result. Same
+        # philosophy as evolve's on_progress (loop.py, PR #56).
+        try:
+            typer.echo(msg, err=err)
+        except Exception:
+            pass
+
+    _safe_echo(
         f"Replaying candidate {candidate_id} (generation {detail['generation']}, "
         f"original status={detail['status']!r}) against dataset '{dataset_manifest.stem}' ..."
     )
@@ -791,28 +814,82 @@ def replay_candidate(
         seed,
         funnel_config,
         star_cache,
-        log=lambda m: typer.echo(m),
+        log=_safe_echo,
         max_workers=workers,
     )
     store.close()
 
-    funnel_result = run_funnel(
-        source_code,
-        manifest,
-        cache_dir,
-        seed,
-        funnel_config,
-        budgets.max_candidate_runtime_seconds,
-        baseline_dev_score,
-        star_cache=star_cache,
-        max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
-    )
+    from meridia.cli.watch import expected_stage_evaluations
+    from meridia.data.splits import SplitName
 
-    typer.echo(f"\nStage reached: {funnel_result.stage_reached}  passed: {funnel_result.passed}")
+    n_dev_stars = len(manifest.stars_in_split(SplitName.DEV))
+    n_validation_stars = len(manifest.stars_in_split(SplitName.VALIDATION))
+    stage_totals = {
+        stage: expected_stage_evaluations(funnel_config, n_dev_stars, n_validation_stars, stage)
+        for stage in ("stage1", "stage2", "stage3")
+    }
+    stage_counts: dict[str, int] = {}
+
+    def _on_evaluation(event) -> None:
+        stage_counts[event.stage] = stage_counts.get(event.stage, 0) + 1
+        total = stage_totals.get(event.stage)
+        _safe_echo(
+            f"[{event.stage} {stage_counts[event.stage]}/{total}] "
+            f"{event.tic_id} case={event.case} seed={event.seed} "
+            f"status={event.status} elapsed={event.elapsed_seconds:.1f}s"
+        )
+
+    # One persistent worker pool for this candidate's whole funnel run, same pattern as
+    # evolution/loop.py (the other legitimate CandidateWorkerPool call site) -- amortizes
+    # Python/numpy/astropy import cost across every (star, case, seed) evaluation instead of
+    # spawning a fresh subprocess per item (run_funnel's _InlineSandboxPool fallback when no pool
+    # is passed). NOTE: once a pool is passed, run_funnel's concurrency comes solely from the
+    # pool's worker count (budgets.max_concurrent_evaluations_per_candidate) -- --workers above
+    # controls only the baseline pass's parallelism, not this funnel run.
+    def _write_result_json(payload: dict) -> None:
+        if result_json is not None:
+            result_json.write_text(json.dumps(payload, indent=2))
+
+    sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp"
+    funnel_start = time.monotonic()
+    with CandidateWorkerPool(
+        source_code,
+        budgets.max_concurrent_evaluations_per_candidate,
+        tmp_dir_root=sandbox_tmp_root,
+    ) as pool:
+        funnel_result = run_funnel(
+            source_code,
+            manifest,
+            cache_dir,
+            seed,
+            funnel_config,
+            budgets.max_candidate_runtime_seconds,
+            baseline_dev_score,
+            star_cache=star_cache,
+            max_concurrent_evaluations=budgets.max_concurrent_evaluations_per_candidate,
+            on_evaluation=_on_evaluation,
+            pool=pool,
+        )
+    funnel_wall_seconds = time.monotonic() - funnel_start
+
+    result: dict = {
+        "candidate_id": candidate_id,
+        "dataset_manifest": str(dataset_manifest),
+        "stage_reached": funnel_result.stage_reached,
+        "passed": funnel_result.passed,
+        "error": funnel_result.error,
+        "stage_eval_counts": stage_counts,
+        "stage_expected_eval_counts": stage_totals,
+        "stage_runtimes_seconds": funnel_result.stage_runtimes,
+        "funnel_wall_seconds": funnel_wall_seconds,
+    }
+
+    _safe_echo(f"\nStage reached: {funnel_result.stage_reached}  passed: {funnel_result.passed}")
     if funnel_result.error:
-        typer.echo(f"error: {funnel_result.error}")
+        _safe_echo(f"error: {funnel_result.error}")
     if funnel_result.stage3_raw_rows is None:
-        typer.echo("No stage3 rows produced -- candidate did not reach/survive stage3 this run.")
+        _safe_echo("No stage3 rows produced -- candidate did not reach/survive stage3 this run.")
+        _write_result_json(result)
         raise typer.Exit(code=0)
 
     universe = item_universe_from_rows([baseline_val_rows])
@@ -822,25 +899,40 @@ def replay_candidate(
         funnel_result.stage3_raw_rows, baseline_val_rows, selection_config.q, seed
     )
 
+    result["q"] = selection_config.q
+    result["fitness_candidate"] = scored.fitness
+    result["fitness_baseline"] = baseline_scored.fitness
+
     f_cand = f"{scored.fitness:.3f}" if scored.fitness is not None else "n/a"
     f_base = f"{baseline_scored.fitness:.3f}" if baseline_scored.fitness is not None else "n/a"
-    typer.echo(
+    _safe_echo(
         f"\nF(q={selection_config.q}) -- candidate {candidate_id}: {f_cand} | baseline: {f_base}"
     )
     if bootstrap is not None:
         b = bootstrap
-        typer.echo(
+        result["bootstrap"] = {
+            "delta_observed": b.delta_observed,
+            "ci_lower": b.ci_lower,
+            "ci_upper": b.ci_upper,
+            "p_value": b.p_value,
+            "n_stars": b.n_stars,
+            "n_resamples": b.n_resamples,
+        }
+        _safe_echo(
             f"Paired star bootstrap dF (candidate - baseline): {b.delta_observed:+.3f} "
             f"[{b.ci_lower:+.3f}, {b.ci_upper:+.3f}] 95% CI, p={b.p_value:.4f}, "
             f"n_stars={b.n_stars}, B={b.n_resamples}"
         )
-        typer.echo(
+        _safe_echo(
             "\nA CI that excludes zero (and p below your chosen alpha) means this margin held up "
             "under a fresh, independently-resampled run -- not just the original generation's "
             "single measurement. A CI straddling zero means the original margin likely was noise."
         )
     else:
-        typer.echo("Bootstrap comparison unavailable (no shared (tic_id, seed, case) items).")
+        result["bootstrap"] = None
+        _safe_echo("Bootstrap comparison unavailable (no shared (tic_id, seed, case) items).")
+
+    _write_result_json(result)
 
 
 @app.command(name="replay")

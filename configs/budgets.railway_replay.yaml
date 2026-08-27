@@ -1,0 +1,39 @@
+# Hand-forked copy of configs/budgets.yaml, retuned for an ad-hoc single-candidate
+# `meridia replay-candidate` run dispatched to the on-demand Railway `evolve-job` service under
+# RUN_MODE=replay (see scripts/run_replay_job.sh). Distinct from configs/budgets.railway.yaml,
+# which is tuned for the POPULATION `evolve` job (RUN_MODE=evolve) -- do not reuse that file here,
+# its concurrency split (8 candidates x 4 evals) is wrong for a job replaying exactly one
+# candidate. Any future tune to budgets.yaml or budgets.railway.yaml that should also apply here
+# must be manually mirrored -- no automated sync exists between any of the three files.
+#
+# max_concurrent_candidates is inert for a replay job (there is only ever one candidate) --
+# set to 1 for clarity, not because anything enforces it here.
+max_concurrent_candidates: 1
+# 24, not the full 32 vCPUs: leave headroom for the orchestrator process itself, the star-cache
+# prewarm step, and (unlike the population job) no `serve` sidecar is expected to run alongside
+# this job, but keep the same margin anyway pending a real measurement. Every sandbox worker is
+# provably single-threaded (BLAS/OpenMP/MKL/NUMEXPR/VECLIB capped to 1, sandbox/_pid_registry.py,
+# PRs #21/#25), so worker count maps ~1:1 to vCPUs. Memory is the real unmeasured risk:
+# sandbox/pool.py's _DEFAULT_MEMORY_LIMIT_MB (512) x 24 ~= 12GB sanctioned RSS -- raise past 24
+# only after a measured run (see the plan's verification step 7), not pre-emptively.
+max_concurrent_evaluations_per_candidate: 24
+# `max_candidate_runtime_seconds` sums real per-item subprocess-elapsed time across the whole
+# stage (funnel.py's `elapsed_added += sandbox_result.elapsed_seconds`, checked once per stage) --
+# it is a TOTAL-COMPUTE budget, not a wall-clock one, so raising concurrency makes it trip SOONER
+# in wall-clock terms, not later (e.g. budgets.yaml's 24500s of summed time at this file's 24-way
+# concurrency is only ~17 minutes of wall clock). Raised well past that local-tuned value so a
+# diagnostic replay run isn't truncated after the Railway compute for it is already spent --
+# truncating a paid-for diagnostic is strictly worse than letting it run long. Do NOT "fix" this
+# back down assuming concurrency already covers it; that's the opposite of what this budget does.
+max_candidate_runtime_seconds: 200000.0
+# max_generation_runtime_minutes is inert here too (no generations in a replay job) -- left at a
+# generous value for the same "don't truncate a paid-for diagnostic" reasoning as above.
+max_generation_runtime_minutes: 3600.0
+# Not read by this job -- replay-candidate makes zero LLM calls, so Anthropic spend is exactly
+# $0.00 regardless of this file. Left at budgets.yaml's default for schema completeness only.
+max_external_spend_usd: 25.0
+max_storage_gb: 10.0
+llm_max_output_tokens: 20000
+llm_max_repair_attempts: 2
+max_llm_calls_per_generation: 10
+skip_duplicate_candidates: true

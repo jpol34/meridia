@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 import yaml
 
 from meridia.evolution.budgets import Budgets, BudgetTracker, load_budgets
 from meridia.evolution.store import EvolutionStore
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _PRICING = {"fake-model": {"input_usd_per_1k": 1.0, "output_usd_per_1k": 1.0}}
 
@@ -33,6 +36,24 @@ def test_load_budgets_yaml_round_trip(tmp_path):
     budgets = load_budgets(path)
     assert budgets.max_external_spend_usd == 5.0
     assert budgets.llm_max_output_tokens == 1000
+
+
+def test_railway_replay_budgets_config_parses_and_is_distinct_from_railway_evolve():
+    """configs/budgets.railway_replay.yaml (single-candidate replay job) intentionally uses a
+    different concurrency split than configs/budgets.railway.yaml (population evolve job) --
+    reusing the wrong one silently misconfigures either job type."""
+    replay = load_budgets(_REPO_ROOT / "configs" / "budgets.railway_replay.yaml")
+    evolve = load_budgets(_REPO_ROOT / "configs" / "budgets.railway.yaml")
+
+    assert replay.max_concurrent_candidates == 1
+    assert replay.max_concurrent_evaluations_per_candidate == 24
+    # Total-compute budget must comfortably exceed the local-tuned value at high concurrency, or
+    # a real replay run truncates almost immediately (see the config file's own comment).
+    assert replay.max_candidate_runtime_seconds > evolve.max_candidate_runtime_seconds
+    assert (
+        replay.max_concurrent_evaluations_per_candidate
+        != evolve.max_concurrent_evaluations_per_candidate
+    )
 
 
 def test_tracker_allows_call_under_budget(tmp_path):

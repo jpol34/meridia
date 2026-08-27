@@ -1,5 +1,5 @@
 # Staged benchmarking funnel sizes and promotion thresholds for `meridia evolve`, tuned to
-# the 100-star smoke dataset (42 dev / 27 validation / 31 holdout stars; expanded from the
+# the live 150-star smoke dataset (73 dev / 46 validation / 31 holdout stars; expanded from the
 # original ~50-star set -- 20/14/16 -- for better validation-split statistical resolution).
 #
 # All of these are judgment-call dials, not derived from calibration data on this dataset --
@@ -7,12 +7,11 @@
 # an impractically slow/fragile one, rather than treating any of these as fixed.
 stage1_n_dev_stars: 3
 dev_promotion_fraction: 0.5
-# = 1 / (2 * n_validation_stars * stage3_injection_seeds) = "at least one evaluation item's
-# worth of net improvement across the two averaged cases" -- NOT "one star's worth": multiple
-# seeds on the same star are additional evaluation items, not independent new stars. Recalculated
-# for n=27 validation stars x 2 seeds after the 100-star dataset expansion (was 0.0179 = 1/56 for
-# n=14 stars x 2 seeds); leaving the old value unchanged would have silently made promotion more
-# than 1.9x stricter than intended relative to the new validation-split size.
+# Superseded/inert: the live promotion gate is `evolution/statistics.py::paired_bootstrap_delta`
+# (star-level paired bootstrap + Holm correction), not this static margin. This field and
+# `evolution/context.py::paired_significance_test` are dead code -- unread by any src/ gate since
+# the F(q)/archive redesign. Left in place (and untouched) as historical record; removing it is
+# separate, out-of-scope cleanup.
 min_champion_margin: 0.00926
 per_star_timeout_seconds: 20.0
 # Stage 1 (smoke test) always has zero crash tolerance regardless of this value -- its purpose
@@ -27,15 +26,18 @@ max_crash_fraction: 0.5
 skip_control_before_stage3: true
 # Stage3 evaluates each validation star/case against this many distinct injection realizations
 # (seeds [seed, seed+1000, ...]) instead of just the one ambient --seed, so the promotion decision
-# isn't scored against a single fixed answer key. Raised 2 -> 4 with the F(q)/archive redesign:
-# more seeds is the only statistical-power lever that costs zero LLM budget, though returns
-# diminish past ~4 because the star-level variance floor is fixed at n=27 validation stars.
+# isn't scored against a single fixed answer key. Raised 4 -> 8 to widen the answer key and match
+# `HOLDOUT_INJECTION_SEEDS` (evaluation/holdout.py), narrowing the search-vs-holdout protocol gap
+# (it doesn't fully close it -- stage3_control_seeds/q still differ from the holdout battery).
+# NOTE: raising seed count does NOT add statistical power to the promotion gate itself --
+# `paired_bootstrap_delta` resamples over unique tic_ids, not seed x case items -- it only widens
+# the answer key and reduces per-star measurement noise feeding into that resampling.
 # NOTE: changing this invalidates the baseline cache and champion resume via funnel_config_hash
 # (by design -- results under different seed counts are not comparable).
-stage3_injection_seeds: 4
+stage3_injection_seeds: 8
 # Stage3 control-case realizations per star for the F(q) matched-FPR threshold: realization 0 is
 # the real unscrambled curve, 1..n-1 are block-scrambled variants (evaluation/controls.py). A
 # plain seed fan-out would be a no-op (control input never varied with seed) -- this dial only
-# helps because scrambling actually changes the flux. 27 stars x 8 realizations = 216 control
+# helps because scrambling actually changes the flux. 46 stars x 8 realizations = 368 control
 # scores; the mid-run q floor is 0.10 regardless (the sample is still star-limited).
 stage3_control_seeds: 8

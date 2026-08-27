@@ -586,8 +586,10 @@ def _evaluate_one_candidate(
     # here, torn down when this candidate's whole funnel run finishes -- amortizes the CPython-
     # startup + numpy/scipy/astropy import tax across every (star, case, seed) evaluation of THIS
     # candidate, while keeping process isolation at the candidate boundary (never shared with any
-    # other candidate's LLM-generated code -- see sandbox/pool.py's module docstring). This `with`
-    # block is the ONLY place a `CandidateWorkerPool` should be constructed.
+    # other candidate's LLM-generated code -- see sandbox/pool.py's module docstring). The only
+    # other legitimate construction site is `cli/main.py::replay_candidate`, same invariant (one
+    # pool per one candidate's whole funnel run, torn down after) -- don't share a pool across
+    # two different candidates' source anywhere.
     sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
     with CandidateWorkerPool(
         source_code,

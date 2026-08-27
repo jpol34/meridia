@@ -1591,3 +1591,67 @@ existing `sorted(recall_by_case.items())` loop picks up the new key automaticall
 shows a real `easy recall X%` number alongside weak/moderate, with no new prompt text authored.
 442/442 tests passing. Whether/how the model responds to seeing the number is now up to the model,
 not dictated by the prompt.
+
+## 2026-08-27 — ROADMAP item 1 (stage3_injection_seeds 4→8) closed out; ad-hoc Railway replay capability built
+
+**Seed-widening (ROADMAP item 1) verification.** Raised `stage3_injection_seeds` 4→8 in
+`configs/funnel.yaml`, scaled `budgets.yaml`/`budgets.railway.yaml`'s runtime ceilings +48% for
+the resulting eval-count increase, added a scope-key regression test, and fixed stale
+seed-count/star-count references across README/configs/holdout.py. Scope-key diff confirmed old
+vs. new `funnel_config_hash` differ as expected (manifest hash unchanged). Arithmetic check via
+`expected_stage_evaluations` confirmed stage3 eval count moved 920 → 1472/candidate (+48% at the
+live 73/46 dev/validation split), matching the pre-computed prediction exactly.
+
+**Real-candidate throughput measurement** (`meridia replay-candidate 193`, the current champion,
+against the new 8-seed config): a live run found and fixed two real bugs along the way, then
+produced the actual measured numbers `budgets.yaml`'s comments have been asking for through every
+prior scaled-not-measured bump:
+
+- **Bug 1**: `replay-candidate` was silently using `run_funnel`'s slower `_InlineSandboxPool`
+  fallback (fresh subprocess per evaluation) instead of the persistent `CandidateWorkerPool` every
+  other real caller (`evolution/loop.py`) already uses. Fixed by constructing and passing a real
+  pool, same pattern as `loop.py`. Before the fix, a full run took well over an hour and never
+  reached stage3. After: the entire stage1+2+3 funnel (1,697 evaluations) completed in **30.3
+  minutes wall-clock** (1818s), ~100.7 minutes of total summed subprocess compute (6044s) spread
+  across 8 concurrent workers.
+- **Bug 2**: an unguarded `typer.echo` (in this session's newly-added per-evaluation progress
+  logging, and separately in the final result-summary echo) crashed the whole run twice with
+  `ValueError: I/O operation on closed file` under a long-running redirected background process —
+  losing an otherwise-complete result both times. Fixed by making every echo in `replay_candidate`
+  non-fatal (`_safe_echo`, same philosophy as `evolve`'s `on_progress`, PR #56), with a regression
+  test reproducing the exact failure mode.
+
+**Real F(q) result at the widened config**: candidate 193 vs. BLS baseline, 46 validation stars,
+8 injection seeds — F(q=0.1): candidate 0.501 vs. baseline 0.130. Paired star-bootstrap Δ = +0.370,
+95% CI [0.259, 0.491], p=0.0005, n_stars=46, B=4000. The champion's margin holds up decisively
+under the widened, less-gameable answer key — direct evidence the seed-widening was a real
+methodology improvement, not just a cost increase.
+
+**Archive/champion scope reset — not yet executed.** Per the plan, this requires
+`meridia carry-over-archive --top-k 5` against the new scope, then `evolve --no-carry-over` on
+Railway — deferred pending explicit go-ahead (real compute cost, though zero LLM spend for the
+carry-over step itself beyond what a normal run would use).
+
+**Ad-hoc Railway `replay-candidate` capability (new, separate roadmap item, built this session).**
+While investigating the throughput problem above, found the local dev box (4 physical/8 logical
+cores) is a real ceiling for this kind of diagnostic. Built `RUN_MODE=replay` on the existing
+on-demand `evolve-job` Railway service — see `docs/RAILWAY_JOBS.md` for the runbook. Planned via
+Plan Mode, adversarially reviewed via `/plan-review` before building (the review caught and fixed
+three real design flaws: a self-clearing `RUN_MODE` reset that would have needed new Railway
+credentials the job doesn't have and could race a redeploy against the container's own exit,
+replaced with a credential-free one-shot `REPLAY_RUN_ID` guard; a preflight-before-download
+ordering bug; and a missing `gh release create` guard for the first-ever upload to a new results
+tag). Also fixed independently: the live `evolve-job` service was found with `RUN_MODE=evolve` set
+(stale vs. assumed-gated-off), reset to `noop`.
+
+**Known accepted cost, not yet paid**: the first remote replay against this new 8-seed scope will
+hit a cold `baseline_cache` (the transported `evolve-state` DB predates this session's local
+baseline computation), paying a one-time full BLS baseline pass that isn't written back to
+`evolve-state`. Flagged in the preflight block, not silently absorbed.
+
+**Not yet done**: the Docker/Railway smoke tests and the first real remote replay (plan
+verification steps 5-7) — everything local (code, config, tests, lint) is green, but this hasn't
+been exercised against the live service yet, pending explicit go-ahead per this project's
+cost-awareness norm.
+
+477/477 tests passing, lint clean.
