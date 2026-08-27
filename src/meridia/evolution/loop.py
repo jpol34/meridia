@@ -1132,7 +1132,10 @@ def run_evolution(
                     "mid-run. Re-run with the original --population/--model, or start fresh."
                 )
         if on_progress:
-            on_progress(f"Resuming run {run_id} from generation {start_generation}")
+            try:
+                on_progress(f"Resuming run {run_id} from generation {start_generation}")
+            except Exception:
+                pass
     else:
         # Identifies this specific invocation for budget scoping only -- generation numbers
         # restart at 1 every fresh invocation, but the DB persists across invocations that share
@@ -1235,9 +1238,16 @@ def _run_evolution_locked(
     log_lock = threading.Lock()
 
     def _log(msg: str) -> None:
+        # Called from worker threads via `_finalize_candidate_result` -- a transient failure
+        # writing progress output (e.g. a closed/hiccuped stdout on a hosted runner) must not
+        # propagate through the future and abort the whole run over a lost log line. Same
+        # non-fatal philosophy as `run_evolve_job.sh`'s periodic state snapshot upload.
         if on_progress:
             with log_lock:
-                on_progress(msg)
+                try:
+                    on_progress(msg)
+                except Exception:
+                    pass
 
     tracker = BudgetTracker(budgets, store, pricing, run_id)
     # Seeded from the store, not just this process's memory, so an exact-duplicate proposal is
