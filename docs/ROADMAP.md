@@ -151,10 +151,17 @@ TLS-like detector already exists and is already computed.
    defaults to `True` (was `False`); `docs/ENDPOINT.md`'s Amendments section records the dated
    entry. Non-primary, non-gating — the primary decision rule (beats/rivals-BLS) is unchanged.
    This also finalizes item 6 below.
-5. **Wire FPR into promotion (gating, not just display)** — still the standing gap flagged in
-   README's Limitations: nothing currently stops a candidate from gaming `recall_score` by being
+5. **Wire FPR into promotion (gating, not just display)** — the standing gap flagged in README's
+   Limitations: nothing currently stops a candidate from gaming `recall_score` by being
    trigger-happy on the no-injection control. Independent of the plateau work; can proceed in
    parallel once someone has bandwidth.
+
+   **DONE — 2026-08-24, PR #43 + #48.** This entry was never updated when the work shipped —
+   caught and fixed 2026-08-27 while re-scoping the next round of work (see the dated section at
+   the end of this file). A challenger whose legacy FPR regresses more than
+   `fpr_regression_tolerance` beyond the champion's is blocked from promotion; a related
+   archive-sampling gap (a gated candidate still getting resampled as parent/inspiration) was also
+   found and fixed. See README's Limitations ("FPR gating") for the full mechanism.
 6. **`evaluate-holdout`** — the final sealed-holdout comparison command.
 
    **DONE (built) — 2026-08-24.** Shipped in #45: `evaluate-holdout` CLI command, gated behind
@@ -228,3 +235,68 @@ TLS-like detector already exists and is already computed.
   path is reaffirmed, not reopened — the runtime-budget and sandbox-fairness reasoning in
   `tls_like.py`'s own docstring holds up against the external research on real TLS's cost.
 - UI/UX work stays paused per the prior handoff note — nothing here depends on it.
+
+## 2026-08-27 — Next round, re-scoped and sequenced: math/science methodology only
+
+Jordan's explicit call: focus exclusively on the mathematical/scientific methodology from here —
+UI/UX and infra stay paused (per the 2026-08-23 priority-shift note above, still in force). This
+section is the authoritative ordering for that work; supersedes the informal "highest-signal open
+items" list in HANDOFF.md's 2026-08-23 entry, which is now stale against it (item 3 below was
+listed there as closed/deprioritized; it's reopened here because the dataset-exhaustion
+alternative it was gated on has since weakened, not strengthened — see its own entry below).
+
+**Ordering principle:** easiest-first, but never ahead of a real dependency. Concretely: (1) is a
+config-and-test change with no code-design risk, and strictly improves the rigor of every
+downstream evaluation — so it goes first regardless of size, not because it's cheapest for its own
+sake. (2) is the actual open scientific question and the most valuable single experiment on this
+list, but a fair test of it needs (1)'s seed-diversity fix in place first, or a positive result is
+itself only weak evidence (a diversity mechanism "solving" a 2-seed answer key proves less than
+solving a real distribution). (3) and (4) are independent methodology-soundness checks that can
+run any time after (1)/(2) but should land before (5), so a value spent on the sealed holdout is
+spent on a champion and a metric that have both been stress-tested. (5) is deliberately last: it's
+irreversible (starts the sealed-holdout window, `docs/ENDPOINT.md`'s own rule) and only worth
+running once the earlier items give real confidence in what's being tested.
+
+1. **Widen the stage3 injection-seed distribution beyond 2 realizations.** Currently every
+   candidate in a run is judged against the same fixed `stage3_injection_seeds` (default 2) —
+   closer to hill-climbing a fixed answer key than measuring generalization (see README's
+   "Statistical resolution of the promotion decision" honesty note). Raise the seed count (config
+   dial, `configs/funnel.yaml`), re-verify cost/wall-clock scaling (stage3 cost scales linearly
+   with seed count, per the existing Lever 2 design), and confirm no regression in the paired
+   significance test's behavior at the new n. Cheapest, lowest-risk item on this list — no new
+   mechanism, just a dial and its downstream verification.
+2. **Build a structural-diversity mechanism and re-run the plateau experiment.** The core
+   unresolved question: candidate 52/166-style champion plateaus persisted across three separate
+   live runs (24-star, 100-star pre-retune, 150-star) despite over-exploitation being independently
+   ruled out (temperature retune) and dataset-scale roughly doubling twice. ROADMAP item 3 above
+   was closed 2026-08-24 as "trigger not fired," on the reasoning that over-exploitation wasn't the
+   cause — that reasoning holds, but it leaves the plateau itself unexplained, and the
+   dataset-exhaustion alternative it implicitly favored has since weakened (the 150-star run
+   plateaued in the same shape as the 100-star one). Literature (FunSearch, AlphaEvolve, OpenEvolve,
+   ShinkaEvolve) treats this as expected without an explicit structural-diversity mechanism — none
+   of them rely on temperature/dataset scale alone. Build the cheapest option first: protect the
+   current champion's cluster from eviction/starvation regardless of temperature. Only reach for a
+   small island model if that alone doesn't move the plateau. Run against the seed-widened config
+   from item 1, not the old 2-seed setup.
+3. **Stress-test F(q) against targeted (non-uniform) manipulation.** F(q)'s resistance to *uniform*
+   score inflation is proven (its own quantile-threshold recalibrates), but README's Limitations
+   explicitly flags that resistance to more targeted gaming "hasn't been specifically tested and
+   shouldn't be assumed." Needs a deliberate adversarial-candidate exercise (hand-write or prompt
+   for a candidate that inflates weak/moderate scores selectively without a matching FPR
+   regression) to see whether the existing FPR-regression gate actually catches it, or whether F(q)
+   itself needs hardening. Validates trust in the metric that would decide any future promotion,
+   including whatever comes out of item 2.
+4. **Grazing-transit difficulty tier (impact parameter b > 0.8).** ROADMAP item 8 above, unchanged
+   in substance, resequenced here as this list's item 4. Untested failure mode —
+   `injection/sampling.py` currently hard-restricts `b` to `[0, 0.5]` to avoid ambiguous/zero-depth
+   geometry corrupting automated scoring (Milestone 2's own adversarial review); doing this
+   properly needs real rework of the rejection-sampling logic, not just widening a bound. A real
+   dataset-methodology gap independent of the plateau question — worth closing before the holdout
+   run so the final comparison covers the difficulty regime the project actually cares about.
+5. **Run `evaluate-holdout` for real.** The final, preregistered sealed-holdout comparison
+   (ROADMAP item 6, built in PR #45, never executed). Deliberately last: irreversible per
+   `docs/ENDPOINT.md`'s own rule (running it starts the holdout window), and only worth spending
+   once items 1-4 give a champion and a scoring methodology that have actually been stress-tested,
+   not just a champion that happened to survive a plateaued, narrow-seed, unverified-metric search.
+
+**Status:** not started. Next real step is item 1 (seed-count dial + verification run).
