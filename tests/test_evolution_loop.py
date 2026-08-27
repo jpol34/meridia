@@ -440,6 +440,41 @@ def test_population_runs_concurrently_and_picks_correct_best_regardless_of_compl
     assert provider.calls == 5
 
 
+def test_on_progress_failure_does_not_abort_the_run(monkeypatch, store):
+    """A real incident on Railway: `on_progress` (worker threads, via `_log`) hit a transient
+    stdout write failure and the exception propagated through the future, aborting the whole run
+    after a single candidate. Progress logging is best-effort -- a write failure must never cost
+    the rest of the run, same non-fatal philosophy as the periodic state-snapshot upload."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+
+    def flaky_on_progress(msg):
+        raise ValueError("I/O operation on closed file.")
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(
+        max_llm_calls_per_generation=100, max_external_spend_usd=1000.0, max_concurrent_candidates=3
+    )
+    funnel_config = FunnelConfig(min_champion_margin=0.0625)
+
+    summary = run_evolution(
+        generations=1,
+        population=3,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        on_progress=flaky_on_progress,
+    )
+
+    assert summary.champion_history[1].candidates_tried == 3
+    assert provider.calls == 3
+
+
 def test_stage0_rejection_reason_is_persisted(monkeypatch, store):
     """Regression test: a live run once left stage0-rejected candidates with no queryable
     record of *why* (recall_by_case is empty, so the metrics-insertion loop never ran) --
