@@ -52,6 +52,20 @@ from meridia.utils.timing import Timer
 app = typer.Typer(help="Meridia: LLM-driven exoplanet transit detector discovery.")
 
 
+def _safe_echo(msg: str, err: bool = False) -> None:
+    """Best-effort typer.echo -- long-running commands (replay-candidate, carry-over-archive) have
+    hit `ValueError: I/O operation on closed file` from a plain typer.echo call more than once
+    this session, at multiple call sites, under a long-running redirected/background process on
+    Windows. A transient stdout write failure must never abort a command that's otherwise done
+    real, possibly expensive work -- same non-fatal philosophy as evolve's on_progress (loop.py,
+    PR #56). Use this instead of `typer.echo` (or a `lambda m: typer.echo(m)` log callback) in any
+    command that may run long."""
+    try:
+        typer.echo(msg, err=err)
+    except Exception:
+        pass
+
+
 def _resolved_source_info() -> str:
     """One line identifying exactly which on-disk copy of meridia's source actually loaded
     for this invocation, and what git commit it's at -- printed at CLI startup so a launch from
@@ -779,17 +793,6 @@ def replay_candidate(
         )
         raise typer.Exit(code=1)
 
-    def _safe_echo(msg: str, err: bool = False) -> None:
-        # A long-running replay (potentially over an hour) with stdout redirected has hit a
-        # transient "I/O operation on closed file" ValueError more than once this session, at
-        # more than one call site -- every echo in this command past this point must be
-        # non-fatal so a transient stream hiccup can't lose a completed run's whole result. Same
-        # philosophy as evolve's on_progress (loop.py, PR #56).
-        try:
-            typer.echo(msg, err=err)
-        except Exception:
-            pass
-
     _safe_echo(
         f"Replaying candidate {candidate_id} (generation {detail['generation']}, "
         f"original status={detail['status']!r}) against dataset '{dataset_manifest.stem}' ..."
@@ -1062,10 +1065,10 @@ def carry_over_archive_cmd(
     manifest = DatasetManifest.load(dataset_manifest)
     to_scope_key = scope_key_for(manifest, funnel_config, seed)
     manifest_hash, funnel_config_hash, _ = to_scope_key.split(":", 2)
-    typer.echo(f"Carrying from scope {from_scope_key} into {to_scope_key}")
+    _safe_echo(f"Carrying from scope {from_scope_key} into {to_scope_key}")
 
     if store.has_prior_carry_over(manifest_hash, funnel_config_hash, seed):
-        typer.echo(
+        _safe_echo(
             "Warning: a prior carry-over already targeted this exact scope -- re-running is safe "
             "(deterministic signatures dedupe as cluster_member) but will re-pay full compute."
         )
@@ -1080,7 +1083,7 @@ def carry_over_archive_cmd(
         seed,
         funnel_config,
         star_cache,
-        log=lambda m: typer.echo(m),
+        log=_safe_echo,
         max_workers=workers,
     )
     universe = item_universe_from_rows([baseline_val_rows])
@@ -1125,12 +1128,12 @@ def carry_over_archive_cmd(
         top_k=top_k,
         dry_run=dry_run,
         max_wall_seconds=max_wall_seconds,
-        log=lambda m: typer.echo(m),
+        log=_safe_echo,
     )
     store.close()
 
     for line in report.summary_lines():
-        typer.echo(line)
+        _safe_echo(line)
 
 
 @app.command(name="analyze-run")
