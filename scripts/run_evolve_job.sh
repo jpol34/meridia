@@ -84,9 +84,14 @@ else
     fi
 fi
 
-# --- 3. Serially pre-warm the star cache -------------------------------------------------------
-echo "[run_evolve_job] pre-warming star cache from ${DATASET_MANIFEST} (serial, correctness-required)"
+# --- 3. Pre-warm the star cache (bounded concurrency, still correctness-required) ---------------
+echo "[run_evolve_job] pre-warming star cache from ${DATASET_MANIFEST} (bounded concurrency, correctness-required)"
 python scripts/prewarm_star_cache.py "${CACHE_DIR}/${DATASET_MANIFEST}" "${CACHE_DIR}"
+PREWARM_EXIT_CODE=$?
+if [ "${PREWARM_EXIT_CODE}" -ne 0 ]; then
+    echo "[run_evolve_job] prewarm failed unexpectedly (exit ${PREWARM_EXIT_CODE}) -- aborting rather than running evolve against a possibly-incomplete cache"
+    exit "${PREWARM_EXIT_CODE}"
+fi
 
 # --- helper: tar + upload current state ---------------------------------------------------------
 # Only experiments/ (evolve.db) and datasets/ (manifest JSON) are included -- manifest.json (the
