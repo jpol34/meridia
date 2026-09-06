@@ -145,10 +145,15 @@ if [ "${REPLAY_DRY_RUN}" = "1" ]; then
     exit 0
 fi
 
-# --- 5. Serially pre-warm ONLY the DEV+VALIDATION splits (a replay can never reach HOLDOUT by
-#        construction, funnel.py's run_funnel docstring) -----------------------------------------
-echo "[run_replay_job] pre-warming star cache (dev+validation splits only)"
+# --- 5. Pre-warm ONLY the DEV+VALIDATION splits (bounded concurrency, still correctness-required;
+#        a replay can never reach HOLDOUT by construction, funnel.py's run_funnel docstring) -----
+echo "[run_replay_job] pre-warming star cache (dev+validation splits only, bounded concurrency)"
 python scripts/prewarm_star_cache.py "${CACHE_DIR}/${DATASET_MANIFEST}" "${CACHE_DIR}" --splits dev,validation
+PREWARM_EXIT_CODE=$?
+if [ "${PREWARM_EXIT_CODE}" -ne 0 ]; then
+    echo "[run_replay_job] prewarm failed unexpectedly (exit ${PREWARM_EXIT_CODE}) -- aborting rather than running replay-candidate against a possibly-incomplete cache"
+    exit "${PREWARM_EXIT_CODE}"
+fi
 
 # --- 6. Run replay-candidate under a wall-clock cap, tee'd to a log file -------------------------
 RESULT_JSON_PATH="/tmp/${RESULT_ASSET_NAME}"

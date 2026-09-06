@@ -1734,3 +1734,65 @@ take more than a few minutes — prefer Railway for genuinely multi-hour work pe
 convention, this is for what still has to run locally.
 
 477/477 tests passing, lint clean.
+
+## 2026-09-06 — Parallelized `prewarm_star_cache.py` (bounded concurrency), plan-reviewed before building
+
+A live Railway `evolve` run's star-cache prewarm step (150 stars) took ~15-20 minutes running
+serially, one star at a time — the script was deliberately serial to avoid a specific correctness
+risk (see its docstring): `funnel.py`'s `_PreparedStarCache` bounds each star's first-touch
+prepare to a 60s timeout, and under `evolve`'s real 32-way worker concurrency a legitimate-but-slow
+cold download can blow past that and get silently dropped from candidate scoring. Prewarm exists to
+front-load every download before that contention starts. The insight (research → Plan → adversarial
+`plan-critic` review on Opus, per this project's standing pipeline, plan at
+`~/.claude/plans/parallel-prewarming-heron.md`): that "correctness-required" property is about
+prewarm *completing fully before evolve starts*, not about prewarm's own execution being
+single-threaded — nothing else competes for CPU/network while it runs, so its own downloads could
+safely go concurrent.
+
+**The adversarial review earned its keep.** The first draft plan would have shipped three real
+correctness regressions, not just style nits:
+1. `lightkurve`'s `SearchResult.download` is decorated with `@suppress_stdout` (`lightkurve/utils.py`),
+   which swaps `sys.stdout` to `os.devnull` and back with **no locking** — two threads calling
+   `.download()` concurrently can interleave the swap and have one thread restore an
+   already-closed file handle, crashing on the next `print()` anywhere in the process. This is the
+   exact "silently drop a star with no error" failure mode the whole script exists to prevent,
+   reintroduced by the fix itself. Confirmed against the actual installed `lightkurve==2.6.0`
+   source (the review's first-draft fix of monkeypatching `lightkurve.utils.suppress_stdout`
+   before import turned out not to work either — importing `lightkurve.utils` at all runs the
+   package's `__init__.py` first, which imports `.search` and decorates it before any of our code
+   runs; the actual fix, found during implementation, is simpler: `functools.wraps` sets
+   `__wrapped__` on the decorator's inner function, so `SearchResult.download.__wrapped__` is
+   directly the original, undecorated method — reassign it post-import, no import-order fragility).
+2. A MAST connection reset mid-download (already observed twice in the live serial run) can leave
+   a truncated file at the exact path `lightkurve` later treats as an unconditional cache hit (no
+   size/completeness check on its side) — a naive retry would just silently re-read the same
+   corrupt file forever. Fixed: purge any matching leftover file under `mastDownload/` before each
+   retry attempt.
+3. The first draft proposed reusing `funnel.py`'s 60s `_PREPARE_TIMEOUT_SECONDS` as prewarm's own
+   timeout — backwards, since prewarm exists precisely because a legitimate cold download can take
+   *longer* than 60s; that would abandon exactly the downloads it's supposed to rescue. Used a
+   separate, prewarm-local 300s timeout instead, with no import from `meridia.evolution.funnel`.
+
+Smaller fixes also folded in: dedup by `(tic_id, resolved_sector)` before building the work queue
+(two manifest entries can share a star across splits; without dedup two threads could write the
+same file concurrently), defensive cleanup of a stale `manifest.json.lock` on startup, an
+injectable `--timeout` flag (needed for the timeout test to run fast rather than waiting out the
+real default), and exit-code checks added to both `run_evolve_job.sh` **and**
+`scripts/run_replay_job.sh` (a second real caller of this script, missed in the first draft) so an
+unexpected crash now aborts the pipeline instead of silently proceeding against a partial cache.
+
+**Built in worktree `parallel-prewarm`.** New `_run_pool`/`_download_one`/`_download_with_retry` in
+`scripts/prewarm_star_cache.py` (raw daemon thread + `join(timeout=...)` per download, same
+never-`ThreadPoolExecutor` idiom as `_PreparedStarCache`, for the same reason: a genuinely hung
+MAST call must not block process exit). 11 new/updated tests in `tests/test_prewarm_star_cache.py`
+(no-duplicates-or-drops under concurrency, failure accounting, timeout abandonment, retry-then-
+succeed, concurrency-cap enforcement, dedup, truncated-file-purge-before-retry, unexpected-error
+exit code, stale-lock cleanup) — 485/485 tests passing, lint clean.
+
+**Real before/after measurement (mandatory go/no-go gate per the plan, not skipped)**: ran the new
+script against the real 150-star `smoke.json` manifest (pulled from the `evolve-state` GitHub
+Release) with a cold cache, `--concurrency 8`, real MAST calls — **150/150 cached in 2m 29s, zero
+failures/resets**, vs. the live baseline's ~15-20 min with 2 `RemoteDisconnected` resets. Roughly a
+6-8x speedup with no regression in MAST failure rate (0 vs. 2 resets — noise either way at this
+sample size, but not worse). Verified no corrupt/truncated FITS files, exact 150/150 manifest
+entries, no stray lock file left behind.
