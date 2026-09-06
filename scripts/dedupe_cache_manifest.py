@@ -48,7 +48,7 @@ def main() -> None:
     manifest = CacheManifest(args.cache_dir)
 
     with manifest._locked():
-        entries = manifest._load()
+        entries = manifest._load_locked()
         print(f"{len(entries)} total manifest entries before dedup")
 
         groups: dict[tuple[str, int], list] = {}
