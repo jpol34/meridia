@@ -30,7 +30,14 @@ class AnthropicProvider:
         # sustained APIConnectionError). The SDK already retries connection errors, timeouts, and
         # 429/5xx with exponential backoff internally; raising this reuses that vetted logic
         # instead of hand-rolling a second retry loop on top of it.
-        self._client = anthropic.Anthropic(api_key=api_key, max_retries=6)
+        #
+        # Explicit per-attempt timeout: the SDK default (600s) combined with max_retries=6 let a
+        # single generate() call block silently for 25+ minutes with zero log output (an `evolve`
+        # run stalled this way with no visible cause -- generate() logs nothing until it returns,
+        # so a hung/slow-retrying call is indistinguishable from a live one in the logs). 180s is
+        # generous for a max_output_tokens=4000 completion; a call that exceeds it now raises
+        # (still retried up to max_retries times) instead of hanging indefinitely.
+        self._client = anthropic.Anthropic(api_key=api_key, max_retries=6, timeout=180.0)
 
     def generate(self, system: str, messages: list[dict]) -> LLMResponse:
         response = self._client.messages.create(
