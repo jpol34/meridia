@@ -36,6 +36,13 @@ def download_light_curve(
     instead of propagating a raw network traceback.
     """
     cache_dir = Path(cache_dir)
+    # Deliberately a FRESH CacheManifest every call, not one constructed once and reused/cached
+    # by the caller: this is what guarantees every download sees the latest manifest state
+    # committed by ANY process sharing cache_dir (another worker thread, or a wholly separate
+    # process/container) before deciding whether to skip a MAST search. Construction cost is one
+    # lock acquisition + a small JSON parse (see cache.py's `_locked`/`_load`) -- not a
+    # scalability concern at this pipeline's star-count/concurrency scale, and reusing an
+    # instance across calls would go stale the moment any other writer touches manifest.json.
     manifest = CacheManifest(cache_dir)
 
     if sector is not None:

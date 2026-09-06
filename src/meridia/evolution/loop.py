@@ -62,6 +62,7 @@ from meridia.llm.prompts import (
 from meridia.llm.provider import LLMProvider, estimate_cost_usd
 from meridia.sandbox.pool import CandidateWorkerPool
 from meridia.sandbox.validate import validate_candidate_source
+from meridia.utils.filelock import lock_is_stale
 
 BASELINE_SOURCE_DESCRIPTION = (
     "BLS baseline (astropy.timeseries.BoxLeastSquares) -- see src/meridia/detectors/baseline/bls.py"
@@ -92,46 +93,6 @@ class ResumeConfigMismatchError(RuntimeError):
     keeps reporting the ORIGINAL invocation's config."""
 
 
-def _pid_is_alive(pid: int) -> bool:
-    if os.name == "nt":
-        import ctypes
-
-        # OpenProcess alone is NOT sufficient -- it can succeed for a PID whose process has
-        # already exited (the OS may keep the process object/PID valid briefly after exit).
-        # GetExitCodeProcess distinguishes "still running" (STILL_ACTIVE, 259) from "exited".
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return False
-        try:
-            exit_code = ctypes.c_ulong()
-            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return False
-            return exit_code.value == STILL_ACTIVE
-        finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # exists, just owned by someone else
-    return True
-
-
-def _lock_is_stale(lock_path: Path) -> bool:
-    """A lock file is stale if the PID recorded in it is no longer a live process -- meaning the
-    process that held it was killed (SIGKILL, OOM, power loss) without running the `finally` that
-    would normally unlink it. Only meaningful for a lock from THIS machine; unreadable/malformed
-    content is treated as "not stale" (safe default: never steal a lock we can't verify)."""
-    try:
-        pid = int(lock_path.read_text().strip())
-    except (OSError, ValueError):
-        return False
-    return not _pid_is_alive(pid)
-
-
 @contextlib.contextmanager
 def _run_lock(cache_dir: Path, run_id: str):
     """Cross-process advisory lock (same `O_CREAT | O_EXCL` pattern as
@@ -151,7 +112,7 @@ def _run_lock(cache_dir: Path, run_id: str):
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError as exc:
-            if _lock_is_stale(lock_path):
+            if lock_is_stale(lock_path):
                 lock_path.unlink(missing_ok=True)
                 continue
             if time_module.monotonic() >= deadline:

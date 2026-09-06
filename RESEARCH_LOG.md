@@ -1796,3 +1796,60 @@ failures/resets**, vs. the live baseline's ~15-20 min with 2 `RemoteDisconnected
 6-8x speedup with no regression in MAST failure rate (0 vs. 2 resets — noise either way at this
 sample size, but not worse). Verified no corrupt/truncated FITS files, exact 150/150 manifest
 entries, no stray lock file left behind.
+
+## 2026-09-06 — Fixed CacheManifest reader/writer race (JSONDecodeError under concurrent prewarm)
+
+Two consecutive Railway `evolve` runs (after the LLM-call-timeout fix below) crashed with
+`JSONDecodeError('Expecting value: line 1 column 1 (char 0)')` on a random star each time —
+149/150 or 148/150 cached fine, one star's prewarm hit a hard, unretried "unexpected error" and
+aborted the whole job before `evolve` could start.
+
+Root cause was NOT MAST (no wrapped `DownloadError` — `download_light_curve`'s only unguarded
+call is `CacheManifest(cache_dir)` construction, line 39): `data/cache.py`'s `CacheManifest.save()`
+did a plain `Path.write_text()` (truncate-then-write, not atomic), and `_load()` — called
+unguarded in `__init__` — could read `manifest.json` mid-truncation from a concurrent `add()`
+elsewhere. `download_light_curve` constructs a fresh `CacheManifest` on every call, so every one of
+`prewarm_star_cache.py`'s 8 concurrent workers triggered this unlocked read. Explains the random-
+star, run-to-run-different symptom (pure timing, not data-dependent) and why it only surfaced after
+prewarm was parallelized (PR #59) — serial downloads never overlap an in-flight `add()`.
+
+**Scientific-validity concern, not just a crash**: `funnel.py`'s `_PreparedStarCache` has been
+constructing `CacheManifest` at up to 32-way concurrency since 2026-08-23 (per-key locking), and
+there this same race would be silently swallowed as a per-star skip (`_eval_one`'s documented
+`except Exception: return None` contract) rather than crashing anything — meaning it's plausible
+this race has been silently dropping stars from candidate scoring in past `evolve` runs. Can't
+retroactively quantify without reprocessing; flagging as a known risk for prior results, now fixed
+going forward. No new observability was added to the pool's silent-skip path in this fix (would be
+a larger, separate change) — worth reconsidering.
+
+Adversarially reviewed via `/plan-review` (plan-critic, Opus) before building — caught that the
+plan's Windows atomicity claim was flatly wrong (empirically disproved live: `os.replace` over a
+destination another thread has open for read raises `PermissionError` on Windows, converting the
+crash into an equally-uncaught writer-side error instead of fixing it), that locking `_load()`
+enlarges a leaked lock's blast radius from one star to the whole job (needs PID-stamped stale-lock
+detection, same idiom as `loop.py::_run_lock`, before it's safe to ship), and that the proposed
+atomicity test would be vacuous once the read is locked (a blocked reader can't observe anything
+partial regardless of write atomicity — the test must bypass the lock to prove what it claims).
+
+Fixed: `save()` now writes to a deterministic same-directory temp file (`manifest.json.tmp-<pid>`),
+flushes + fsyncs it, then `os.replace()`s it onto `manifest.json` (single atomic filesystem-
+metadata op, both POSIX `rename(2)` and Windows `MoveFileExW`/`MOVEFILE_REPLACE_EXISTING`) — with a
+short retry-on-`PermissionError` wrapper (`_retry_transient_os_error`), since Windows can also
+transiently refuse `os.replace`/`os.unlink` themselves under tight contention (a real, independently
+-discovered flakiness in the *existing* lock's own release path, not just the new code — observed
+live via this fix's own concurrency stress test). `_load()` now acquires the same `_locked()` lock
+before reading (split into `_read_from_disk()`/`_load_locked()`/`_load()` so `add()` and
+`dedupe_cache_manifest.py`'s existing `with manifest._locked(): manifest._load()` pattern don't
+self-deadlock against the now-locking `_load()`), and `_locked()` gained PID-stamped stale-lock
+detection (extracted to a new shared `utils/filelock.py`, also adopted by `loop.py::_run_lock` in
+place of its own duplicate implementation). `add()` also now dedupes by `(tic_id, sector)` instead
+of blindly appending, retiring the accumulation `dedupe_cache_manifest.py` exists to clean up after.
+
+4 new deterministic, event-driven tests in `tests/test_cache.py` (pause `os.replace`/`save()` at a
+controlled point via `threading.Event`, not sleep/timing) prove: a concurrent unlocked reader never
+observes a truncated file; `_load()` genuinely blocks for an in-flight `add()`'s whole duration; the
+`dedupe_cache_manifest.py`-style locked-then-`_load_locked()` pattern doesn't deadlock; and a
+stress test (8 threads x 25 iterations) hits zero errors with an exact final entry count. Manually
+verified (scratch script, not committed) that the atomicity test correctly FAILS against the old
+`write_text`-based `save()` — not vacuous — and that concurrent reads against the old
+implementation do reproduce real `JSONDecodeError`s. 491/491 tests passing, lint clean.
