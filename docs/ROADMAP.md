@@ -277,9 +277,15 @@ running once the earlier items give real confidence in what's being tested.
    the current champion: 30.3 minutes wall-clock for a full stage1-3 funnel pass at 8-wide
    concurrency (1,697 evals). **Real result**: F(q=0.1) candidate 0.501 vs. baseline 0.130, paired
    bootstrap Δ=+0.370, 95% CI [0.259, 0.491], p=0.0005 — the champion's margin holds up decisively
-   under the widened answer key. Archive/champion scope reset via `carry-over-archive` — **not yet
-   executed**, deferred pending go-ahead (see RESEARCH_LOG's 2026-08-27 entry). Also flagged there:
-   the pre-existing (unrelated) lack of a `reference`/TLS-like archive entry in the new scope.
+   under the widened answer key. Archive/champion scope reset via `carry-over-archive` — **DONE**,
+   confirmed by directly inspecting `evolve.db` and via `--dry-run`: the new 8-seed scope holds all
+   5 top-fitness source candidates re-evaluated and admitted, no duplicates. The earlier "blocked,
+   archive still empty" status (this file's prior wording) was based on stale session logs, not the
+   actual DB state — see RESEARCH_LOG's 2026-08-28 (later) correction entry for the full
+   reconciliation and the likely root cause (Windows modern-standby cycling) of the 3-4 silent
+   local-process kills along the way. The follow-on `evolve --no-carry-over` Railway run (already
+   authorized) is now unblocked. Also flagged there: the pre-existing (unrelated) lack of a
+   `reference`/TLS-like archive entry in the new scope.
 2. **Build a structural-diversity mechanism and re-run the plateau experiment.** The core
    unresolved question: candidate 52/166-style champion plateaus persisted across three separate
    live runs (24-star, 100-star pre-retune, 150-star) despite over-exploitation being independently

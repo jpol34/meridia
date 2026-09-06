@@ -1655,3 +1655,82 @@ been exercised against the live service yet, pending explicit go-ahead per this 
 cost-awareness norm.
 
 477/477 tests passing, lint clean.
+
+## 2026-08-28 — Docker/Railway smoke tests + real remote replay done; carry-over-archive blocked
+
+**Verification steps 5-7 executed.** Docker smoke test (`RUN_MODE=replay`, throwaway
+`REPLAY_RESULTS_TAG`) passed: preflight/dry-run, one-shot `REPLAY_RUN_ID` guard, result+log upload
+all worked as designed; `evolve-state`'s real asset untouched. Real Railway smoke test against the
+live service, same throwaway tag, passed identically. Both smoke tests (and, separately, the local
+Docker run) hit `Stage reached: stage0, error: forbidden import: transitforge.detectors.base` on
+candidate 193 — a real, pre-existing finding: the transported `evolve-state` DB predates this
+project's `transitforge`→`meridia` rename and hasn't been refreshed with a locally-more-current
+candidate 193, not a bug in the new scripts. One real full 150-star remote replay was then run
+against the actual `REPLAY_RESULTS_TAG` at the live 8-seed config, confirming the capability
+end-to-end at production scale. `RUN_MODE` reset back to `noop` after. Fixed a stale README claim
+surfaced while reviewing this work: `download_light_curve` does not always hit MAST — a cache hit
+on an already-resolved sector skips the network call entirely; corrected the doc.
+
+Found and fixed a third occurrence of the unguarded-`typer.echo` crash class (see 2026-08-27 entry,
+bugs 1-2 above): `carry_over_archive_cmd`'s `log=lambda m: typer.echo(m)` callback and its final
+`summary_lines()` echo loop both hit the same `ValueError: I/O operation on closed file` during a
+real long-running run. Consolidated into a single module-level `_safe_echo` helper used by both
+`replay_candidate` and `carry_over_archive_cmd`, with a regression test
+(`tests/test_cli_carry_over.py`). PR #58 opened with all of the above
+(https://github.com/jpol34/meridia/pull/58).
+
+**Archive/champion scope reset (`carry-over-archive --top-k 5`) — attempted three times, not yet
+completed.** Each attempt re-evaluates candidate 193 (old fitness 0.497 in the 4-seed scope)
+against the new 8-seed scope; each was silently killed externally after roughly an hour, mid-way
+through the BLS baseline pass, before finishing even the first candidate — no traceback, no error,
+process tree (including the `uv` wrapper) simply gone. Root cause not identified: checked Windows
+power/sleep settings (AC sleep-after: never, DC sleep-after: 180s) — inconclusive, the machine
+appeared to stay up across the relevant window. First attempt used the wrong (default, 2-way)
+budgets config by mistake, correctly diagnosed via process-spawn-count vs. CPU ratio and restarted
+with the intended 8-way-concurrency scratch budgets file; the second and third attempts used the
+correct config and still died the same way. **Net effect (as understood when this entry was first
+written): the new 8-seed scope's archive is still empty** — see the correction directly below,
+written after actually inspecting `evolve.db`, which found this belief was wrong.
+
+477/477 tests passing, lint clean.
+
+## 2026-08-28 (later) — Correction: carry-over-archive already completed; root cause identified as modern standby
+
+**The "archive still empty" conclusion above was wrong.** Querying `.cache/meridia/experiments/
+evolve.db` directly (not just reading prior session logs) found the new 8-seed scope already holds
+5 active archive entries — a clean, non-duplicated 1:1 re-evaluation of all 5 top-fitness source
+candidates from the old scope (source candidate → new: 193→196, 176→198, 186→199, 172→200,
+177→201, hypothesis text matched to confirm the mapping). `carry-over-archive --dry-run` corroborated
+this directly: *"a prior carry-over already targeted this exact scope — re-running is safe
+(deterministic signatures dedupe as cluster_member) but will re-pay full compute."*
+
+**What actually happened across the 3-4 attempts**: candidate 196 (from source 193) landed from an
+earlier attempt on 2026-08-27. The remaining four (198-201) landed from a **4th, previously
+undocumented attempt** that ran 2026-08-28 21:53–23:54 (~2hrs — notably past the "~1hr" pattern the
+first three attempts showed) and got all 4 of its remaining admissions through, running on code
+that already included the `_safe_echo` fix (commit `0ef4d04`, committed 2026-08-27 19:41, well
+before this attempt started) — so the run's actual work completed cleanly; whatever killed the
+process happened at or after that point, not mid-evaluation. **No re-run is needed** — the archive
+reset this ROADMAP item calls for is done.
+
+**Root cause of the kills, most likely**: this machine only supports Modern Standby (`powercfg /a`
+→ "Standby (S0 Low Power Idle)", no S1/S2/S3) — the "sleep after" AC/DC timer (previously checked
+and found "never"/inconclusive) does not govern this; the system can still cycle into low-power
+idle on its own idle/presence-detection heuristics. The Windows System event log shows exactly this
+kind of cycling around the relevant windows (e.g. nine Kernel-Power event-105 entries within ~12
+seconds on 2026-08-27 near 11:38 PM) — background/unattended processes can get starved or torn down
+across those transitions with no traceback, matching the observed symptom (clean process-tree
+disappearance, zero stderr). Not proven with certainty (no single event timestamp was matched
+precisely to a kill), but the strongest available explanation, and consistent with a separate,
+independent finding from 2026-08-23 (`HANDOFF.md`) that this session's process tree has no real
+Win32 console attached, making it more exposed to this class of teardown than a process run in a
+console the user keeps open themselves.
+
+**Mitigation shipped**: `scripts/run_no_sleep.ps1` — wraps a command with
+`SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)` for the command's lifetime
+(released in a `finally`, so a crash/Ctrl-C can't leave the machine unable to sleep afterward),
+logging combined output to a timestamped file. Use for any future unattended local run expected to
+take more than a few minutes — prefer Railway for genuinely multi-hour work per the existing
+convention, this is for what still has to run locally.
+
+477/477 tests passing, lint clean.
