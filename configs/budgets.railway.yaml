@@ -1,7 +1,10 @@
 # Hand-forked copy of configs/budgets.yaml, retuned for the on-demand Railway `evolve-job`
-# service (see Dockerfile.evolve / scripts/run_evolve_job.sh / railway.evolve.json). Any future
-# tune to budgets.yaml that should also apply remotely must be manually mirrored here -- no
-# automated sync exists between the two files (accepted tradeoff, see the plan).
+# service's POPULATION `evolve` run (RUN_MODE=evolve; see Dockerfile.evolve /
+# scripts/run_evolve_job.sh / railway.evolve.json). For a single-candidate diagnostic replay on
+# the same service (RUN_MODE=replay), see configs/budgets.railway_replay.yaml instead -- its
+# concurrency split is wrong for this file's use case and vice versa. Any future tune to
+# budgets.yaml that should also apply remotely must be manually mirrored to both files -- no
+# automated sync exists between any of the three (accepted tradeoff, see the plan).
 #
 # Every sandbox worker is provably single-threaded (BLAS/OpenMP/MKL/NUMEXPR/VECLIB capped to 1,
 # see sandbox/_pid_registry.py, PRs #21/#25), so a 1-worker-per-vCPU heuristic is correct on
@@ -18,10 +21,13 @@
 #
 # Reverted 2026-08-25 back to the population=8 tuning below after a planned population=32/
 # generations=16 run was killed pre-spend; see git history for the 130/240 values used there.
+#
+# max_candidate_runtime_seconds/max_generation_runtime_minutes mirrored from budgets.yaml's
+# 2026-08-27 bump (16500->24500 / 550->820) ahead of stage3_injection_seeds going 4->8.
 max_external_spend_usd: 25.0
 max_storage_gb: 10.0
-max_candidate_runtime_seconds: 16500.0
-max_generation_runtime_minutes: 550.0
+max_candidate_runtime_seconds: 24500.0
+max_generation_runtime_minutes: 820.0
 llm_max_output_tokens: 20000
 llm_max_repair_attempts: 2
 # Scaled 30 -> 60 alongside max_concurrent_candidates 4 -> 8, so per-generation LLM-call headroom

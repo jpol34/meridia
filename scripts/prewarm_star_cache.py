@@ -6,7 +6,13 @@ while the baseline (already cache-hit from the transported DB) uses the full set
 serially, off each entry's already-resolved `resolved_sector`, removes that risk entirely and
 never re-resolves a different sector than the manifest recorded.
 
-Usage: python scripts/prewarm_star_cache.py <dataset_manifest.json> <cache_dir>
+Usage: python scripts/prewarm_star_cache.py <dataset_manifest.json> <cache_dir> [--splits dev,validation]
+
+`--splits` (optional, comma-separated split names) restricts which entries get pre-warmed --
+defaults to every split (all "ok" entries, unfiltered) so run_evolve_job.sh's existing call is
+unaffected. scripts/run_replay_job.sh passes `--splits dev,validation`: a `replay-candidate` run
+can never reach SplitName.HOLDOUT by construction (evolution/funnel.py's run_funnel docstring),
+so pre-warming ~31 holdout stars for that job type is pure waste.
 """
 
 from __future__ import annotations
@@ -16,12 +22,31 @@ from pathlib import Path
 
 from meridia.data.dataset_manifest import DatasetManifest
 from meridia.data.download import DownloadError, NoDataFoundError, download_light_curve
+from meridia.data.splits import SplitName
 
 
 def main() -> int:
     manifest_path, cache_dir = Path(sys.argv[1]), Path(sys.argv[2])
+    splits: set[SplitName] | None = None
+    rest = sys.argv[3:]
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg.startswith("--splits="):
+            value = arg.split("=", 1)[1]
+        elif arg == "--splits" and i + 1 < len(rest):
+            i += 1
+            value = rest[i]
+        else:
+            i += 1
+            continue
+        splits = {SplitName(s.strip()) for s in value.split(",") if s.strip()}
+        i += 1
+
     manifest = DatasetManifest.load(manifest_path)
     entries = [e for e in manifest.entries if e.status == "ok"]
+    if splits is not None:
+        entries = [e for e in entries if e.split in splits]
 
     failures = []
     for i, entry in enumerate(entries, 1):

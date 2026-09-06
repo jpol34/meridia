@@ -475,6 +475,23 @@ def test_on_progress_failure_does_not_abort_the_run(monkeypatch, store):
     assert provider.calls == 3
 
 
+def test_scope_key_changes_with_stage3_injection_seeds():
+    """`_hash_funnel_config`'s own docstring says stage3_injection_seeds `must` be included --
+    it's load-bearing for archive/baseline-cache correctness (results under different seed counts
+    aren't comparable), but had no direct test. Use model_copy so this is immune to the
+    FunnelConfig pydantic default, which is intentionally left at 2 for other tests."""
+    manifest = _manifest()
+    base = FunnelConfig(min_champion_margin=0.0625, stage3_injection_seeds=4)
+    widened = base.model_copy(update={"stage3_injection_seeds": 8})
+
+    assert loop_module.scope_key_for(manifest, base, seed=1) != loop_module.scope_key_for(
+        manifest, widened, seed=1
+    )
+    assert loop_module.scope_key_for(manifest, base, seed=1) == loop_module.scope_key_for(
+        manifest, base.model_copy(), seed=1
+    )
+
+
 def test_stage0_rejection_reason_is_persisted(monkeypatch, store):
     """Regression test: a live run once left stage0-rejected candidates with no queryable
     record of *why* (recall_by_case is empty, so the metrics-insertion loop never ran) --

@@ -3,11 +3,13 @@
 # Dockerfile.<service>, railway.<service>.json, scripts/run_<service>.sh -- see Dockerfile.dashboard
 # for the other deployable in this repo.
 #
-# Runs `evolve` to completion on Railway's rented CPU, using GitHub Releases (via `gh`) as the
-# state-transport mechanism instead of a Railway Volume or a Postgres migration -- state is
-# downloaded before the run and uploaded after (and periodically during, see step 7 below), so
-# the container itself is fully disposable. All run parameters come from environment variables
-# (Railway service variables), never image rebuilds.
+# Runs `evolve` to completion on Railway's rented CPU (RUN_MODE=evolve, the default gated mode
+# below), using GitHub Releases (via `gh`) as the state-transport mechanism instead of a Railway
+# Volume or a Postgres migration -- state is downloaded before the run and uploaded after (and
+# periodically during, see step 7 below), so the container itself is fully disposable. All run
+# parameters come from environment variables (Railway service variables), never image rebuilds.
+# RUN_MODE=replay dispatches this same image/service to run_replay_job.sh instead -- a
+# single-candidate `meridia replay-candidate` diagnostic, see that script's header.
 #
 # Deliberately NOT `set -e` around the evolve step: a budget-stop or a runtime error must still
 # upload whatever state exists, not abort silently and lose the run.
@@ -34,15 +36,24 @@ RUN_MODE="${RUN_MODE:-noop}"
 
 echo "[run_evolve_job] starting: generations=${EVOLVE_GENERATIONS} population=${EVOLVE_POPULATION} model=${EVOLVE_MODEL} run_mode=${RUN_MODE}"
 
-# --- 0. Run gate: a deployment only runs evolve when explicitly armed --------------------------
+# --- 0. Run gate: a deployment only runs evolve (or a replay) when explicitly armed -------------
 # Every deployment of this job service runs this entrypoint, so without this gate, deploying a
 # new image (e.g. to verify a merged PR builds cleanly) is indistinguishable from requesting a
-# real evolve run -- and both cost real Anthropic API spend the moment step 6 starts. RUN_MODE
-# defaults to "noop" (safe): the container boots, then exits 0 without touching auth, state, or
-# the LLM. Set RUN_MODE=evolve as a service variable immediately before triggering deploy (and
-# unset/reset it after) to actually run evolve.
+# real run -- and running `evolve` costs real Anthropic API spend the moment its step starts.
+# RUN_MODE defaults to "noop" (safe): the container boots, then exits 0 without touching auth,
+# state, or the LLM. Three values: "noop" (default, safe boot-check), "evolve" (run the
+# population evolve job below), "replay" (dispatch to scripts/run_replay_job.sh -- a
+# single-candidate diagnostic via `meridia replay-candidate`, makes zero LLM calls). Set the
+# variable as a service variable immediately before triggering deploy (and reset it back to
+# "noop" after -- this reset is manual, not automatic; see scripts/run_replay_job.sh's own header
+# for why a self-clearing gate was tried and rejected for the replay path).
+if [ "${RUN_MODE}" = "replay" ]; then
+    echo "[run_evolve_job] RUN_MODE='replay' -- dispatching to run_replay_job.sh"
+    exec bash "$(dirname "$0")/run_replay_job.sh"
+fi
+
 if [ "${RUN_MODE}" != "evolve" ]; then
-    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not 'evolve') -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job."
+    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not 'evolve' or 'replay') -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job, or RUN_MODE=replay for a single-candidate diagnostic."
     exit 0
 fi
 

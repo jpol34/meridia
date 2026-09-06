@@ -1,6 +1,8 @@
-# NOTE: configs/budgets.railway.yaml is a hand-forked copy of this file tuned for a 32-vCPU
-# Railway job (see that file's header). Any future tune here that should also apply remotely
-# must be manually mirrored there -- no automated sync exists.
+# NOTE: configs/budgets.railway.yaml (population `evolve` job) and
+# configs/budgets.railway_replay.yaml (single-candidate `replay-candidate` job) are both
+# hand-forked copies of this file, tuned for 32-vCPU Railway jobs (see each file's own header).
+# Any future tune here that should also apply remotely must be manually mirrored to both -- no
+# automated sync exists between any of the three files.
 #
 # Hard limits enforced by `meridia evolve`. Exceeding any of these stops the run safely
 # (persists current state, reports why) rather than silently continuing or scaling up. Raise a
@@ -35,13 +37,20 @@ max_storage_gb: 10.0
 # Scaled proportionally (9600 * 1.7 ~= 16500) rather than re-measuring throughput on the new
 # dataset size first, matching this budget's established "bump generously, local compute isn't
 # constrained" precedent above -- still owed a real measurement before the rented-CPU/500-star run.
-max_candidate_runtime_seconds: 16500.0
+# Raised 16500 -> 24500 on 2026-08-27, ahead of stage3_injection_seeds going 4 -> 8
+# (configs/funnel.yaml, ROADMAP item 1): stage3 eval count grows 1148 -> 1700 per candidate (+48%
+# at the live 73/46 dev/validation split), scaled proportionally (16500 * 1700/1148 ~= 24500)
+# rather than re-measured, same "bump generously" precedent as above. Replace with a real
+# measurement (meridia replay-candidate against a known champion) before trusting this further.
+max_candidate_runtime_seconds: 24500.0
 # Doubled 170 -> 340 alongside max_candidate_runtime_seconds above, same reasoning: at 9600s
 # (160min) per candidate under max_concurrent_candidates=4 contention, keep the same ~2x headroom
 # ratio over the per-candidate budget rather than leaving it thin again.
 # Raised 340 -> 550 on 2026-08-24 alongside max_candidate_runtime_seconds's bump to 16500s (~275min),
 # same ~2x headroom ratio.
-max_generation_runtime_minutes: 550.0
+# Raised 550 -> 820 on 2026-08-27 alongside max_candidate_runtime_seconds's bump to 24500s
+# (~408min), same ~2x headroom ratio.
+max_generation_runtime_minutes: 820.0
 # Raised from 4000 after a live run: a full Python detector module + hypothesis routinely hit
 # the 4000-token cap mid-code-block, causing 5 of 9 candidates in that run to fail parsing (even
 # after the one bounded repair retry) and waste their LLM call for zero benchmark value.

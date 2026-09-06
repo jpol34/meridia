@@ -35,9 +35,11 @@ from meridia.sandbox.pool import _InlineSandboxPool
 from meridia.sandbox.runner import run_candidate_in_sandbox
 from meridia.sandbox.validate import validate_candidate_source
 
-# docs/ENDPOINT.md step 2/3: the preregistered battery is deliberately larger than
-# configs/funnel.yaml's search-time defaults (stage3_injection_seeds=2, stage3_control_seeds=8) --
-# reusing that config as-is for the holdout run would silently produce a non-compliant battery.
+# docs/ENDPOINT.md step 2/3: the preregistered battery. As of the 2026-08-27 stage3_injection_seeds
+# 4->8 bump (configs/funnel.yaml), injection seeds now match search-time exactly (8 == 8) -- this
+# narrows, but does not eliminate, the search-vs-holdout protocol gap: control realizations (16 vs
+# 8) and q (0.05 vs 0.10, configs/selection.yaml) still differ from the search-time config, so
+# reusing that config as-is for the holdout run would still silently produce a non-compliant battery.
 HOLDOUT_INJECTION_SEEDS = 8
 HOLDOUT_CONTROL_REALIZATIONS = 16
 HOLDOUT_Q = 0.05
