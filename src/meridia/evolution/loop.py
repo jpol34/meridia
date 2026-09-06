@@ -426,13 +426,27 @@ def _evaluate_one_candidate(
             stop_reason = violation.reason
             break
 
+        # Logged BEFORE the call (not just after) so a hang/slow-retry inside generate() shows up
+        # as the last line in the logs with a timestamp, instead of silence indistinguishable from
+        # a live process -- see anthropic_provider.py's timeout comment for the incident this
+        # traces back to.
+        call_started = time_module.monotonic()
+        log(f"  [llm] gen={gen} slot={slot} attempt={_attempt} calling {llm_provider.model} ...")
         try:
             response = llm_provider.generate(SYSTEM_PROMPT, messages)
         except Exception:
             # Nothing was committed to the store -- safe (and necessary, or a failed call would
             # hold its reservation forever) to release immediately.
             tracker.release_reservation(gen, llm_provider.model, joined)
+            log(
+                f"  [llm] gen={gen} slot={slot} attempt={_attempt} FAILED after "
+                f"{time_module.monotonic() - call_started:.1f}s"
+            )
             raise
+        log(
+            f"  [llm] gen={gen} slot={slot} attempt={_attempt} returned in "
+            f"{time_module.monotonic() - call_started:.1f}s"
+        )
 
         cost = estimate_cost_usd(
             response.model,
