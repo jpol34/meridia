@@ -12,6 +12,8 @@ from meridia.evolution.run_health import (
     count_anomalous_null_status,
     count_duplicate_evaluation_events,
     distinct_signatures_admitted,
+    intra_generation_signature_distinctness,
+    intra_generation_source_distinctness,
     mean_input_cost_per_call,
     mean_output_tokens_per_call,
     mean_pauc_stage3_passing,
@@ -301,3 +303,73 @@ def test_parse_failure_and_stage0_rejection_rate(store, db_path):
     assert stage0_rejection_rate(conn, "run1") == pytest.approx(0.25)
     assert parse_failure_rate(conn, "no-such-run") is None
     assert stage0_rejection_rate(conn, "no-such-run") is None
+
+
+# --- Track A (docs/ROADMAP.md Phase 2.1-2.3, A6): intra-generation distinctness metrics ---------
+
+
+def test_intra_generation_source_distinctness_averages_per_generation_ratios(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 2, 3, "claude-sonnet-5", "smoke", 1)
+    # Generation 1: 3 candidates, 2 distinct sources -> ratio 2/3.
+    store.insert_candidate(1, None, "idea", "code_a", "stage3", run_id="run1")
+    store.insert_candidate(1, None, "idea", "code_b", "stage3", run_id="run1")
+    store.insert_candidate(1, None, "idea", "code_a", "stage3", run_id="run1")  # duplicate
+    # Generation 2: 2 candidates, both distinct -> ratio 2/2 = 1.0.
+    store.insert_candidate(2, None, "idea", "code_c", "stage3", run_id="run1")
+    store.insert_candidate(2, None, "idea", "code_d", "stage3", run_id="run1")
+    # A candidate with no source at all (llm_invalid_output) must be excluded, not counted as
+    # "distinct" or dilute either generation's ratio.
+    store.insert_candidate(2, None, None, None, "llm_invalid_output", run_id="run1")
+
+    conn = store._conn
+    result = intra_generation_source_distinctness(conn, "run1")
+    assert result == pytest.approx(((2 / 3) + (2 / 2)) / 2)
+    assert intra_generation_source_distinctness(conn, "no-such-run") is None
+
+
+def test_intra_generation_source_distinctness_normalizes_whitespace_like_hash_source(
+    store, db_path
+):
+    """`evolution/loop.py::_hash_source` strips the whole module before hashing -- leading/
+    trailing-whitespace-only differences must not count as "distinct" here either, matching that
+    dedup notion (see the function's own docstring)."""
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 2, "claude-sonnet-5", "smoke", 1)
+    store.insert_candidate(1, None, "idea", "code_x", "stage3", run_id="run1")
+    store.insert_candidate(1, None, "idea", "  code_x  \n", "stage3", run_id="run1")
+
+    conn = store._conn
+    assert intra_generation_source_distinctness(conn, "run1") == pytest.approx(0.5)  # 1/2 distinct
+
+
+def test_intra_generation_signature_distinctness_restricted_to_stage3_scored(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 3, "claude-sonnet-5", "smoke", 1)
+    _make_stage3_passing_candidate(store, "run1", 1, 0.1, "sig-a", source="a")
+    _make_stage3_passing_candidate(store, "run1", 1, 0.2, "sig-a", source="b")  # same signature
+    _make_stage3_passing_candidate(store, "run1", 1, 0.3, "sig-b", source="c")
+    # Never reached stage3 -- no signature at all, must be excluded.
+    store.insert_candidate(1, None, "idea", "d", "rejected_at_stage2", run_id="run1")
+
+    conn = store._conn
+    # 3 stage3-scored candidates, 2 distinct signatures -> 2/3.
+    assert intra_generation_signature_distinctness(conn, "run1") == pytest.approx(2 / 3)
+    assert intra_generation_signature_distinctness(conn, "no-such-run") is None
+
+
+def test_signature_distinctness_never_exceeds_source_distinctness_for_same_population(
+    store, db_path
+):
+    """Deterministic evaluation means identical source always yields identical signature, so
+    signature-distinctness (a coarser equivalence) can never exceed source-distinctness for the
+    same set of candidates -- see both functions' docstrings."""
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 3, "claude-sonnet-5", "smoke", 1)
+    # Two DIFFERENT sources that happen to share one behavioral signature.
+    _make_stage3_passing_candidate(store, "run1", 1, 0.1, "sig-shared", source="a")
+    _make_stage3_passing_candidate(store, "run1", 1, 0.2, "sig-shared", source="b")
+    _make_stage3_passing_candidate(store, "run1", 1, 0.3, "sig-other", source="c")
+
+    conn = store._conn
+    source_score = intra_generation_source_distinctness(conn, "run1")
+    signature_score = intra_generation_signature_distinctness(conn, "run1")
+    assert source_score == pytest.approx(1.0)  # all 3 sources distinct
+    assert signature_score == pytest.approx(2 / 3)  # only 2 distinct signatures
+    assert signature_score <= source_score

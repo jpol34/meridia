@@ -87,6 +87,22 @@ def test_generate_sends_cache_control_on_system_prompt(monkeypatch):
     assert call["messages"] == messages
 
 
+def test_generate_never_sends_temperature(monkeypatch):
+    """Phase 2.3 (docs/ROADMAP.md; ~/.claude/plans/llm-mutation-loop-improvements.md's Phase 2d):
+    the Messages API defaults `temperature` to 1.0 (its maximum) when omitted, so every call today
+    already samples at max temperature -- adding a per-sibling `temperature` kwarg could only ever
+    REDUCE diversity, the opposite of what Phase 2 wants. This asserts the omission stays an
+    omission (not e.g. an explicit `temperature=1.0`, which would be equivalent in behavior today
+    but would invite a later PR to "helpfully" start varying it) so a future change doesn't
+    silently reintroduce the dropped lever."""
+    provider = _make_provider(monkeypatch)
+
+    provider.generate("system", [{"role": "user", "content": "hi"}])
+
+    call = provider._client.messages.calls[0]
+    assert "temperature" not in call
+
+
 def test_generate_returns_parsed_response(monkeypatch):
     provider = _make_provider(monkeypatch)
 

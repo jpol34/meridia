@@ -419,3 +419,58 @@ class Archive:
 
     def best(self) -> ArchiveEntry:
         return self.sampleable()[0]
+
+    def digest_sample(
+        self,
+        generation: int,
+        slot: int,
+        k: int | None,
+        parent: ArchiveEntry | None = None,
+    ) -> list[ArchiveEntry]:
+        """Digest entries to render for one slot's prompt (Phase 2.2,
+        docs/ROADMAP.md -- `PromptingConfig.digest_sample_k`). `k=None` (the default, matching
+        every run before this method existed) returns `sampleable()` UNCHANGED -- a hard
+        regression requirement, since the digest is what every slot's prompt has always shown in
+        full (see `test_digest_sample_k_none_is_byte_identical_to_full_digest`).
+
+        When `k` is set, subsamples down to (approximately) `k` entries, deterministically seeded
+        via the same `_hash64(run_seed, ...)` idiom `sample_parents` uses (a distinct namespace
+        tag, "digest", so the two draws never collide). Two inclusion guarantees take priority
+        over `k` itself and can push the returned count above `k` when `k` is very small: `best()`
+        (the top cluster -- the digest's "avoid re-proposing this" anchor) and the slot's OWN
+        sampled parent's cluster. Pass `parent` (the same `ArchiveEntry` the caller already drew
+        via `sample_parents(generation, slot)` for this slot's PARENT block) to avoid a second,
+        redundant softmax-over-pool + RNG draw here -- `sample_parents` is deterministic and
+        side-effect-free, so calling it twice would return the identical entry anyway, just at the
+        cost of doing the work again every slot. When `parent` is omitted (e.g. a standalone
+        caller like `render_prompt_snapshot.py` that hasn't already drawn one), this method falls
+        back to calling `sample_parents(generation, slot)` itself. Either way the digest is
+        guaranteed to reproduce the exact same parent this slot's prompt already shows in its
+        PARENT block, so it's never missing the one program the prompt is asking the model to
+        improve on. The remaining budget (`k` minus however many of the 1-2 guaranteed entries are
+        distinct) is filled by an unseeded-elsewhere `np.random.default_rng` draw without
+        replacement over the rest of the sampleable pool. The returned list preserves
+        `sampleable()`'s own (fitness desc, signature) order, not draw order, so a sampled digest
+        still reads best-to-worst like the full one.
+
+        Cache-cost tradeoff (docs/ROADMAP.md Track A / the linked plan's D3, accepted not fixed):
+        making the digest per-slot means a `population > max_concurrent_candidates` second
+        dispatch wave's digest no longer byte-matches wave one's already-cached prefix -- see
+        `loop.py`'s digest-by-slot wiring. This is a narrow, documented cost, measurable via
+        `scripts/render_prompt_snapshot.py` (which exercises this same code path under a
+        `digest_sample_k`-set config), not something this method tries to avoid."""
+        pool = self.sampleable()
+        if k is None or k >= len(pool):
+            return pool
+        best = self.best()
+        if parent is None:
+            parent, _inspiration, _temperature, _rng_key = self.sample_parents(generation, slot)
+        required_signatures = {best.signature, parent.signature}
+        rest = [e for e in pool if e.signature not in required_signatures]
+        n_more = max(0, k - len(required_signatures))
+        chosen_signatures = set(required_signatures)
+        if n_more > 0 and rest:
+            rng = np.random.default_rng(_hash64(self.run_seed, "digest", generation, slot))
+            idx = rng.choice(len(rest), size=min(n_more, len(rest)), replace=False)
+            chosen_signatures.update(rest[int(i)].signature for i in idx)
+        return [e for e in pool if e.signature in chosen_signatures]

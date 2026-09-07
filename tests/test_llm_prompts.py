@@ -414,6 +414,29 @@ def test_prompt_scaffolding_never_names_tls():
         _assert_clean(rest, f"build_generation_prompt rest (diverge={diverge})")
 
 
+def test_build_generation_prompt_direction_defaults_to_omitted():
+    """Back-compat: every call site that predates Phase 2.1's `direction` param (and every
+    byte-identity test against flag-off output) must see no change."""
+    _cached_prefix, rest_without = build_generation_prompt("PARENT", "", "- F=0.0", "$0")
+    _cached_prefix2, rest_with_none = build_generation_prompt(
+        "PARENT", "", "- F=0.0", "$0", direction=None
+    )
+    assert rest_without == rest_with_none
+    assert "Assigned direction" not in rest_without
+
+
+def test_build_generation_prompt_renders_direction_in_rest_not_cached_prefix():
+    """Direction differs per slot by construction (llm/directions.py's rotation) -- it must land
+    in `rest` (per-slot content), never `cached_prefix` (shared, cache-control-breakpointed across
+    a generation's concurrent siblings), or per-slot content would leak into the shared cache
+    key/content and defeat the whole point of a per-slot instruction."""
+    cached_prefix, rest = build_generation_prompt(
+        "PARENT", "", "- F=0.0", "$0", direction="AXIS: whitening -- do the whitening thing."
+    )
+    assert "AXIS: whitening -- do the whitening thing." in rest
+    assert "AXIS: whitening -- do the whitening thing." not in cached_prefix
+
+
 def test_domain_science_block_has_load_bearing_anchors():
     """Positive control for the tripwire test: proves a future rewording that guts the content
     is also caught. Restricted to phrases confirmed against the source paper

@@ -970,6 +970,93 @@ def test_initial_prompt_puts_archive_digest_and_rest_behind_cache_control_breakp
     assert content[1]["cache_control"] == {"type": "ephemeral"}
 
 
+def test_direction_and_digest_sample_wired_per_slot_when_enabled(monkeypatch, store):
+    """Phase 2.1/2.2 end-to-end wiring (docs/ROADMAP.md Track A): with both dials on, each of a
+    generation's slots must receive its OWN direction paragraph and its own (deterministically
+    subsampled) digest in the actual LLM call content -- not the generation-shared values every
+    prior phase used -- and `parent_samples` must persist both per-slot."""
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    provider = _MessageRecordingLLMProvider()
+
+    run_evolution(
+        generations=1,
+        population=3,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=Budgets(
+            max_llm_calls_per_generation=10,
+            max_external_spend_usd=1000.0,
+            max_concurrent_candidates=1,
+            llm_max_repair_attempts=0,
+        ),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        prompting_config=PromptingConfig(
+            direction_assignment_enabled=True,
+            contrarian_every_n_generations=1,  # fires every generation, including this one
+            digest_sample_k=1,
+        ),
+    )
+
+    assert provider.calls == 3
+    directions_seen = []
+    for messages in provider.received_messages:
+        rest_text = messages[0]["content"][1]["text"]
+        assert "Assigned direction for this attempt:" in rest_text
+        assert "CONTRARIAN MODE" in rest_text
+        directions_seen.append(rest_text)
+    # Slots 0/1/2 rotate through distinct DIRECTION_POOL entries (population <= pool size).
+    assert len(set(directions_seen)) == 3
+
+    rows = store._conn.execute(
+        "SELECT slot, direction, digest_sample_ids FROM parent_samples "
+        "WHERE generation = 1 ORDER BY slot"
+    ).fetchall()
+    assert len(rows) == 3
+    for row in rows:
+        assert row["direction"] is not None
+        assert row["digest_sample_ids"] is not None
+
+
+def test_direction_and_digest_sample_absent_when_flags_off(monkeypatch, store):
+    """Default config (both new dials off) must leave `parent_samples.direction`/
+    `digest_sample_ids` NULL and the prompt unchanged -- back-compat for every run before Phase
+    2.1/2.2 existed."""
+    _patch_baseline(monkeypatch)
+    provider = _MessageRecordingLLMProvider()
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=Budgets(
+            max_llm_calls_per_generation=10,
+            max_external_spend_usd=1000.0,
+            llm_max_repair_attempts=0,
+        ),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    rest_text = provider.received_messages[0][0]["content"][1]["text"]
+    assert "Assigned direction for this attempt:" not in rest_text
+
+    row = store._conn.execute(
+        "SELECT direction, digest_sample_ids FROM parent_samples WHERE generation = 1"
+    ).fetchone()
+    assert row["direction"] is None
+    assert row["digest_sample_ids"] is None
+
+
 def test_champion_promotes_only_on_significant_fitness_improvement(monkeypatch, store):
     # Gen 1's candidate recovers 4/8 items (F=0.5 vs baseline's 0.0), gen 2's recovers 8/8 (a
     # strict superset of gen 1's recoveries, so every paired-bootstrap resample is positive) --
@@ -3505,7 +3592,7 @@ def test_archive_digest_tags_gated_entries_and_leaves_clean_ones_untagged(monkey
                 ),
             ]
 
-    digest = loop_module._archive_digest(_FakeArchive())
+    digest = loop_module._archive_digest(_FakeArchive().sampleable())
     lines = digest.splitlines()
     assert "[pAUC-GATED 100%]" in lines[0]
     assert "candidate 172" in lines[0]
@@ -3536,8 +3623,102 @@ def test_archive_digest_shows_pauc_token_when_flag_on():
                 ),
             ]
 
-    digest = loop_module._archive_digest(_FakeArchive(), show_pauc=True)
+    digest = loop_module._archive_digest(_FakeArchive().sampleable(), show_pauc=True)
     assert "F=0.300 pAUC=0.31" in digest
+
+
+# --- 2.1: contrarian context ----------------------------------------------------------------------
+
+
+def test_contrarian_context_from_archive_uses_top_hypotheses_in_fitness_order():
+    from meridia.evolution.archive import ArchiveEntry
+
+    class _FakeArchive:
+        def sampleable(self):
+            return [
+                ArchiveEntry(
+                    archive_id=1,
+                    signature="sig-a",
+                    candidate_id=5,
+                    fitness=0.9,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=10,
+                    status="active",
+                    hypothesis="best idea so far, a matched filter.\nmore detail",
+                ),
+                ArchiveEntry(
+                    archive_id=2,
+                    signature="sig-b",
+                    candidate_id=6,
+                    fitness=0.5,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=10,
+                    status="active",
+                    hypothesis="second idea, a robust combination rule",
+                ),
+            ]
+
+    context = loop_module._contrarian_context_from_archive(_FakeArchive())
+    assert "best idea so far, a matched filter." in context
+    assert "second idea, a robust combination rule" in context
+    # Only the first line of a multi-line hypothesis is used.
+    assert "more detail" not in context
+
+
+def test_contrarian_context_from_archive_falls_back_when_no_hypotheses():
+    class _FakeArchive:
+        def sampleable(self):
+            from meridia.evolution.archive import ArchiveEntry
+
+            return [
+                ArchiveEntry(
+                    archive_id=1,
+                    signature="baseline",
+                    candidate_id=None,
+                    fitness=0.0,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=0,
+                    status="baseline",
+                    hypothesis=None,
+                )
+            ]
+
+    context = loop_module._contrarian_context_from_archive(_FakeArchive())
+    assert context  # never empty -- direction_for would render nonsensically otherwise
+    assert "baseline" in context.lower()
+
+
+def test_contrarian_context_from_archive_respects_limit():
+    from meridia.evolution.archive import ArchiveEntry
+
+    class _FakeArchive:
+        def sampleable(self):
+            return [
+                ArchiveEntry(
+                    archive_id=i,
+                    signature=f"sig-{i}",
+                    candidate_id=i,
+                    fitness=1.0 - i * 0.1,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=10,
+                    status="active",
+                    hypothesis=f"idea number {i}",
+                )
+                for i in range(5)
+            ]
+
+    context = loop_module._contrarian_context_from_archive(_FakeArchive(), limit=2)
+    assert "idea number 0" in context
+    assert "idea number 1" in context
+    assert "idea number 2" not in context
 
 
 # --- 1.3: failure_artifacts wiring ---------------------------------------------------------------
