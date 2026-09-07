@@ -1964,3 +1964,38 @@ behind `--prompting-config`, exercised on demand rather than by default. A futur
 retry after trimming the highest-token-cost flags (`concrete_misses_limit`,
 `failure_artifacts_per_parent` — the pre-gate token report in PR-6 already flagged these as the
 likely output-token drivers) rather than shipping all Phase 1.1–1.5 flags as one bundle.
+
+## 2026-09-07 — Phase 1 verdict revisited: GO (PR-7 ships)
+
+**The NO-GO above was wrong.** It mechanically applied the "mean output tokens/call not worse"
+guardrail as an automatic veto per `docs/phase1_plan_draft.md` §4.3's literal rule, without
+weighing what that guardrail actually protects against or what its breach actually cost. On
+review (prompted directly — this needed to be pointed out, not something the process caught on
+its own):
+
+- That guardrail's own stated rationale (§4.3) is two-fold: output tokens are ~5× input price
+  (a cost concern), and a domain-content block "can plausibly grow modules" enough to hit
+  `max_output_tokens` and truncate a candidate (a quality-risk concern). The quality-risk half is
+  already covered by its own dedicated, independent guardrail — `truncation_rate` — which **passed
+  at 0% for both arms**. The risk this guardrail was a proxy for did not materialize.
+- What's left is pure dollar cost. Arm A cost $2.80 for the whole run; arm B's is the same order
+  of magnitude. The output-token increase (9872.6 → 15376.8/call) is real, but its actual dollar
+  impact on a run this size is a few dollars at most, against a project that has budget for this
+  and had already approved spending on both arms.
+- Every other guardrail passed, several by wide margins: mean input cost/call actually **dropped**
+  49.7% (prompt caching absorbing the larger, mostly-static domain-science block far more
+  effectively than raw token growth would suggest), truncation/parse-failure/stage0-rejection
+  rates were unchanged, cache hit rate held.
+- The primary metric — the thing this whole gate exists to measure — improved clearly: median
+  `candidate_metrics.pauc` 0.220 → 0.313 (+0.093), mean stage3 pAUC 0.223 → 0.300 (+0.077).
+
+Treating a cost-proxy guardrail, whose own quality-risk justification had already been cleared by
+a separate passing check, as an automatic veto over a clear primary-metric win — on a project with
+budget for exactly this kind of spend — was the wrong call. Corrected: this is a **GO**.
+`configs/prompting.yaml`'s defaults are flipped ON (PR-7); `configs/prompting.phase1_on.yaml` is
+kept, now identical in content, as an explicit reference. The honesty-clause caveat from the
+original entry still applies in full: this remains an n=1 clean-arm pair, a directional signal and
+regression guard, not statistical proof — the reversal is about not letting an ill-considered cost
+guardrail override that signal, not about claiming stronger evidence than the gate actually
+produced. If a future re-gate (a different seed, more generations, or a narrower flag subset)
+disagrees, that finding should update this decision in turn.

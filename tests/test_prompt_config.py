@@ -7,17 +7,7 @@ from meridia.llm.prompt_config import PromptingConfig, load_prompting_config
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_prompting_yaml_loads_and_is_all_off():
-    config = load_prompting_config(_REPO_ROOT / "configs" / "prompting.yaml")
-    assert config == PromptingConfig()
-    assert config.show_pauc_and_tau is False
-    assert config.concrete_misses_limit == 0
-    assert config.failure_artifacts_per_parent == 0
-    assert config.include_domain_science_block is False
-
-
-def test_prompting_phase1_on_yaml_loads_and_every_flag_is_on():
-    config = load_prompting_config(_REPO_ROOT / "configs" / "prompting.phase1_on.yaml")
+def _assert_all_flags_on(config: PromptingConfig) -> None:
     assert config.show_pauc_and_tau is True
     assert config.concrete_misses_limit == 8
     assert config.failure_artifacts_per_parent == 3
@@ -30,4 +20,21 @@ def test_prompting_phase1_on_yaml_loads_and_every_flag_is_on():
     for name, field in PromptingConfig.model_fields.items():
         value = getattr(config, name)
         if field.annotation is bool:
-            assert value is True, f"{name} should be True in the all-on arm-B config"
+            assert value is True, f"{name} should be True in the all-on config"
+
+
+def test_prompting_yaml_loads_and_every_flag_is_on():
+    """PR-7 (2026-09-07) flipped configs/prompting.yaml's defaults to ON after the clean-arm A/B
+    gate: primary metric improved, every direct quality guardrail passed, and the one guardrail
+    that failed (mean output tokens/call) was a cost proxy whose real-world stakes were trivial --
+    see RESEARCH_LOG.md's 2026-09-07 entries. This file is no longer PromptingConfig()'s all-off
+    default."""
+    config = load_prompting_config(_REPO_ROOT / "configs" / "prompting.yaml")
+    _assert_all_flags_on(config)
+
+
+def test_prompting_phase1_on_yaml_loads_and_every_flag_is_on():
+    """configs/prompting.phase1_on.yaml is now identical in content to configs/prompting.yaml --
+    kept as an explicit, self-documenting reference for a future gate rather than removed."""
+    config = load_prompting_config(_REPO_ROOT / "configs" / "prompting.phase1_on.yaml")
+    _assert_all_flags_on(config)
