@@ -38,6 +38,45 @@ def test_insert_metrics_and_recent_candidates_include_latest_stage(store):
     assert recent[0]["last_recall_score"] == pytest.approx(0.5)
 
 
+def test_update_stage3_fitness_persists_pauc(store):
+    """Phase 1.2 (docs/phase1_plan_draft.md section 1.2): `update_stage3_fitness`'s new `pauc`
+    param writes `candidate_metrics.pauc` -- the column that makes 'median pauc over
+    stage3-passing candidates' (the Phase 1 primary metric) a one-line SQL query."""
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_metrics(candidate_id, "stage3", {"case": "weak"}, 0.5, 8.0, 8)
+
+    store.update_stage3_fitness(candidate_id, 0.6, 0.10, 12.3, "sig-a", pauc=0.42)
+
+    row = store._conn.execute(
+        "SELECT fitness, fitness_q, fitness_threshold, signature, pauc FROM candidate_metrics "
+        "WHERE candidate_id = ? AND stage = 'stage3'",
+        (candidate_id,),
+    ).fetchone()
+    assert row["fitness"] == pytest.approx(0.6)
+    assert row["signature"] == "sig-a"
+    assert row["pauc"] == pytest.approx(0.42)
+
+
+def test_update_stage3_fitness_without_pauc_leaves_column_untouched(store):
+    """Omitting `pauc` (the default) must not clobber a previously-written value -- a caller
+    that computed pauc once and later calls update_stage3_fitness again for an unrelated field
+    should not silently null it out."""
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_metrics(candidate_id, "stage3", {"case": "weak"}, 0.5, 8.0, 8)
+
+    store.update_stage3_fitness(candidate_id, 0.6, 0.10, 12.3, "sig-a", pauc=0.42)
+    store.update_stage3_fitness(candidate_id, 0.65, 0.10, 12.5, "sig-b")
+
+    row = store._conn.execute(
+        "SELECT fitness, signature, pauc FROM candidate_metrics "
+        "WHERE candidate_id = ? AND stage = 'stage3'",
+        (candidate_id,),
+    ).fetchone()
+    assert row["fitness"] == pytest.approx(0.65)
+    assert row["signature"] == "sig-b"
+    assert row["pauc"] == pytest.approx(0.42)
+
+
 def test_llm_call_cost_aggregation(store):
     store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.01)
     store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.02)

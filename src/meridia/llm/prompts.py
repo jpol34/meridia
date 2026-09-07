@@ -204,6 +204,11 @@ def build_program_block(
     recall_by_case: dict | None,
     unique_failures: list | None,
     pauc_gate_note: str | None = None,
+    *,
+    pauc: float | None = None,
+    tau: float | None = None,
+    q: float | None = None,
+    control_score_summary: dict | None = None,
 ) -> str:
     """One archive program as prompt context: its idea, its thresholded per-case performance,
     the specific items it fails that the best archive member recovers, and its code.
@@ -213,7 +218,19 @@ def build_program_block(
     the FPR gate from PR #43, renamed in Phase 0.1) -- surfaced so the LLM sees the concrete
     reason this idea, despite a high F(q), wasn't promoted, instead of silently re-deriving the
     same score-inflation trick. None (the default) omits the line entirely -- the common case for
-    a clean program."""
+    a clean program.
+
+    Phase 1.2 (docs/phase1_plan_draft.md section 1.2), all keyword-only, all defaulting to None
+    so omitting them renders nothing and existing callers/tests are unaffected: `pauc` (this
+    program's own pAUC(q), fitness.py::partial_auc) and `tau` (its own detection threshold,
+    fitness.py::matched_fpr_threshold) are rendered together on one line, ONLY when both are
+    supplied -- `q` is used purely for the line's own label (`pAUC(q=...)`) and its chance/perfect
+    anchors (q/2, 1.0), defaulting to displaying the raw pauc/tau if `q` is omitted alongside them.
+    `control_score_summary` (shape {"n", "median", "p90", "max", "n_no_candidate"} -- see
+    evolution/fitness.py::control_score_summary, which computes it from `control_scores(rows)`
+    EXCLUDING the -inf no-candidate sentinel from median/p90/max and counting it separately as
+    `n_no_candidate`; this function only renders what it's given) adds an optional second line,
+    rendered only alongside the pauc/tau line (never on its own)."""
     lines = [f"### {label}"]
     if pauc_gate_note:
         lines.append(f"NOTE: {pauc_gate_note}")
@@ -231,8 +248,30 @@ def build_program_block(
                 + ")"
             )
         lines.append(
-            f"Fitness F(q) -- recall at matched false-positive rate: {fitness:.3f}{per_case}"
+            f"Fitness F(q) -- thresholded weak/moderate recall at own tau_q: {fitness:.3f}{per_case}"
         )
+    if pauc is not None and tau is not None:
+        q_label = f"{q:.2f}" if q is not None else "?"
+        chance_floor = f"{q / 2:.2f}" if q is not None else "?"
+        lines.append(
+            f"Score-contrast pAUC(q={q_label}): {pauc:.3f} (chance floor {chance_floor}, "
+            f"perfect 1.00) -- own detection threshold tau_q = {tau:.2f}"
+        )
+        if control_score_summary is not None:
+            n = control_score_summary.get("n")
+            median = control_score_summary.get("median")
+            p90 = control_score_summary.get("p90")
+            cs_max = control_score_summary.get("max")
+            n_no_candidate = control_score_summary.get("n_no_candidate")
+            if median is None:
+                lines.append(
+                    f"  (control scores: n={n}, all {n_no_candidate} returned no candidate)"
+                )
+            else:
+                lines.append(
+                    f"  (control scores: n={n}, median {median:.1f}, p90 {p90:.1f}, "
+                    f"max {cs_max:.1f}, no-candidate {n_no_candidate})"
+                )
     if unique_failures:
         items = "; ".join(f"TIC {tic} / {case} (seed {sd})" for tic, sd, case in unique_failures)
         lines.append(f"Items the best archive program recovers that this one misses: {items}")

@@ -14,7 +14,7 @@ import pytest
 from meridia.evolution import loop as loop_module
 from meridia.evolution.archive import Archive, SelectionConfig
 from meridia.evolution.budgets import Budgets
-from meridia.evolution.fitness import item_universe_from_rows
+from meridia.evolution.fitness import item_universe_from_rows, score_rows
 from meridia.evolution.funnel import FunnelConfig
 from meridia.evolution.loop import run_evolution
 from meridia.evolution.store import EvolutionStore
@@ -498,16 +498,23 @@ def test_replaced_representative_preserves_existing_pauc_gate_flag_when_not_reco
 
 
 def test_update_archive_representative_guard_matches_in_memory_predicate(archive_env):
-    """Phase 0.2 regression test (docs/ROADMAP.md): store.py::update_archive_representative's SQL
-    guard used to key off "all three of pauc/pauc_gated_vs_champion_pauc/pauc_gated are None"
-    while archive.py's in-memory guard keyed off "pauc_gated is None" alone -- a caller passing
-    pauc=X with pauc_gated left at None (a real, if narrow, calling shape: some code path computes
-    pauc but never resolves a gate outcome) took the SQL guard's non-None branch and wrote
+    """Phase 0.2 regression test (docs/ROADMAP.md), semantics updated for Phase 1.2
+    (docs/phase1_plan_draft.md section 1.2): store.py::update_archive_representative's SQL guard
+    used to key off "all three of pauc/pauc_gated_vs_champion_pauc/pauc_gated are None" while
+    archive.py's in-memory guard keyed off "pauc_gated is None" alone -- a caller passing pauc=X
+    with pauc_gated left at None (a real, if narrow, calling shape: some code path computes pauc
+    but never resolves a gate outcome) took the SQL guard's non-None branch and wrote
     pauc_gated=NULL to the DB while the in-memory ArchiveEntry.pauc_gated stayed untouched --
-    exactly the PR #43 regression (a previously-set pauc_gated=True flag silently cleared). Calls
-    store.update_archive_representative directly (below Archive.insert, which cannot express this
-    shape -- it forwards pauc_gated straight through to both guards identically) to exercise the
-    store-layer guard in isolation."""
+    exactly the PR #43 regression (a previously-set pauc_gated=True flag silently cleared).
+
+    As of Phase 1.2, `pauc` is written independently of the gate triple: a caller supplying
+    pauc=0.6 with pauc_gated=None DOES update `pauc` to 0.6 (it's the new representative's own
+    pAUC(q), unconditional per the new candidate_id/source_len shape), while the gate triple
+    (`pauc_gated`, `pauc_gated_vs_champion_pauc`) is left completely untouched -- still True /
+    0.717 from the original insert, never nulled out. Calls store.update_archive_representative
+    directly (below Archive.insert, which cannot express this shape -- it forwards pauc_gated
+    straight through to both guards identically) to exercise the store-layer guard in
+    isolation."""
     store, archive, _ = archive_env
     long_id = _insert_candidate(store, "y" * 200)
     archive.insert(
@@ -535,7 +542,7 @@ def test_update_archive_representative_guard_matches_in_memory_predicate(archive
     reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
     reloaded_entry = next(e for e in reloaded.entries if e.candidate_id == long_id)
     assert reloaded_entry.pauc_gated is True
-    assert reloaded_entry.pauc == pytest.approx(1.0)
+    assert reloaded_entry.pauc == pytest.approx(0.6)
     assert reloaded_entry.pauc_gated_vs_champion_pauc == pytest.approx(0.717)
 
 
@@ -562,6 +569,243 @@ def test_update_archive_representative_all_none_leaves_fields_untouched(archive_
     assert reloaded_entry.pauc_gated is True
     assert reloaded_entry.pauc == pytest.approx(1.0)
     assert reloaded_entry.pauc_gated_vs_champion_pauc == pytest.approx(0.717)
+
+
+def test_non_challenger_insert_persists_pauc_via_fresh_store_read(archive_env):
+    """Phase 1.2: `pauc` is now computed unconditionally for every archived candidate, including
+    non-challengers -- verified via a FRESH EvolutionStore-backed Archive read, not just
+    in-memory `archive.entries` (the exact class of bug Phase 0.2 fixed; a value that only lives
+    in memory and never reaches the DB regresses the moment a run resumes)."""
+    store, archive, _ = archive_env
+    cid = _insert_candidate(store, "np" * 100)
+    archive.insert(
+        cid,
+        archive.score(_rows({0, 1})),
+        "np" * 100,
+        "h",
+        1,
+        "run-1",
+        pauc=0.42,
+    )
+    entry = next(e for e in archive.entries if e.candidate_id == cid)
+    assert entry.pauc == pytest.approx(0.42)
+    assert entry.pauc_gated is None
+    assert entry.pauc_gated_vs_champion_pauc is None
+
+    reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
+    reloaded_entry = next(e for e in reloaded.entries if e.candidate_id == cid)
+    assert reloaded_entry.pauc == pytest.approx(0.42)
+    assert reloaded_entry.pauc_gated is None
+    assert reloaded_entry.pauc_gated_vs_champion_pauc is None
+
+
+def test_replaced_representative_overwrites_pauc_but_preserves_gate_flag(archive_env):
+    """Phase 1.2: a replace that supplies a new `pauc` (the new representative's own value) but
+    no gate triple must overwrite `pauc` (it describes the code now being shown) while leaving an
+    existing `pauc_gated=True` flag untouched -- verified in memory AND via a fresh store read."""
+    store, archive, _ = archive_env
+    long_id = _insert_candidate(store, "y" * 200)
+    archive.insert(
+        long_id,
+        archive.score(_rows({0, 1})),
+        "y" * 200,
+        "h",
+        1,
+        "run-1",
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.717,
+        pauc_gated=True,
+    )
+
+    short_id = _insert_candidate(store, "z" * 50)
+    outcome = archive.insert(
+        short_id,
+        archive.score(_rows({0, 1}, signal_score=99.0)),
+        "z" * 50,
+        "h2",
+        1,
+        "run-1",
+        pauc=0.33,
+    )
+    assert outcome == "replaced_representative"
+
+    entry = next(e for e in archive.entries if e.candidate_id == short_id)
+    assert entry.pauc == pytest.approx(0.33)
+    assert entry.pauc_gated is True
+    assert entry.pauc_gated_vs_champion_pauc == pytest.approx(0.717)
+
+    reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
+    reloaded_entry = next(e for e in reloaded.entries if e.candidate_id == short_id)
+    assert reloaded_entry.pauc == pytest.approx(0.33)
+    assert reloaded_entry.pauc_gated is True
+    assert reloaded_entry.pauc_gated_vs_champion_pauc == pytest.approx(0.717)
+
+
+def test_seed_baseline_sets_baseline_pauc(tmp_path):
+    """Phase 1.2 (docs/phase1_plan_draft.md section 7 Q1): the baseline cluster -- present in
+    every prompt -- now shows a real pAUC(q) rather than None."""
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+    baseline_rows = _rows(set())
+    universe = item_universe_from_rows([baseline_rows])
+    archive = Archive(store, "scope-b", universe, SelectionConfig(), run_seed=1)
+    archive.seed_baseline(baseline_rows, "run-1")
+
+    baseline_entry = next(e for e in archive.entries if e.is_baseline)
+    assert baseline_entry.pauc is not None
+
+    reloaded = Archive(store, "scope-b", [], SelectionConfig(), run_seed=1)
+    reloaded_baseline = next(e for e in reloaded.entries if e.is_baseline)
+    assert reloaded_baseline.pauc == pytest.approx(baseline_entry.pauc)
+    store.close()
+
+
+def test_seed_baseline_backfills_null_pauc_on_pre_existing_baseline_row(tmp_path):
+    """A baseline entry inserted before this field existed (or by a caller that didn't compute
+    it) has `pauc IS NULL` in the DB. A later `seed_baseline` call on the same scope (the
+    idempotent-resume path) must backfill it rather than leaving it stale forever."""
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+    baseline_rows = _rows(set())
+    universe = item_universe_from_rows([baseline_rows])
+
+    # Simulate a legacy baseline row with pauc left NULL (bypass seed_baseline's own pauc
+    # computation by inserting directly through the store, as pre-Phase-1.2 code would have).
+    scored = score_rows(baseline_rows, SelectionConfig().q, universe)
+    store.insert_archive_entry(
+        "scope-c",
+        scored.signature,
+        None,
+        scored.fitness,
+        scored.q,
+        scored.threshold,
+        (scored.recall_by_case or {}).get("weak", {}).get("recall"),
+        (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
+        source_len=0,
+        status="baseline",
+        generation=0,
+        run_id="run-1",
+    )
+
+    archive = Archive(store, "scope-c", universe, SelectionConfig(), run_seed=1)
+    pre_backfill = next(e for e in archive.entries if e.is_baseline)
+    assert pre_backfill.pauc is None
+
+    archive.seed_baseline(baseline_rows, "run-1")
+    post_backfill = next(e for e in archive.entries if e.is_baseline)
+    assert post_backfill.pauc is not None
+
+    reloaded = Archive(store, "scope-c", [], SelectionConfig(), run_seed=1)
+    reloaded_baseline = next(e for e in reloaded.entries if e.is_baseline)
+    assert reloaded_baseline.pauc == pytest.approx(post_backfill.pauc)
+    store.close()
+
+
+def test_update_archive_representative_set_clause_matrix(archive_env):
+    """Phase 1.2: pauc and the gate triple are independently-gated SET clauses -- exercise all
+    four combinations and assert exactly the right columns change each time."""
+    store, archive, _ = archive_env
+
+    def _fresh(cid):
+        reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
+        return next(e for e in reloaded.entries if e.candidate_id == cid)
+
+    # Each candidate below recovers a distinct subset of items -> a distinct behavioral
+    # signature -> its own new_cluster entry, rather than clustering together (identical
+    # signature + identical source_len would make later inserts "cluster_member" no-ops).
+
+    # neither
+    cid_neither = _insert_candidate(store, "m1" * 60)
+    archive.insert(
+        cid_neither,
+        archive.score(_rows({0, 1})),
+        "m1" * 60,
+        "h",
+        1,
+        "run-1",
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.5,
+        pauc_gated=True,
+    )
+    entry = _fresh(cid_neither)
+    store.update_archive_representative(entry.archive_id, cid_neither, entry.source_len)
+    after = _fresh(cid_neither)
+    assert after.pauc == pytest.approx(1.0)
+    assert after.pauc_gated is True
+    assert after.pauc_gated_vs_champion_pauc == pytest.approx(0.5)
+
+    # pauc-only
+    cid_pauc_only = _insert_candidate(store, "m2" * 60)
+    archive.insert(
+        cid_pauc_only,
+        archive.score(_rows({0, 1, 2})),
+        "m2" * 60,
+        "h",
+        1,
+        "run-1",
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.5,
+        pauc_gated=True,
+    )
+    entry = _fresh(cid_pauc_only)
+    store.update_archive_representative(entry.archive_id, cid_pauc_only, entry.source_len, pauc=0.7)
+    after = _fresh(cid_pauc_only)
+    assert after.pauc == pytest.approx(0.7)
+    assert after.pauc_gated is True
+    assert after.pauc_gated_vs_champion_pauc == pytest.approx(0.5)
+
+    # gate-triple-only
+    cid_gate_only = _insert_candidate(store, "m3" * 60)
+    archive.insert(
+        cid_gate_only,
+        archive.score(_rows({0, 1, 2, 3})),
+        "m3" * 60,
+        "h",
+        1,
+        "run-1",
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.5,
+        pauc_gated=True,
+    )
+    entry = _fresh(cid_gate_only)
+    store.update_archive_representative(
+        entry.archive_id,
+        cid_gate_only,
+        entry.source_len,
+        pauc_gated_vs_champion_pauc=0.9,
+        pauc_gated=False,
+    )
+    after = _fresh(cid_gate_only)
+    assert after.pauc == pytest.approx(1.0)
+    assert after.pauc_gated is False
+    assert after.pauc_gated_vs_champion_pauc == pytest.approx(0.9)
+
+    # both
+    cid_both = _insert_candidate(store, "m4" * 60)
+    archive.insert(
+        cid_both,
+        archive.score(_rows({0, 1, 2, 3, 4})),
+        "m4" * 60,
+        "h",
+        1,
+        "run-1",
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.5,
+        pauc_gated=True,
+    )
+    entry = _fresh(cid_both)
+    store.update_archive_representative(
+        entry.archive_id,
+        cid_both,
+        entry.source_len,
+        pauc=0.2,
+        pauc_gated_vs_champion_pauc=0.1,
+        pauc_gated=False,
+    )
+    after = _fresh(cid_both)
+    assert after.pauc == pytest.approx(0.2)
+    assert after.pauc_gated is False
+    assert after.pauc_gated_vs_champion_pauc == pytest.approx(0.1)
 
 
 def test_pauc_gated_entries_remain_in_sampleable_pool_with_unchanged_weight(archive_env):

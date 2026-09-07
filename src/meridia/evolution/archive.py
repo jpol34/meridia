@@ -34,7 +34,7 @@ import numpy as np
 import yaml
 from pydantic import BaseModel, ConfigDict
 
-from meridia.evolution.fitness import ItemKey, ScoredRows, score_rows
+from meridia.evolution.fitness import ItemKey, ScoredRows, partial_auc, score_rows
 from meridia.evolution.store import EvolutionStore
 
 BASELINE_STATUS = "baseline"
@@ -182,11 +182,24 @@ class Archive:
     def seed_baseline(self, rows: list[dict], run_id: str) -> ScoredRows:
         """Ensure the BLS baseline occupies its behavioral cluster (idempotent across resumed
         invocations sharing this scope). The baseline cluster is never evicted, so parent
-        sampling always has a floor to fall back to."""
+        sampling always has a floor to fall back to.
+
+        Phase 1.2: also computes and sets the baseline's own pauc = partial_auc(rows, q) so the
+        baseline cluster -- present in every prompt -- finally shows a pAUC number (closed per
+        docs/phase1_plan_draft.md section 7 Q1 / phase1_plan_review.md section C: free post-
+        Phase-0, since `generations.champion_pauc` at gen 0 already computes this exact value).
+        If a baseline entry already exists (idempotent resume) with `pauc is None` -- a legacy
+        scope seeded before this field existed -- it is backfilled here via
+        `store.update_archive_pauc`, both in the DB and in memory, rather than left stale."""
         scored = self.score(rows)
         if scored.signature is None:
             raise ValueError("baseline rows produced no scoreable signature (no control rows?)")
-        if any(e.status == BASELINE_STATUS for e in self.entries):
+        baseline_pauc = partial_auc(rows, self.config.q)
+        existing_baseline = next((e for e in self.entries if e.status == BASELINE_STATUS), None)
+        if existing_baseline is not None:
+            if existing_baseline.pauc is None and baseline_pauc is not None:
+                self.store.update_archive_pauc(existing_baseline.archive_id, baseline_pauc)
+                existing_baseline.pauc = baseline_pauc
             return scored
         archive_id = self.store.insert_archive_entry(
             self.scope_key,
@@ -201,6 +214,7 @@ class Archive:
             status=BASELINE_STATUS,
             generation=0,
             run_id=run_id,
+            pauc=baseline_pauc,
             recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
         )
         self.entries.append(
@@ -214,6 +228,7 @@ class Archive:
                 (scored.recall_by_case or {}).get("moderate", {}).get("recall"),
                 0,
                 BASELINE_STATUS,
+                pauc=baseline_pauc,
                 recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
             )
         )
@@ -247,12 +262,20 @@ class Archive:
         the reference's exact behavior would be swallowed as a "member" of an unsampleable
         cluster and permanently suppressed.
 
-        `pauc`/`pauc_gated_vs_champion_pauc`/`pauc_gated`: only meaningful for a challenger (this
-        candidate's fitness > the champion's at insertion time) -- callers that haven't computed
-        a pAUC-gate outcome for this candidate (e.g. `run_reference_benchmark`'s REFERENCE_STATUS
-        insert, or a non-challenger replace) must leave these at their None default so an existing
-        entry's pauc_gated flag is never silently cleared -- see `update_archive_representative`'s
-        docstring."""
+        `pauc`: the representative's own pAUC(q) (fitness.py::partial_auc), computed
+        UNCONDITIONALLY for every archived candidate as of Phase 1.2 (not just challengers) --
+        always written on `new_cluster`, and on `replaced_representative` always overwritten with
+        the NEW representative's value when not None (it describes the code now being shown, same
+        as `fitness`/`threshold`/`recall_*`). Leave at the None default only when the caller
+        genuinely has no value (there shouldn't be one after Phase 1.2, but the default exists so
+        older/degenerate call sites don't need updating).
+
+        `pauc_gated_vs_champion_pauc`/`pauc_gated` (the gate triple, minus `pauc` itself as of
+        Phase 1.2): only meaningful for a challenger (this candidate's fitness > the champion's at
+        insertion time) -- callers that haven't computed a pAUC-gate outcome for this candidate
+        (e.g. `run_reference_benchmark`'s REFERENCE_STATUS insert, or a non-challenger replace)
+        must leave these at their None default so an existing entry's pauc_gated flag is never
+        silently cleared -- see `update_archive_representative`'s docstring."""
         if scored.signature is None or scored.fitness is None:
             raise ValueError("cannot archive an unscored candidate")
 
@@ -284,8 +307,9 @@ class Archive:
                 existing.source_len = len(source_code)
                 existing.hypothesis = hypothesis
                 existing.source_code = source_code
-                if pauc_gated is not None:
+                if pauc is not None:
                     existing.pauc = pauc
+                if pauc_gated is not None:
                     existing.pauc_gated_vs_champion_pauc = pauc_gated_vs_champion_pauc
                     existing.pauc_gated = pauc_gated
                 return "replaced_representative"

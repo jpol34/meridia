@@ -15,6 +15,7 @@ import pytest
 from meridia.evaluation.baseline_benchmark import recall_by_case
 from meridia.evolution.fitness import (
     behavioral_signature,
+    control_score_summary,
     fitness,
     hamming_distance,
     item_universe_from_rows,
@@ -277,3 +278,62 @@ def test_score_rows_bundle():
     no_controls = [r for r in rows if r["case"] != "control"]
     empty = score_rows(no_controls, 0.1, universe)
     assert empty.fitness is None and empty.signature is None and empty.threshold is None
+
+
+def _control_row(tic_id: str, seed: int, top_score: float | None) -> dict:
+    return {
+        "tic_id": tic_id,
+        "seed": seed,
+        "case": "control",
+        "status": None,
+        "top_score": top_score,
+    }
+
+
+def test_control_score_summary_none_when_no_control_rows():
+    assert (
+        control_score_summary(
+            [{"tic_id": "a", "seed": 1, "case": "weak", "status": "exact", "top_score": 10.0}]
+        )
+        is None
+    )
+
+
+def test_control_score_summary_excludes_no_candidate_from_median_p90_max():
+    """docs/phase1_plan_review.md section C: `control_scores` maps a null top_score (no
+    candidate returned) to -inf; -inf must NOT leak into median/p90/max (it would corrupt them),
+    and must instead be counted separately as `n_no_candidate`."""
+    rows = [
+        _control_row("a", 1, 8.0),
+        _control_row("a", 2, 10.0),
+        _control_row("a", 3, 12.0),
+        _control_row("a", 4, None),  # no candidate -> -inf under control_scores
+        _control_row("a", 5, None),  # no candidate -> -inf under control_scores
+    ]
+    summary = control_score_summary(rows)
+    assert summary["n"] == 5
+    assert summary["n_no_candidate"] == 2
+    assert summary["median"] == pytest.approx(10.0)
+    assert summary["max"] == pytest.approx(12.0)
+    # p90 of [8, 10, 12] (finite scores only)
+    import numpy as np
+
+    assert summary["p90"] == pytest.approx(float(np.quantile([8.0, 10.0, 12.0], 0.9)))
+
+
+def test_control_score_summary_all_no_candidate_has_none_stats():
+    rows = [_control_row("a", 1, None), _control_row("a", 2, None)]
+    summary = control_score_summary(rows)
+    assert summary["n"] == 2
+    assert summary["n_no_candidate"] == 2
+    assert summary["median"] is None
+    assert summary["p90"] is None
+    assert summary["max"] is None
+
+
+def test_control_score_summary_no_no_candidate_rows():
+    rows = [_control_row("a", 1, 5.0), _control_row("a", 2, 7.0)]
+    summary = control_score_summary(rows)
+    assert summary["n"] == 2
+    assert summary["n_no_candidate"] == 0
+    assert summary["median"] == pytest.approx(6.0)

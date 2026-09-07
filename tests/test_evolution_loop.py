@@ -179,6 +179,8 @@ def _make_ctx(
     best_entry,
     digest="",
     budget_summary="$0.0000 spent of $0.00 total; 0/0 calls used this generation",
+    show_pauc_and_tau=False,
+    selection_q=0.10,
 ):
     from meridia.llm.prompt_config import PromptingConfig
 
@@ -186,7 +188,8 @@ def _make_ctx(
         digest=digest,
         best_entry=best_entry,
         budget_summary=budget_summary,
-        prompting=PromptingConfig(),
+        prompting=PromptingConfig(show_pauc_and_tau=show_pauc_and_tau),
+        selection_q=selection_q,
     )
 
 
@@ -2641,7 +2644,7 @@ def test_pauc_gate_note_names_the_pauc_values_for_a_gated_entry():
     )
     note = loop_module._pauc_gate_note_for(entry)
     assert note is not None
-    assert "blocked from becoming champion" in note
+    assert "was gated at insertion" in note
     assert "5%" in note
     assert "72%" in note  # 0.717 rounds to 72% at :.0% precision
 
@@ -2679,7 +2682,7 @@ def test_program_block_for_includes_pauc_gate_note_for_a_gated_entry():
     ctx = _make_ctx(best_entry=best)
     block = loop_module._program_block_for(gated, "PARENT program", ctx, [])
     assert "NOTE:" in block
-    assert "blocked from becoming champion" in block
+    assert "was gated at insertion" in block
 
 
 def test_program_block_for_omits_note_for_a_clean_entry():
@@ -2701,6 +2704,53 @@ def test_program_block_for_omits_note_for_a_clean_entry():
     ctx = _make_ctx(best_entry=clean)
     block = loop_module._program_block_for(clean, "PARENT program", ctx, [])
     assert "NOTE:" not in block
+
+
+def test_program_block_for_shows_pauc_line_when_flag_on_for_non_challenger():
+    """Phase 1.2: a non-challenger entry (no pauc_gate_note) still shows the pAUC/tau line when
+    show_pauc_and_tau is on, since pauc is now computed unconditionally."""
+    from meridia.evolution.archive import ArchiveEntry
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig-a",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=9.5,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+        pauc=0.312,
+    )
+    ctx = _make_ctx(best_entry=entry, show_pauc_and_tau=True, selection_q=0.10)
+    block = loop_module._program_block_for(entry, "PARENT program", ctx, [])
+    assert "Score-contrast pAUC(q=0.10): 0.312" in block
+    assert "tau_q = 9.50" in block
+
+
+def test_program_block_for_omits_pauc_line_when_flag_off():
+    from meridia.evolution.archive import ArchiveEntry
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig-a",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=9.5,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+        pauc=0.312,
+    )
+    ctx = _make_ctx(best_entry=entry, show_pauc_and_tau=False)
+    block = loop_module._program_block_for(entry, "PARENT program", ctx, [])
+    assert "Score-contrast pAUC" not in block
 
 
 # --- Phase 1 PR-1: _GenerationPromptContext / PromptingConfig plumbing ------------------------
@@ -2889,6 +2939,48 @@ def test_resume_with_null_stored_prompting_hash_allows_without_raising(
     assert result.generations_run == 2
 
 
+def test_every_archived_candidate_gets_a_non_none_pauc(monkeypatch, store):
+    """Phase 1.2 (docs/phase1_plan_draft.md section 1.2): candidate_metrics.pauc is now computed
+    for EVERY stage3-scored candidate, not just challengers -- covers a non-challenger (score=0.0
+    matches the baseline's own signature exactly, so it is not a challenger: fitness 0.0 is not
+    strictly greater than the baseline champion's fitness 0.0) alongside two real challengers."""
+    _patch_baseline(monkeypatch)
+
+    results = iter(
+        [
+            _passing_funnel_result(0.0),  # non-challenger: matches baseline's signature
+            _passing_funnel_result(0.5),  # challenger
+            _passing_funnel_result(0.75),  # challenger, distinct signature
+        ]
+    )
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
+
+    run_evolution(
+        generations=1,
+        population=3,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=Budgets(
+            max_llm_calls_per_generation=10,
+            max_external_spend_usd=1000.0,
+            max_concurrent_candidates=1,
+        ),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    rows = store._conn.execute(
+        "SELECT c.status, m.pauc FROM candidates c "
+        "JOIN candidate_metrics m ON m.candidate_id = c.id AND m.stage = 'stage3'"
+    ).fetchall()
+    assert len(rows) == 3
+    for row in rows:
+        assert row["pauc"] is not None
+
+
 def test_prompting_config_does_not_affect_scope_key():
     """Regression guard (docs/phase1_plan_draft.md D5): prompt-content dials must never enter
     scope_key_for's inputs -- doing so would silently reset the archive on a prompting-config
@@ -2947,6 +3039,61 @@ def test_identical_seed_produces_identical_persisted_prompts(monkeypatch, tmp_pa
     second = _run_once(tmp_path / "b")
     assert first  # sanity: the fixture actually produced calls
     assert first == second
+
+
+def test_show_pauc_and_tau_flag_off_matches_pre_phase1_2_prompt_content(monkeypatch, tmp_path):
+    """Phase 1.2's `show_pauc_and_tau` defaults to False (`PromptingConfig`) specifically so
+    master's prompt content is unaffected until the flag is flipped -- the whole point of a
+    default-OFF dial (docs/phase1_plan_draft.md section 1.2's Config subsection). Two runs with
+    identical seed/population/generations, one with the flag off (the default) and one with it
+    on, must diverge ONLY in the new pAUC/tau content this PR adds (the digest's `pAUC=` token
+    and the program block's `Score-contrast pAUC` line) -- with the flag off, NEITHER of those
+    tokens may appear anywhere in the persisted prompt text, matching what PR-1 (which had no
+    consumer of this flag at all) would have produced for the same fixture. The Fitness-line
+    rename ('F(q) -- thresholded weak/moderate recall at own tau_q') is an always-on wording
+    change per docs/phase1_plan_review.md section C and is therefore expected in BOTH outputs,
+    not part of this diff."""
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, max_concurrent_candidates=1
+    )
+
+    def _run_once(cache_dir: Path, prompting: PromptingConfig) -> list[str]:
+        s = EvolutionStore(cache_dir / "evolve.db")
+        s.init_schema()
+        run_evolution(
+            generations=2,
+            population=2,
+            manifest=manifest,
+            cache_dir=cache_dir,
+            seed=7,
+            llm_provider=FakeLLMProvider(),
+            store=s,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            prompting_config=prompting,
+        )
+        rows = s._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id ASC").fetchall()
+        s.close()
+        return [r["prompt_text"] for r in rows]
+
+    flag_off = _run_once(tmp_path / "off", PromptingConfig(show_pauc_and_tau=False))
+    flag_on = _run_once(tmp_path / "on", PromptingConfig(show_pauc_and_tau=True))
+    assert flag_off  # sanity: the fixture actually produced calls
+
+    for text in flag_off:
+        assert "pAUC=" not in text
+        assert "Score-contrast pAUC" not in text
+        # Always-on wording change (both arms) -- confirms the rename shipped, not gated.
+        assert "F(q) -- thresholded weak/moderate recall at own tau_q" in text
+
+    assert any("pAUC=" in text or "Score-contrast pAUC" in text for text in flag_on)
 
 
 def test_budget_summary_is_computed_once_pre_fan_out(monkeypatch, store, tmp_path):
@@ -3029,6 +3176,33 @@ def test_archive_digest_tags_gated_entries_and_leaves_clean_ones_untagged(monkey
     assert "candidate 172" in lines[0]
     assert "[pAUC-GATED" not in lines[1]
     assert "candidate 5" in lines[1]
+    # Default show_pauc=False -- no pAUC= token, byte-identity with pre-Phase-1.2 digest output.
+    assert "pAUC=" not in digest
+
+
+def test_archive_digest_shows_pauc_token_when_flag_on():
+    from meridia.evolution.archive import ArchiveEntry
+
+    class _FakeArchive:
+        def sampleable(self):
+            return [
+                ArchiveEntry(
+                    archive_id=1,
+                    signature="sig-a",
+                    candidate_id=5,
+                    fitness=0.3,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=10,
+                    status="active",
+                    hypothesis="a fine idea",
+                    pauc=0.31,
+                ),
+            ]
+
+    digest = loop_module._archive_digest(_FakeArchive(), show_pauc=True)
+    assert "F=0.300 pAUC=0.31" in digest
 
 
 # --- 1.5: include_domain_science_block wiring ---------------------------------------------------

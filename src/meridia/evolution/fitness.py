@@ -56,6 +56,46 @@ def control_scores(rows: list[dict]) -> list[float]:
     ]
 
 
+def control_score_summary(rows: list[dict]) -> dict | None:
+    """Human-readable summary of a candidate's control-case score distribution, for display in
+    the program block (llm/prompts.py::build_program_block's `control_score_summary` param) --
+    NOT used in any fitness/gate computation, which is `control_scores`/`partial_auc`/
+    `matched_fpr_threshold` directly.
+
+    `control_scores` maps a null top_score (no candidate returned on a signal-free curve) to
+    -inf, a correct non-detection -- but -inf is meaningless in a median/p90/max and would
+    silently drag them to -inf if included (docs/phase1_plan_review.md section C). Those three
+    stats are therefore computed over the FINITE scores only; the -inf rows are counted
+    separately as `n_no_candidate` so that information isn't just dropped. `n` is the total
+    control-row count (finite + no-candidate), matching what the rendered line's `n=` means.
+
+    Returns None when there are no control rows at all (nothing to summarize). Returns
+    median/p90/max = None (with `n_no_candidate` == `n`) when every control row was a
+    no-candidate -inf -- there is no finite distribution to summarize, but the count is still
+    reported."""
+    scores = control_scores(rows)
+    if not scores:
+        return None
+    finite = [s for s in scores if math.isfinite(s)]
+    n_no_candidate = len(scores) - len(finite)
+    if not finite:
+        return {
+            "n": len(scores),
+            "median": None,
+            "p90": None,
+            "max": None,
+            "n_no_candidate": n_no_candidate,
+        }
+    arr = np.asarray(finite, dtype=float)
+    return {
+        "n": len(scores),
+        "median": float(np.median(arr)),
+        "p90": float(np.quantile(arr, 0.9)),
+        "max": float(arr.max()),
+        "n_no_candidate": n_no_candidate,
+    }
+
+
 def partial_auc(stage3_raw_rows: list[dict], q: float) -> float | None:
     """Normalized partial AUC over FPR in [0, q] -- the score-contrast metric that replaces the
     legacy `context.py::false_positive_rate` (removed in Phase 0.1 of docs/ROADMAP.md). Legacy FPR

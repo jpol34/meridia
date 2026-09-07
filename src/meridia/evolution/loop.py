@@ -264,20 +264,27 @@ def _pauc_gate_note_for(entry: ArchiveEntry) -> str | None:
     """None unless this archive representative was blocked from champion promotion for a
     pAUC(q) regression beyond tolerance (loop.py's promotion gate, formerly the FPR gate from
     PR #43, renamed in Phase 0.1 -- see fitness.py::partial_auc) -- see
-    llm/prompts.py::build_program_block's pauc_gate_note param."""
+    llm/prompts.py::build_program_block's pauc_gate_note param.
+
+    Phase 1.2: `entry.pauc` is now computed unconditionally for every archived candidate and can
+    be OVERWRITTEN by a later `replaced_representative` insert (a shorter program with the same
+    behavioral signature) -- so it no longer necessarily reflects the value that was gated at
+    insertion time. The note therefore cites `pauc_gated_vs_champion_pauc` (the historical,
+    point-in-time comparison value, never overwritten independently of the gate flag -- see
+    `store.py::update_archive_representative`'s docstring) as "at the time", rather than implying
+    `entry.pauc` itself is that historical value."""
     if not entry.pauc_gated:
         return None
-    pauc_text = f"{entry.pauc:.0%}" if entry.pauc is not None else "an unknown value"
-    champion_text = (
+    current_pauc_text = f"{entry.pauc:.0%}" if entry.pauc is not None else "an unknown value"
+    champion_pauc_text = (
         f"{entry.pauc_gated_vs_champion_pauc:.0%}"
         if entry.pauc_gated_vs_champion_pauc is not None
-        else "the champion's"
+        else "an unknown value"
     )
     return (
-        f"this idea was blocked from becoming champion -- its pAUC(q) fell to "
-        f"{pauc_text} (vs {champion_text} at the time), beyond the regression tolerance. If you "
-        "build on it, fix the scoring/threshold change that caused this, don't carry it forward "
-        "unchanged."
+        f"was gated at insertion: its pAUC(q) was {current_pauc_text} vs champion "
+        f"{champion_pauc_text} at the time, beyond the regression tolerance. If you build on it, "
+        "fix the scoring/threshold change that caused this, don't carry it forward unchanged."
     )
 
 
@@ -300,6 +307,10 @@ class _GenerationPromptContext:
     prompting: PromptingConfig
     stage3_rows_by_candidate: dict[int | None, list[dict]] = field(default_factory=dict)
     failure_artifacts_by_parent: dict[int | None, list] = field(default_factory=dict)
+    # Phase 1.2: SelectionConfig.q, needed by _program_block_for to label the pAUC(q) line and
+    # its chance-floor/perfect anchors. Defaulted to SelectionConfig's own default (0.10) so
+    # existing test-only construction sites predating this field keep working unchanged.
+    selection_q: float = 0.10
     # 1.5: `build_system_prompt(prompting.include_domain_science_block)`, computed ONCE per run
     # (not per call) in `run_evolution` -- see `_evaluate_one_candidate`, which uses this instead
     # of the bare `SYSTEM_PROMPT` import for both the live call and the persisted `prompt_text`.
@@ -342,6 +353,7 @@ def _program_block_for(
         recall_by_case_view["moderate"] = {"recall": entry.recall_moderate}
     if entry.recall_easy is not None:
         recall_by_case_view["easy"] = {"recall": entry.recall_easy}
+    show_pauc = ctx.prompting.show_pauc_and_tau
     return build_program_block(
         label,
         entry.source_code or BASELINE_SOURCE_DESCRIPTION,
@@ -350,10 +362,19 @@ def _program_block_for(
         recall_by_case_view or None,
         failures,
         pauc_gate_note=_pauc_gate_note_for(entry),
+        pauc=entry.pauc if show_pauc else None,
+        tau=entry.threshold if show_pauc else None,
+        q=ctx.selection_q if show_pauc else None,
     )
 
 
-def _archive_digest(archive: Archive) -> str:
+def _archive_digest(archive: Archive, *, show_pauc: bool = False) -> str:
+    """`show_pauc` (Phase 1.2, `PromptingConfig.show_pauc_and_tau`): appends a short `pAUC=0.31`
+    token after the `F=` token on each digest line, only when the flag is on -- this content is
+    in the cached prefix (see build_generation_prompt's cache_control breakpoint), so its cost is
+    amortized across a generation's concurrent candidates rather than paid per call
+    (docs/phase1_plan_draft.md section 1.2's D1 rationale). Default False so a caller that
+    predates this param (and byte-identity tests against flag-off output) sees no change."""
     lines = []
     for entry in archive.sampleable():
         label = "BLS baseline" if entry.is_baseline else f"candidate {entry.candidate_id}"
@@ -362,7 +383,8 @@ def _archive_digest(archive: Archive) -> str:
         gate_part = (
             f" [pAUC-GATED {entry.pauc:.0%}]" if entry.pauc_gated and entry.pauc is not None else ""
         )
-        lines.append(f"- F={entry.fitness:.3f} ({label}){gate_part}{idea_part}")
+        pauc_part = f" pAUC={entry.pauc:.2f}" if show_pauc and entry.pauc is not None else ""
+        lines.append(f"- F={entry.fitness:.3f}{pauc_part} ({label}){gate_part}{idea_part}")
     return "\n".join(lines)
 
 
@@ -1103,6 +1125,7 @@ def run_reference_benchmark(
             generation=0,
             run_id=run_id,
             status=REFERENCE_STATUS,
+            pauc=partial_auc(rows, selection_config.q),
         )
 
     return ReferenceBenchmarkReport(
@@ -1493,12 +1516,13 @@ def _run_evolution_locked(
         # need no new parent sample -- they already have one (or none, if the crash predated it)
         # from their original attempt.
         best_entry = archive.best()
-        digest = _archive_digest(archive)
+        digest = _archive_digest(archive, show_pauc=prompting.show_pauc_and_tau)
         gen_ctx = _GenerationPromptContext(
             digest=digest,
             best_entry=best_entry,
             budget_summary=_budget_summary(store, run_id, gen, budgets),
             prompting=prompting,
+            selection_q=selection.q,
             system_prompt=system_prompt,
         )
         slot_draws = []
@@ -1597,8 +1621,10 @@ def _run_evolution_locked(
         # Archive insertion in slot order for every stage3-passing candidate (a materially
         # complete row set by construction -- crashed/timed-out stage3 runs have passed=False
         # and are recorded in the store but not archived; a partial signature is not comparable).
-        # Tuple: (result, fitness, pauc, pauc_gated) -- pauc/pauc_gated are only ever computed for
-        # challengers (fitness > champion_fitness), always a real float/bool for those, never None.
+        # Tuple: (result, fitness, pauc, pauc_gated). Phase 1.2: `pauc` (the candidate's own
+        # pAUC(q)) is now computed for EVERY archived candidate, not just challengers -- see
+        # docs/phase1_plan_draft.md section 1.2. `pauc_gated` stays challenger-only, always a
+        # real bool for those, None for non-challengers.
         challengers: list[tuple[_CandidateEvalResult, float, float | None, bool | None]] = []
         for r in results:
             if not (r.passed and r.stage3_raw_rows and r.candidate_id is not None):
@@ -1609,15 +1635,24 @@ def _run_evolution_locked(
                     f"  candidate {r.candidate_id}: F(q) undefined (no control rows) -- not archived"
                 )
                 continue
+
+            # Unconditional as of Phase 1.2 (previously computed only when is_challenger below) --
+            # this is the Phase 1 primary metric's input (docs/phase1_plan_draft.md section 4.4:
+            # median candidate_metrics.pauc over stage3-passing candidates) and needs a value for
+            # every archived candidate, not just ones that beat the champion.
+            candidate_pauc: float | None = partial_auc(r.stage3_raw_rows, selection.q)
             store.update_stage3_fitness(
-                r.candidate_id, scored.fitness, scored.q, scored.threshold, scored.signature
+                r.candidate_id,
+                scored.fitness,
+                scored.q,
+                scored.threshold,
+                scored.signature,
+                pauc=candidate_pauc,
             )
 
             is_challenger = scored.fitness > champion_fitness
-            candidate_pauc: float | None = None
             pauc_gated: bool | None = None
             if is_challenger:
-                candidate_pauc = partial_auc(r.stage3_raw_rows, selection.q)
                 pauc_gated = (
                     candidate_pauc is not None
                     and champion_pauc_before is not None
