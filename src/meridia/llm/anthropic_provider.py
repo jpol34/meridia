@@ -40,6 +40,15 @@ class AnthropicProvider:
         self._client = anthropic.Anthropic(api_key=api_key, max_retries=6, timeout=180.0)
 
     def generate(self, system: str, messages: list[dict]) -> LLMResponse:
+        """Deliberately omits `temperature`: the Messages API defaults it to 1.0 (its maximum)
+        when unset, so every call already samples at maximum temperature. Phase 2 (docs/ROADMAP.md
+        2.3, ~/.claude/plans/llm-mutation-loop-improvements.md's Phase 2d) considered and DROPPED
+        adding a per-sibling `temperature` parameter for exactly this reason -- it could only ever
+        REDUCE diversity from where it already sits, the opposite of Phase 2's goal. Direction
+        assignment (llm/directions.py) is the diversity lever instead. Do not reintroduce a
+        `temperature` kwarg here without re-deriving why this was rejected -- see
+        `tests/test_anthropic_provider.py::test_generate_never_sends_temperature`, a regression
+        guard against exactly that."""
         response = self._client.messages.create(
             model=self.model,
             max_tokens=self.max_output_tokens,

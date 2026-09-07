@@ -64,6 +64,7 @@ from meridia.evolution.loop import (
     _program_block_for,
 )
 from meridia.evolution.store import EvolutionStore
+from meridia.llm.directions import direction_for
 from meridia.llm.prompt_config import PromptingConfig, load_prompting_config
 from meridia.llm.prompts import build_generation_prompt, build_system_prompt
 
@@ -79,6 +80,8 @@ _FLAG_STEP_ORDER = (
     "concrete_misses_limit",
     "failure_artifacts_per_parent",
     "include_domain_science_block",
+    "direction_assignment_enabled",
+    "digest_sample_k",
 )
 
 
@@ -183,14 +186,31 @@ def render_prompt(
     stage3_rows_by_candidate: dict[int | None, list[dict]],
     selection_q: float,
     budgets: Budgets,
+    slot: int = 0,
 ) -> RenderedPrompt:
     """Render one full slot prompt under `prompting`, via the exact same functions
     `evolution/loop.py::run_evolution`/`_evaluate_one_candidate` use live. `archive` is a real
     `Archive` built from this DB's persisted rows (see `main`); `_program_block_for`'s "items the
     best archive program recovers" line is always empty here (module docstring's documented
-    simplification -- no universe available offline)."""
+    simplification -- no universe available offline).
+
+    Phase 2.1/2.2: when `prompting.direction_assignment_enabled`/`digest_sample_k` are set, this
+    renders the SAME per-slot direction/digest-subsample `loop.py`'s live fan-out would compute
+    for `(generation, slot)`, via the identical `direction_for`/`Archive.digest_sample` calls --
+    not a separate approximation. `parent` is passed into `digest_sample` explicitly (rather than
+    letting it re-derive one via `sample_parents`) both to avoid a redundant softmax+RNG draw and
+    because this script's `parent` comes from `pick_representative_slot`, not from a real
+    `archive.sample_parents(generation, slot)` draw -- the two would not necessarily agree."""
     system_prompt = build_system_prompt(prompting.include_domain_science_block)
-    digest = _archive_digest(archive, show_pauc=prompting.show_pauc_and_tau)
+    digest = _archive_digest(archive.sampleable(), show_pauc=prompting.show_pauc_and_tau)
+    if prompting.digest_sample_k is not None:
+        sample_entries = archive.digest_sample(
+            generation, slot, prompting.digest_sample_k, parent=parent
+        )
+        digest = _archive_digest(sample_entries, show_pauc=prompting.show_pauc_and_tau)
+    direction: str | None = None
+    if prompting.direction_assignment_enabled:
+        direction = direction_for(generation, slot)
     failure_artifacts_by_parent = build_failure_artifacts_by_parent(
         store, run_id, generation, prompting
     )
@@ -212,7 +232,12 @@ def render_prompt(
         else None
     )
     cached_prefix, rest = build_generation_prompt(
-        parent_block, inspiration_block, ctx.digest, ctx.budget_summary, diverge=False
+        parent_block,
+        inspiration_block,
+        ctx.digest,
+        ctx.budget_summary,
+        diverge=False,
+        direction=direction,
     )
     return RenderedPrompt(prompting, system_prompt, cached_prefix, rest)
 
@@ -238,6 +263,10 @@ def stepwise_prompting_configs(
                 config_b.failure_artifact_stderr_tail_chars
             )
             current["failure_artifact_error_chars"] = config_b.failure_artifact_error_chars
+        if flag == "direction_assignment_enabled":
+            # Rides along for the same reason failure-artifact sub-fields do above: meaningless
+            # (and byte-identical in effect) while direction_assignment_enabled is False.
+            current["contrarian_every_n_generations"] = config_b.contrarian_every_n_generations
         steps.append((f"+ {flag}", PromptingConfig(**current)))
     steps[-1] = ("arm B (all on)", config_b)
     return steps
@@ -354,6 +383,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--selection-config", type=Path, default=Path("configs/selection.yaml"))
     parser.add_argument("--budgets-config", type=Path, default=Path("configs/budgets.yaml"))
     parser.add_argument("--model", default="claude-sonnet-5")
+    parser.add_argument(
+        "--slot",
+        type=int,
+        default=0,
+        help="Slot index to render as (feeds Phase 2.1's direction_for and Phase 2.2's "
+        "digest_sample's RNG namespace -- doesn't affect anything when both flags are off)",
+    )
     return parser.parse_args()
 
 
@@ -406,6 +442,7 @@ def main() -> None:
                     stage3_rows_by_candidate=stage3_rows_by_candidate,
                     selection_q=selection_config.q,
                     budgets=budgets,
+                    slot=args.slot,
                 ),
             )
             for label, prompting in steps

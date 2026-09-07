@@ -891,6 +891,93 @@ def test_pauc_gated_entries_remain_in_sampleable_pool_with_unchanged_weight(arch
     assert empirical_prob_upper_bound > expected_prob * 0.5
 
 
+def _populate_multi_cluster_archive(store, archive):
+    """5 distinct-signature clusters (plus the baseline) -- enough entries that k < len(pool) is a
+    real subsample, not a no-op."""
+    ids = []
+    for i, recovered in enumerate([{0}, {0, 1}, {0, 1, 2}, {0, 1, 2, 3}, {0, 1, 2, 3, 4, 5}]):
+        src = chr(ord("a") + i) * (60 + i)
+        cid = _insert_candidate(store, src)
+        archive.insert(cid, archive.score(_rows(recovered)), src, f"idea {i}", 1, "run-1")
+        ids.append(cid)
+    return ids
+
+
+def test_digest_sample_k_none_is_byte_identical_to_full_digest(archive_env):
+    """Hard regression requirement (docs/ROADMAP.md Track A / A2): k=None must reproduce today's
+    full digest exactly -- every prompt ever rendered before this method existed showed
+    `sampleable()` in full."""
+    store, archive, _ = archive_env
+    _populate_multi_cluster_archive(store, archive)
+
+    sampled = archive.digest_sample(1, 0, None)
+    assert [e.archive_id for e in sampled] == [e.archive_id for e in archive.sampleable()]
+
+
+def test_digest_sample_k_greater_than_pool_returns_full_pool(archive_env):
+    """Graceful degradation when the archive is smaller than k -- no crash, no truncation, same
+    shape as k=None."""
+    store, archive, _ = archive_env
+    _populate_multi_cluster_archive(store, archive)
+
+    pool = archive.sampleable()
+    sampled = archive.digest_sample(1, 0, len(pool) + 10)
+    assert [e.archive_id for e in sampled] == [e.archive_id for e in pool]
+
+
+def test_digest_sample_always_includes_best_and_own_parent_cluster(archive_env):
+    store, archive, _ = archive_env
+    _populate_multi_cluster_archive(store, archive)
+
+    for slot in range(6):
+        sampled = archive.digest_sample(1, slot, 2)
+        signatures = {e.signature for e in sampled}
+        assert archive.best().signature in signatures
+        parent, _insp, _t, _k = archive.sample_parents(1, slot)
+        assert parent.signature in signatures
+
+
+def test_digest_sample_is_deterministic_given_same_seed(archive_env):
+    store, archive, _ = archive_env
+    _populate_multi_cluster_archive(store, archive)
+
+    first = archive.digest_sample(2, 1, 3)
+    second = archive.digest_sample(2, 1, 3)
+    assert [e.archive_id for e in first] == [e.archive_id for e in second]
+
+
+def test_digest_sample_varies_across_slots(archive_env):
+    """Different slots should (generically) draw different subsamples -- otherwise per-slot
+    digest sampling buys nothing over the shared full digest."""
+    store, archive, _ = archive_env
+    _populate_multi_cluster_archive(store, archive)
+
+    samples = [tuple(e.archive_id for e in archive.digest_sample(3, slot, 3)) for slot in range(6)]
+    assert len(set(samples)) > 1
+
+
+def test_digest_sample_preserves_fitness_descending_order(archive_env):
+    store, archive, _ = archive_env
+    _populate_multi_cluster_archive(store, archive)
+
+    sampled = archive.digest_sample(1, 0, 3)
+    fitnesses = [e.fitness for e in sampled]
+    assert fitnesses == sorted(fitnesses, reverse=True)
+
+
+def test_digest_sample_k_zero_still_honors_inclusion_guarantees(archive_env):
+    """k smaller than the required (best, parent) set doesn't drop the guaranteed entries -- the
+    inclusion guarantee takes priority over the numeric target, see the method's own docstring."""
+    store, archive, _ = archive_env
+    _populate_multi_cluster_archive(store, archive)
+
+    sampled = archive.digest_sample(1, 0, 0)
+    signatures = {e.signature for e in sampled}
+    assert archive.best().signature in signatures
+    parent, _insp, _t, _k = archive.sample_parents(1, 0)
+    assert parent.signature in signatures
+
+
 def test_pauc_regression_tolerance_defaults_to_point_zero_five_and_round_trips(tmp_path):
     """Default gates a pAUC(q) regression beyond 0.05 (an unvalidated placeholder carried over
     from the legacy FPR tolerance's value -- see the field's own docstring) and survives a YAML

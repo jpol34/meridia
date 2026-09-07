@@ -33,6 +33,26 @@ class PromptingConfig(BaseModel):
     # (cached) system prompt.
     include_domain_science_block: bool = False
 
+    # Phase 2.1 (docs/ROADMAP.md; llm/directions.py): assign each generation's slots a deterministic,
+    # rotating "direction" instruction (whitening / template-bank / combination-statistic /
+    # per-event-veto / calibration) so siblings diverge even when archive parent sampling hands
+    # them the same (parent, inspiration) pair. Off by default -- this is Track A's own not-yet-
+    # gated feature (see test_prompt_config.py's _UNGATED_BOOL_FIELDS for why it's excluded
+    # from the "everything true" configs/prompting.yaml sweep rather than added there).
+    direction_assignment_enabled: bool = False
+    # Every Nth generation (0 = never), one contrarian instruction is appended to every slot's
+    # direction, built from the archive's own recently-accepted hypotheses (loop.py::
+    # _contrarian_context_from_archive) -- explicitly steering away from ideas already tried
+    # instead of just toward a rotated axis. Only consulted when direction_assignment_enabled.
+    contrarian_every_n_generations: int = 0
+    # Phase 2.2 (archive.py::Archive.digest_sample): None (default) renders every sampleable
+    # archive entry in the digest, exactly as every run before this field existed -- a hard
+    # byte-identity regression requirement, see test_evolution_archive.py's k=None test. An int
+    # subsamples the digest per-slot (see Archive.digest_sample's docstring for the inclusion
+    # guarantees and the accepted prompt-cache cost of doing this per-slot rather than once per
+    # generation).
+    digest_sample_k: int | None = None
+
 
 def load_prompting_config(path: Path) -> PromptingConfig:
     return PromptingConfig.model_validate(yaml.safe_load(Path(path).read_text()))

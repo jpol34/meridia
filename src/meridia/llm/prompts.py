@@ -349,6 +349,8 @@ def build_generation_prompt(
     archive_digest: str,
     budget_summary: str,
     diverge: bool = False,
+    *,
+    direction: str | None = None,
 ) -> tuple[str, str]:
     """FunSearch-style best-shot prompting: programs ordered ascending by fitness (inspiration
     first, parent last -- recency/quality bias goes to the end of the prompt), plus a one-line
@@ -366,7 +368,17 @@ def build_generation_prompt(
     in its own message content block with a `cache_control` breakpoint so those concurrent
     candidates -- and a candidate's own repair-retry continuations -- can share a cache read on it
     instead of reprocessing it from scratch every call. It has to be the prefix (not any other
-    position) because Anthropic's prompt cache matches on an exact prefix up to the breakpoint."""
+    position) because Anthropic's prompt cache matches on an exact prefix up to the breakpoint.
+
+    `direction` (Phase 2.1, `PromptingConfig.direction_assignment_enabled`,
+    llm/directions.py::direction_for): keyword-only, defaulting to None so every existing/test
+    call site renders exactly today's prompt unchanged. When supplied, it's rendered as its own
+    labeled paragraph in `rest` (per-slot content, never the cached prefix -- a direction differs
+    per slot by construction, so putting it in the shared prefix would defeat the cache-sharing
+    reasoning above and, worse, would be wrong: the whole point is that slots see DIFFERENT
+    directions), placed after `mode_instruction` so the model sees the general
+    diverge/non-diverge framing first and the specific axis assignment last, right before it's
+    asked to state its hypothesis."""
     mode_instruction = (
         "You were deliberately given a NON-TOP program as your parent: diverge from the "
         "top cluster's approach. Propose a MATERIALLY DIFFERENT detection strategy -- not a "
@@ -379,6 +391,9 @@ def build_generation_prompt(
     )
 
     inspiration_section = f"\n{inspiration_block}\n" if inspiration_block else ""
+    direction_section = (
+        f"\nAssigned direction for this attempt:\n{direction}\n" if direction else ""
+    )
 
     cached_prefix = f"""\
 Archive digest -- behavioral niches already occupied (one line per cluster; avoid re-proposing
@@ -396,7 +411,7 @@ Remaining budget:
 {budget_summary}
 
 {mode_instruction}
-
+{direction_section}
 State a clear hypothesis, then write the full detector module.
 """
 

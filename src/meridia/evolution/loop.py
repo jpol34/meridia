@@ -59,6 +59,7 @@ from meridia.evolution.statistics import (
 )
 from meridia.evolution.store import EvolutionStore
 from meridia.injection.sampling import INJECTION_SCHEME_VERSION
+from meridia.llm.directions import direction_for
 from meridia.llm.prompt_config import PromptingConfig
 from meridia.llm.prompts import (
     _REPAIR_SUFFIX,
@@ -331,6 +332,16 @@ class _GenerationPromptContext:
     # Defaults to `SYSTEM_PROMPT` so existing tests that build a bare `_GenerationPromptContext`
     # (without this field) still see today's behavior.
     system_prompt: str = SYSTEM_PROMPT
+    # Phase 2.1/2.2: per-slot overrides of `direction`/`digest`, keyed by slot index, computed
+    # ONCE in the main thread pre-fan-out alongside everything else on this dataclass (same
+    # determinism contract). Empty dict (the default) means "no per-slot override for any slot" --
+    # `_evaluate_one_candidate` falls back to `ctx.digest` (today's shared-across-the-generation
+    # string) and `None` (no direction paragraph rendered) respectively, so every existing test
+    # that constructs a bare `_GenerationPromptContext` without these fields is unaffected.
+    # `digest_by_slot` is only populated when `PromptingConfig.digest_sample_k` is set;
+    # `direction_by_slot` only when `PromptingConfig.direction_assignment_enabled` is True.
+    digest_by_slot: dict[int, str] = field(default_factory=dict)
+    direction_by_slot: dict[int, str] = field(default_factory=dict)
 
 
 def _budget_summary(store: EvolutionStore, run_id: str, gen: int, budgets: Budgets) -> str:
@@ -407,15 +418,21 @@ def _program_block_for(
     )
 
 
-def _archive_digest(archive: Archive, *, show_pauc: bool = False) -> str:
-    """`show_pauc` (Phase 1.2, `PromptingConfig.show_pauc_and_tau`): appends a short `pAUC=0.31`
+def _archive_digest(entries: list[ArchiveEntry], *, show_pauc: bool = False) -> str:
+    """`entries` (Phase 2.2: changed from an `Archive` to a bare entry list so a caller can pass
+    either `archive.sampleable()` -- today's full digest, byte-identical -- or
+    `archive.digest_sample(generation, slot, k)`'s per-slot subsample; this function itself has no
+    opinion on which, it just renders whatever list it's given, in the order given (both producers
+    already return fitness-desc order, so this doesn't re-sort).
+
+    `show_pauc` (Phase 1.2, `PromptingConfig.show_pauc_and_tau`): appends a short `pAUC=0.31`
     token after the `F=` token on each digest line, only when the flag is on -- this content is
     in the cached prefix (see build_generation_prompt's cache_control breakpoint), so its cost is
     amortized across a generation's concurrent candidates rather than paid per call
     (docs/phase1_plan_draft.md section 1.2's D1 rationale). Default False so a caller that
     predates this param (and byte-identity tests against flag-off output) sees no change."""
     lines = []
-    for entry in archive.sampleable():
+    for entry in entries:
         label = "BLS baseline" if entry.is_baseline else f"candidate {entry.candidate_id}"
         idea = (entry.hypothesis or "").strip().splitlines()[0][:120] if entry.hypothesis else ""
         idea_part = f" -- {idea}" if idea else ""
@@ -425,6 +442,27 @@ def _archive_digest(archive: Archive, *, show_pauc: bool = False) -> str:
         pauc_part = f" pAUC={entry.pauc:.2f}" if show_pauc and entry.pauc is not None else ""
         lines.append(f"- F={entry.fitness:.3f}{pauc_part} ({label}){gate_part}{idea_part}")
     return "\n".join(lines)
+
+
+def _contrarian_context_from_archive(archive: Archive, limit: int = 3) -> str:
+    """Short, deterministic summary of the archive's own recently-accepted hypotheses -- its
+    current `sampleable()` representatives, already in the same fitness-desc order every prompt's
+    digest reads, so this doesn't introduce a second, independently-drifting notion of "recent" --
+    used to build `llm/directions.py::direction_for`'s `contrarian_context` param. Pure function
+    of archive state as of generation start (no store read of its own), truncated to `limit`
+    entries so the appended contrarian paragraph stays short. Baseline/reference entries and
+    entries with no hypothesis text are skipped; if nothing usable remains (e.g. generation 1,
+    archive is baseline-only), returns a generic fallback sentence rather than an empty string --
+    an empty `contrarian_context` would render `direction_for`'s "already lean toward: " with
+    nothing after the colon, which reads as a bug, not as "nothing to contradict yet"."""
+    hypotheses = [
+        entry.hypothesis.strip().splitlines()[0][:160]
+        for entry in archive.sampleable()[:limit]
+        if entry.hypothesis
+    ]
+    if not hypotheses:
+        return "the existing BLS baseline approach (no archived candidate hypothesis yet)."
+    return "; ".join(hypotheses) + "."
 
 
 def _evaluate_one_candidate(
@@ -466,8 +504,15 @@ def _evaluate_one_candidate(
         if inspiration is not None and inspiration.signature != parent.signature
         else None
     )
+    slot_digest = ctx.digest_by_slot.get(slot, ctx.digest)
+    slot_direction = ctx.direction_by_slot.get(slot)
     cached_prefix, rest = build_generation_prompt(
-        parent_block, inspiration_block, ctx.digest, ctx.budget_summary, diverge=diverge
+        parent_block,
+        inspiration_block,
+        slot_digest,
+        ctx.budget_summary,
+        diverge=diverge,
+        direction=slot_direction,
     )
 
     # Attempt 0 is the real generation prompt; attempts 1..max_repair_attempts continue the SAME
@@ -1557,7 +1602,22 @@ def _run_evolution_locked(
         # need no new parent sample -- they already have one (or none, if the crash predated it)
         # from their original attempt.
         best_entry = archive.best()
-        digest = _archive_digest(archive, show_pauc=prompting.show_pauc_and_tau)
+        digest = _archive_digest(archive.sampleable(), show_pauc=prompting.show_pauc_and_tau)
+        # Phase 2.1: contrarian mode is a GENERATION-level trigger (every Nth generation, per
+        # `contrarian_every_n_generations`), applied uniformly to every slot's direction this
+        # generation rather than singling out one slot -- simpler to reason about and keeps every
+        # slot still working its own rotated axis (contrarian framing stacks onto that, see
+        # llm/directions.py::direction_for), not just contradicting the archive in one place.
+        # Computed once, pre-fan-out, from archive state as of generation start -- pure/
+        # deterministic like everything else on this path. None (the default, and always when
+        # direction assignment itself is off) means no contrarian paragraph this generation.
+        contrarian_context: str | None = None
+        if (
+            prompting.direction_assignment_enabled
+            and prompting.contrarian_every_n_generations > 0
+            and gen % prompting.contrarian_every_n_generations == 0
+        ):
+            contrarian_context = _contrarian_context_from_archive(archive)
         # Phase 1.3: `failure_artifacts_per_parent == 0` (the default) is a fast-path skip -- no
         # store query at all, matching PromptingConfig's "0 = off" convention and keeping the
         # flag-off path byte-identical to pre-Phase-1.3 prompts. Query result isn't scoped to this
@@ -1578,11 +1638,33 @@ def _run_evolution_locked(
                 if len(bucket) < prompting.failure_artifacts_per_parent:
                     bucket.append(artifact)
         slot_draws = []
+        # Phase 2.1/2.2 per-slot overrides -- populated only when the corresponding
+        # PromptingConfig dial is on, so an all-off config leaves both dicts empty and
+        # _GenerationPromptContext falls back to today's shared `digest`/no-direction behavior
+        # (see that dataclass's docstring).
+        digest_by_slot: dict[int, str] = {}
+        direction_by_slot: dict[int, str] = {}
         for offset in range(n_new_needed):
             slot = next_slot + offset
             parent, inspiration, temperature, rng_key = archive.sample_parents(gen, slot)
             diverge = parent.signature != best_entry.signature
             slot_draws.append((slot, parent, inspiration, diverge))
+
+            slot_digest_sample_ids: list[int | None] | None = None
+            if prompting.digest_sample_k is not None:
+                sample_entries = archive.digest_sample(
+                    gen, slot, prompting.digest_sample_k, parent=parent
+                )
+                digest_by_slot[slot] = _archive_digest(
+                    sample_entries, show_pauc=prompting.show_pauc_and_tau
+                )
+                slot_digest_sample_ids = [e.candidate_id for e in sample_entries]
+
+            slot_direction: str | None = None
+            if prompting.direction_assignment_enabled:
+                slot_direction = direction_for(gen, slot, contrarian_context)
+                direction_by_slot[slot] = slot_direction
+
             store.insert_parent_sample(
                 run_id,
                 gen,
@@ -1591,6 +1673,8 @@ def _run_evolution_locked(
                 inspiration.candidate_id if inspiration else None,
                 temperature,
                 rng_key,
+                direction=slot_direction,
+                digest_sample_ids=slot_digest_sample_ids,
             )
 
         # Phase 1.1: fetch stage3 rows ONLY for the candidate ids actually being shown to a slot
@@ -1627,6 +1711,8 @@ def _run_evolution_locked(
             system_prompt=system_prompt,
             stage3_rows_by_candidate=stage3_rows_by_candidate,
             failure_artifacts_by_parent=failure_artifacts_by_parent,
+            digest_by_slot=digest_by_slot,
+            direction_by_slot=direction_by_slot,
         )
 
         with ThreadPoolExecutor(max_workers=max(1, budgets.max_concurrent_candidates)) as executor:

@@ -26,6 +26,10 @@ TOP2_PARENT_SHARE_FLAG = 0.40
 DUPLICATE_EVAL_EVENTS_FLAG = 0  # any > 0 flags -- the unique index should make this impossible
 CACHE_HIT_RATE_FLAG = 0.05
 CACHE_FLAG_MIN_CALLS = 5  # below this, one or two cold calls can swing the rate wildly
+# Same ASCII-whitespace class Python's str.strip() trims -- see
+# intra_generation_source_distinctness's docstring for why the SQL TRIM needs this explicit
+# character set rather than its one-argument (space-only) default.
+_TRIM_WHITESPACE_CHARS = " \t\n\r\v\f"
 
 
 def count_anomalous_null_status(
@@ -187,6 +191,71 @@ def distinct_signatures_admitted(conn: sqlite3.Connection, run_id: str) -> int:
         (run_id,),
     ).fetchone()
     return int(row["n"])
+
+
+def intra_generation_source_distinctness(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """Phase 2 primary metric input (docs/ROADMAP.md Track A -- direction assignment /
+    llm/directions.py; the linked plan's Phase 2 measurement gate names "intra-generation
+    diversity (distinct _hash_source, distinct signatures, ...)" as the primary metric this
+    computes). Mean, across this run's generations, of (distinct candidate `source_code` /
+    candidates WITH source_code) within that generation -- 1.0 means every sibling in every
+    generation wrote genuinely different code, 1/population means every generation collapsed onto
+    one program. Averaging per-generation ratios (rather than one global distinct-count) keeps the
+    metric comparable across runs with different population sizes and generation counts.
+
+    Distinctness here uses `TRIM(source_code, <whitespace chars>)` (SQL, two-argument form) as the
+    exact-match, whitespace-normalized notion of "distinct" -- the same idea as
+    `evolution/loop.py::_hash_source`'s `source_code.strip()`. Deliberately NOT the one-argument
+    `TRIM(source_code)`: SQLite's default only strips literal ASCII space (0x20), not tabs/
+    newlines, so an LLM response's trailing `\n` (routine -- fenced code blocks almost always end
+    with one) would NOT be normalized away and two otherwise-identical sources would wrongly count
+    as distinct. `_TRIM_WHITESPACE_CHARS` covers the same character class Python's `str.strip()`
+    treats as ASCII whitespace. No AST-level canonicalization here either, consistent with
+    `_hash_source`'s own documented choice not to build one. `llm_invalid_output`/budget-stopped
+    candidates (`source_code IS NULL`) are excluded -- there's no source to compare. A generation
+    with zero candidates carrying source is excluded from the mean entirely (not counted as a 0),
+    since it has nothing to measure. None if this run has no generation with any source-bearing
+    candidate at all."""
+    rows = conn.execute(
+        "SELECT generation, COUNT(*) AS n, "
+        "       COUNT(DISTINCT TRIM(source_code, ?)) AS n_distinct "
+        "FROM candidates WHERE run_id = ? AND source_code IS NOT NULL GROUP BY generation",
+        (_TRIM_WHITESPACE_CHARS, run_id),
+    ).fetchall()
+    ratios = [float(r["n_distinct"]) / float(r["n"]) for r in rows if r["n"]]
+    if not ratios:
+        return None
+    return float(np.mean(np.array(ratios, dtype=float)))
+
+
+def intra_generation_signature_distinctness(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """Signature-based sibling to `intra_generation_source_distinctness`: same per-generation-
+    ratio-averaged shape, but over behavioral signatures (`candidate_metrics.signature`, written
+    by `store.update_stage3_fitness` for every stage3-scored candidate -- see loop.py) rather than
+    raw source text. Restricted to stage3-scored candidates (the only ones with a signature at
+    all), so this measures a stricter, later-stage notion of diversity than the source metric
+    (which counts every candidate that produced parseable code, whether or not it ever reached
+    stage3).
+
+    Two siblings with DIFFERENT source that happen to behave identically share one signature here
+    but count as distinct in the source metric -- deterministic evaluation means the reverse can
+    never happen (identical source always produces the identical signature), so for the same
+    generation, signature-distinctness can never exceed source-distinctness; the gap between the
+    two is exactly "different code, indistinguishable measured behavior." None if this run has no
+    stage3-scored candidate at all."""
+    rows = conn.execute(
+        "SELECT c.generation AS generation, COUNT(*) AS n, "
+        "       COUNT(DISTINCT m.signature) AS n_distinct "
+        "FROM candidates c "
+        "JOIN candidate_metrics m ON m.candidate_id = c.id AND m.stage = 'stage3' "
+        "WHERE c.run_id = ? AND m.signature IS NOT NULL "
+        "GROUP BY c.generation",
+        (run_id,),
+    ).fetchall()
+    ratios = [float(r["n_distinct"]) / float(r["n"]) for r in rows if r["n"]]
+    if not ratios:
+        return None
+    return float(np.mean(np.array(ratios, dtype=float)))
 
 
 def stage3_reach_rate(conn: sqlite3.Connection, run_id: str) -> float | None:

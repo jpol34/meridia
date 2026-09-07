@@ -420,6 +420,17 @@ _MIGRATIONS = [
     # stage3-passing candidates" (the Phase 1 primary metric) a one-line SQL query instead of a
     # rows re-parse. NULL for every candidate scored before this column existed.
     "ALTER TABLE candidate_metrics ADD COLUMN pauc REAL",
+    # Phase 2.1/2.2 (docs/ROADMAP.md; llm/directions.py, archive.py::Archive.digest_sample):
+    # per-(generation, slot) audit trail for the two new Phase 2 determinism-contract choices,
+    # alongside parent_candidate_id/inspiration_candidate_id/temperature/rng_key above. `direction`
+    # is the resolved instruction text (llm/directions.py::direction_for's return value) shown to
+    # this slot; NULL when direction_assignment_enabled is off (unchanged behavior).
+    # `digest_sample_ids` is a JSON list of the archive candidate_ids (None entries -- the
+    # baseline -- are stored as JSON null) actually rendered in this slot's digest; NULL when
+    # digest_sample_k is off (the full sampleable() digest was shown, same as every prior run).
+    # Both NULL for every parent_samples row inserted before this migration.
+    "ALTER TABLE parent_samples ADD COLUMN direction TEXT",
+    "ALTER TABLE parent_samples ADD COLUMN digest_sample_ids TEXT",
     # Phase 2.4 (B4b): optimizer's-curse re-evaluation. A promoted champion's stored `fitness` is
     # the MAX of several noisy per-seed estimates -- biased upward by construction
     # (regression-to-the-mean applies to any max-of-noisy-samples selection). These columns hold
@@ -1414,12 +1425,23 @@ class EvolutionStore:
         inspiration_candidate_id: int | None,
         temperature: float,
         rng_key: str,
+        direction: str | None = None,
+        digest_sample_ids: list[int | None] | None = None,
     ) -> None:
+        """`direction`/`digest_sample_ids` (Phase 2.1/2.2): keyword-only-by-convention, both
+        default None so every pre-Phase-2 call site (and every test constructing a parent sample
+        without them) is unaffected. `digest_sample_ids` is JSON-encoded like
+        `insert_candidate`'s `inspiration_ids` -- `json.dumps(None-inclusive list)` rather than the
+        `if x else None` short-circuit used elsewhere in this file, because an empty OR
+        all-baseline (`[None]`) digest sample is a meaningful "digest_sample_k=0 rendered nothing"
+        or "only the baseline was shown" result, not the same as "no sampling happened" (which is
+        `digest_sample_ids=None` itself, the parameter default)."""
         with self._lock:
             self._conn.execute(
                 "INSERT INTO parent_samples "
-                "(run_id, generation, slot, parent_candidate_id, inspiration_candidate_id, temperature, rng_key, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(run_id, generation, slot, parent_candidate_id, inspiration_candidate_id, "
+                " temperature, rng_key, direction, digest_sample_ids, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     generation,
@@ -1428,6 +1450,8 @@ class EvolutionStore:
                     inspiration_candidate_id,
                     temperature,
                     rng_key,
+                    direction,
+                    json.dumps(digest_sample_ids) if digest_sample_ids is not None else None,
                     datetime.now().isoformat(),
                 ),
             )
