@@ -14,6 +14,19 @@ does live (the row's own `seed` column IS the injection seed used for that work 
 funnel.py's `_run_stage`), so this re-downloads/re-cleans each affected star's light curve (cached
 locally per tic_id/sector within one run of this script to avoid redundant I/O across rows).
 
+CAUTION -- injection/sampling.py::INJECTION_SCHEME_VERSION: `sample_base_params`'s period draw is
+still the first RNG call for a given (tic_id, seed) and this script only reads `period_days` off
+the result, so this backfill remains correct across a scheme-version bump IF AND ONLY IF the
+sampler's accept/reject (resample) behavior for a given period draw hasn't changed in a way that
+shifts which attempt's period ultimately gets accepted -- e.g. the v1 -> v2 (2026-09) change added
+new rejection conditions (duration bounds now also checked against the eccentricity-dependent
+duration, using both extreme benchmark rp_rs cases rather than one), so re-running this script
+against orphaned rows created under the OLD sampler with the NEW module installed can silently
+compute a DIFFERENT period than what was actually injected for that historical row. Do not run
+this script against pre-scheme-v2 orphaned rows with post-scheme-v2 code installed; if that's ever
+needed, pin/vendor the sampler logic that was live when those rows were created rather than trusting
+whatever `injection/sampling.py` currently contains.
+
 `recovered_period_days` is deliberately left NULL by this backfill -- it's the actual detector
 output from the ORIGINAL sandboxed run, which is genuinely unrecoverable after the fact (nothing
 else about it is deterministic/reconstructible), and it has no downstream consumer beyond display

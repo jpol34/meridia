@@ -43,8 +43,17 @@ def build_transit_scene(
     The flux overlay uses the same windowed range so the playhead stays in sync
     with the 3D animation -- both are driven by a single time-to-seconds mapping.
 
-    Orbit geometry (circular approximation -- ecc/w_deg not modeled): the star sits at
-    the origin with the camera looking down the z axis. Planet position at time `t` is
+    Orbit geometry (circular approximation -- ecc/w_deg NOT modeled, unlike the actual injected
+    geometry as of injection/sampling.py's scheme v2, which samples real per-star eccentricity/
+    argument of periapsis): the star sits at the origin with the camera looking down the z axis.
+    A genuinely eccentric orbit has time-varying orbital radius/angular speed (solving Kepler's
+    equation), which this scene builder does not do -- for an eccentric injection, this renders a
+    circular orbit with the same period/inclination/a_rs, which is visually close but not exact
+    for the (capped at e<=0.4) eccentricities this project now injects. Acceptable for this
+    viewer's stated purpose (a legibility-first PoC animation, already trading real rp_rs/a_rs
+    scale for visibility -- see the class docstring above), not fixed here; a real fix needs an
+    eccentric Kepler-equation solver, which is out of scope for a correctness-fixes pass. Planet
+    position at time `t` is
         theta = 2*pi*(t - t0_btjd) / period_days
         x = a * sin(theta)                              # along-orbit, sky-plane
         y = -a * cos(theta) * cos(inclination_rad)       # vertical miss offset

@@ -50,6 +50,7 @@ from meridia.evolution.statistics import (
     paired_bootstrap_delta,
 )
 from meridia.evolution.store import EvolutionStore
+from meridia.injection.sampling import INJECTION_SCHEME_VERSION
 from meridia.llm.prompts import (
     _REPAIR_SUFFIX,
     SYSTEM_PROMPT,
@@ -166,15 +167,21 @@ def _hash_manifest(manifest: DatasetManifest) -> str:
 
 def _hash_funnel_config(funnel_config: FunnelConfig) -> str:
     """Content fingerprint of the funnel config PLUS the baseline BLSDetector's own constructor
-    defaults, used alongside _hash_manifest to scope baseline-cache and champion-resume lookups.
-    Must include stage3_injection_seeds in particular -- it determines how many/which seeded
-    VALIDATION baseline runs get computed (see run_evolution's stage3_seeds derivation) -- but
-    hashing the whole config is simpler and no less correct than cherry-picking fields, and stays
-    correct if a future field is added that also affects baseline computation. BLSDetector's
-    params (min/max_period_days, n_periods, duration_days, n_top_candidates) aren't part of
-    FunnelConfig but DO affect run_baseline_benchmark's output -- they're currently hardcoded (not
+    defaults PLUS the injection sampler's own scheme version, used alongside _hash_manifest to
+    scope baseline-cache/reference-cache/archive-scope/champion-resume lookups. Must include
+    stage3_injection_seeds in particular -- it determines how many/which seeded VALIDATION
+    baseline runs get computed (see run_evolution's stage3_seeds derivation) -- but hashing the
+    whole config is simpler and no less correct than cherry-picking fields, and stays correct if
+    a future field is added that also affects baseline computation. BLSDetector's params (min/
+    max_period_days, n_periods, duration_days, n_top_candidates) aren't part of FunnelConfig but
+    DO affect run_baseline_benchmark's output -- they're currently hardcoded (not
     user-configurable), so this is latent today, but a future BLS-tuning change reused against an
-    old evolve.db should bust the cache rather than silently serve a stale baseline."""
+    old evolve.db should bust the cache rather than silently serve a stale baseline.
+    INJECTION_SCHEME_VERSION (injection/sampling.py) is included for the same reason: it isn't
+    part of FunnelConfig either, but a change to the injection distribution itself (impact
+    parameter range, eccentricity/limb-darkening priors, ...) makes every cached baseline/
+    reference row, archive scope, and resumable champion computed under the old distribution
+    non-comparable to freshly sampled ones -- this must bust the cache, not silently mix them."""
     detector = BLSDetector()
     detector_payload = repr(
         (
@@ -183,6 +190,7 @@ def _hash_funnel_config(funnel_config: FunnelConfig) -> str:
             detector.n_periods,
             tuple(detector.duration_days),
             detector.n_top_candidates,
+            INJECTION_SCHEME_VERSION,
         )
     )
     payload = funnel_config.model_dump_json() + detector_payload
