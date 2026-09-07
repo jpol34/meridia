@@ -2753,6 +2753,189 @@ def test_program_block_for_omits_pauc_line_when_flag_off():
     assert "Score-contrast pAUC" not in block
 
 
+# --- Phase 1.1: concrete_misses wiring in _program_block_for -----------------------------------
+
+
+def _miss_rows_for(tau_target: float = 10.0) -> list[dict]:
+    """Rows shaped to produce a mix of miss kinds against q=0.5 (single control -> tau ==
+    tau_target under 'higher' interpolation)."""
+    return [
+        {
+            "tic_id": "T1",
+            "seed": 1,
+            "case": "weak",
+            "injected_rp_rs": 0.05,
+            "true_period_days": 5.0,
+            "recovered_period_days": 5.0,
+            "status": "not_recovered",
+            "top_score": 15.0,
+        },
+        {
+            "tic_id": "C1",
+            "seed": 1,
+            "case": "control",
+            "status": None,
+            "top_score": tau_target,
+        },
+    ]
+
+
+def test_program_block_for_parent_shows_concrete_misses_when_flag_on():
+    from meridia.evolution.archive import ArchiveEntry
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+    )
+    from meridia.llm.prompt_config import PromptingConfig
+
+    ctx = loop_module._GenerationPromptContext(
+        digest="",
+        best_entry=entry,
+        budget_summary="$0 spent; 0 calls",
+        prompting=PromptingConfig(concrete_misses_limit=5),
+        selection_q=0.5,
+        stage3_rows_by_candidate={5: _miss_rows_for()},
+    )
+    block = loop_module._program_block_for(entry, "PARENT program", ctx, [], is_parent=True)
+    assert "Specific cases this program misses" in block
+
+
+def test_program_block_for_inspiration_never_shows_concrete_misses():
+    """Show-once rule (docs/phase1_plan_draft.md D8): even with rows available and the flag on,
+    an inspiration block (is_parent=False) must never render the miss table."""
+    from meridia.evolution.archive import ArchiveEntry
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+    )
+    from meridia.llm.prompt_config import PromptingConfig
+
+    ctx = loop_module._GenerationPromptContext(
+        digest="",
+        best_entry=entry,
+        budget_summary="$0 spent; 0 calls",
+        prompting=PromptingConfig(concrete_misses_limit=5),
+        selection_q=0.5,
+        stage3_rows_by_candidate={5: _miss_rows_for()},
+    )
+    block = loop_module._program_block_for(entry, "Inspiration program", ctx, [], is_parent=False)
+    assert "Specific cases this program misses" not in block
+
+
+def test_program_block_for_parent_with_no_stored_rows_degrades_to_no_section():
+    from meridia.evolution.archive import ArchiveEntry
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+    )
+    from meridia.llm.prompt_config import PromptingConfig
+
+    ctx = loop_module._GenerationPromptContext(
+        digest="",
+        best_entry=entry,
+        budget_summary="$0 spent; 0 calls",
+        prompting=PromptingConfig(concrete_misses_limit=5),
+        selection_q=0.5,
+        stage3_rows_by_candidate={},  # nothing stored for candidate_id 5 -- e.g. a legacy row
+    )
+    block = loop_module._program_block_for(entry, "PARENT program", ctx, [], is_parent=True)
+    assert "Specific cases this program misses" not in block
+
+
+def test_program_block_for_baseline_parent_renders_misses_from_baseline_rows():
+    """The baseline cluster's candidate_id is None -- its rows live under key None in
+    stage3_rows_by_candidate (baseline_val_rows, per run_evolution)."""
+    from meridia.evolution.archive import ArchiveEntry
+
+    baseline_entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=None,
+        fitness=0.3,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis=None,
+        source_code=None,
+    )
+    from meridia.llm.prompt_config import PromptingConfig
+
+    ctx = loop_module._GenerationPromptContext(
+        digest="",
+        best_entry=baseline_entry,
+        budget_summary="$0 spent; 0 calls",
+        prompting=PromptingConfig(concrete_misses_limit=5),
+        selection_q=0.5,
+        stage3_rows_by_candidate={None: _miss_rows_for()},
+    )
+    block = loop_module._program_block_for(
+        baseline_entry, "PARENT program", ctx, [], is_parent=True
+    )
+    assert "Specific cases this program misses" in block
+
+
+def test_program_block_for_concrete_misses_limit_zero_disables_even_with_rows():
+    from meridia.evolution.archive import ArchiveEntry
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+    )
+    from meridia.llm.prompt_config import PromptingConfig
+
+    ctx = loop_module._GenerationPromptContext(
+        digest="",
+        best_entry=entry,
+        budget_summary="$0 spent; 0 calls",
+        prompting=PromptingConfig(concrete_misses_limit=0),
+        selection_q=0.5,
+        stage3_rows_by_candidate={5: _miss_rows_for()},
+    )
+    block = loop_module._program_block_for(entry, "PARENT program", ctx, [], is_parent=True)
+    assert "Specific cases this program misses" not in block
+
+
 # --- Phase 1 PR-1: _GenerationPromptContext / PromptingConfig plumbing ------------------------
 
 
@@ -3094,6 +3277,96 @@ def test_show_pauc_and_tau_flag_off_matches_pre_phase1_2_prompt_content(monkeypa
         assert "F(q) -- thresholded weak/moderate recall at own tau_q" in text
 
     assert any("pAUC=" in text or "Score-contrast pAUC" in text for text in flag_on)
+
+
+def test_concrete_misses_limit_zero_default_produces_byte_identical_prompt_content(
+    monkeypatch, tmp_path
+):
+    """`PromptingConfig.concrete_misses_limit` defaults to 0 (off) -- populating
+    `ctx.stage3_rows_by_candidate` per generation (this PR's plumbing) must not itself perturb
+    prompt content when the limit is 0: no 'Specific cases this program misses' text anywhere,
+    and the persisted prompt sequence must be byte-identical to a run with no prompting_config at
+    all (matching pre-this-PR behavior for the same fixture)."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, max_concurrent_candidates=1
+    )
+
+    def _run_once(cache_dir: Path, prompting=None) -> list[str]:
+        s = EvolutionStore(cache_dir / "evolve.db")
+        s.init_schema()
+        run_evolution(
+            generations=2,
+            population=2,
+            manifest=manifest,
+            cache_dir=cache_dir,
+            seed=7,
+            llm_provider=FakeLLMProvider(),
+            store=s,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            prompting_config=prompting,
+        )
+        rows = s._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id ASC").fetchall()
+        s.close()
+        return [r["prompt_text"] for r in rows]
+
+    from meridia.llm.prompt_config import PromptingConfig
+
+    no_config = _run_once(tmp_path / "no_config")
+    explicit_off = _run_once(tmp_path / "explicit_off", PromptingConfig(concrete_misses_limit=0))
+    assert no_config  # sanity
+    assert no_config == explicit_off
+    for text in no_config:
+        assert "Specific cases this program misses" not in text
+
+
+def test_concrete_misses_appear_only_under_parent_heading_across_a_live_run(
+    monkeypatch, store, tmp_path
+):
+    """End-to-end: with concrete_misses_limit > 0, a live two-generation run must surface the
+    miss table somewhere in a PARENT program block, and never under an Inspiration program
+    heading in the same persisted prompt."""
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, max_concurrent_candidates=1
+    )
+
+    run_evolution(
+        generations=2,
+        population=2,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=7,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        prompting_config=PromptingConfig(concrete_misses_limit=5),
+    )
+
+    rows = store._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id ASC").fetchall()
+    texts = [r["prompt_text"] for r in rows]
+    assert any("Specific cases this program misses" in t for t in texts)
+
+    for text in texts:
+        if "### Inspiration program" not in text:
+            continue
+        inspiration_section = text.split("### Inspiration program", 1)[1]
+        # The inspiration section runs until the next '### ' heading (PARENT program) or the
+        # end of the message -- the miss table must not appear anywhere inside it.
+        inspiration_section = inspiration_section.split("### PARENT program")[0]
+        assert "Specific cases this program misses" not in inspiration_section
 
 
 def test_budget_summary_is_computed_once_pre_fan_out(monkeypatch, store, tmp_path):

@@ -36,7 +36,12 @@ from meridia.evolution.context import (
     recall_delta_vs_baseline,
 )
 from meridia.evolution.failure_artifacts import FailureArtifact, artifacts_from_rows
-from meridia.evolution.fitness import item_universe_from_rows, partial_auc, unique_failures
+from meridia.evolution.fitness import (
+    concrete_misses,
+    item_universe_from_rows,
+    partial_auc,
+    unique_failures,
+)
 from meridia.evolution.funnel import (
     CandidateFunnelResult,
     EvaluationEvent,
@@ -355,10 +360,12 @@ def _program_block_for(
     -- its 'source' is the standing description of the BLS baseline, same as the old
     champion-summary behavior.
 
-    `is_parent` (Phase 1.3, D8 show-once rule): failure artifacts (recent rejected siblings of
-    THIS entry) are only rendered for the parent block, never the inspiration block -- an
-    inspiration is shown for its own code/fitness, not as a mutation target the failures speak
-    to."""
+    `is_parent` (Phase 1.1/1.3, docs/phase1_plan_draft.md D8 "show-once" rule): concrete misses
+    (Phase 1.1) and failure artifacts (Phase 1.3, recent rejected siblings of THIS entry) are only
+    ever computed/rendered for the PARENT block, never the inspiration block -- an inspiration is
+    shown for its own code/fitness, not as a mutation target either feature speaks to, and
+    rendering them twice would double-bill the token cost for the same information. Defaults to
+    False so existing/test call sites that predate this param see no behavior change."""
     best = ctx.best_entry
     failures = None
     if entry.signature != best.signature:
@@ -371,6 +378,14 @@ def _program_block_for(
     if entry.recall_easy is not None:
         recall_by_case_view["easy"] = {"recall": entry.recall_easy}
     show_pauc = ctx.prompting.show_pauc_and_tau
+    misses = None
+    if is_parent and ctx.prompting.concrete_misses_limit > 0:
+        rows = ctx.stage3_rows_by_candidate.get(entry.candidate_id)
+        if rows:
+            misses = (
+                concrete_misses(rows, q=ctx.selection_q, limit=ctx.prompting.concrete_misses_limit)
+                or None
+            )
     failure_artifacts = (
         ctx.failure_artifacts_by_parent.get(entry.candidate_id) if is_parent else None
     )
@@ -385,6 +400,7 @@ def _program_block_for(
         pauc=entry.pauc if show_pauc else None,
         tau=entry.threshold if show_pauc else None,
         q=ctx.selection_q if show_pauc else None,
+        concrete_misses=misses,
         failure_artifacts=failure_artifacts,
     )
 
@@ -444,7 +460,7 @@ def _evaluate_one_candidate(
     complete -- archive insertion and promotion never happen here."""
     parent_block = _program_block_for(parent, "PARENT program", ctx, universe, is_parent=True)
     inspiration_block = (
-        _program_block_for(inspiration, "Inspiration program", ctx, universe)
+        _program_block_for(inspiration, "Inspiration program", ctx, universe, is_parent=False)
         if inspiration is not None and inspiration.signature != parent.signature
         else None
     )
@@ -1557,15 +1573,6 @@ def _run_evolution_locked(
                 bucket = failure_artifacts_by_parent.setdefault(artifact.parent_id, [])
                 if len(bucket) < prompting.failure_artifacts_per_parent:
                     bucket.append(artifact)
-        gen_ctx = _GenerationPromptContext(
-            digest=digest,
-            best_entry=best_entry,
-            budget_summary=_budget_summary(store, run_id, gen, budgets),
-            prompting=prompting,
-            selection_q=selection.q,
-            system_prompt=system_prompt,
-            failure_artifacts_by_parent=failure_artifacts_by_parent,
-        )
         slot_draws = []
         for offset in range(n_new_needed):
             slot = next_slot + offset
@@ -1581,6 +1588,42 @@ def _run_evolution_locked(
                 temperature,
                 rng_key,
             )
+
+        # Phase 1.1: fetch stage3 rows ONLY for the candidate ids actually being shown to a slot
+        # this generation (parents -- misses only ever render in the parent block, but inspiration
+        # ids are harmless/cheap to include too since they come from the same batch query) --
+        # never all 32 sampleable archive entries. Key None (the baseline) is never looked up via
+        # the store; it's `baseline_val_rows`, already held in memory since gen 0.
+        needed_candidate_ids = sorted(
+            {
+                entry.candidate_id
+                for _, parent, inspiration, _ in slot_draws
+                for entry in (parent, inspiration)
+                if entry is not None and entry.candidate_id is not None
+            }
+        )
+        stage3_rows_by_candidate: dict[int | None, list[dict]] = (
+            store.get_stage3_raw_rows_for_candidate_ids(needed_candidate_ids)
+            if needed_candidate_ids
+            else {}
+        )
+        if any(
+            entry is not None and entry.candidate_id is None
+            for _, parent, inspiration, _ in slot_draws
+            for entry in (parent, inspiration)
+        ):
+            stage3_rows_by_candidate[None] = baseline_val_rows
+
+        gen_ctx = _GenerationPromptContext(
+            digest=digest,
+            best_entry=best_entry,
+            budget_summary=_budget_summary(store, run_id, gen, budgets),
+            prompting=prompting,
+            selection_q=selection.q,
+            system_prompt=system_prompt,
+            stage3_rows_by_candidate=stage3_rows_by_candidate,
+            failure_artifacts_by_parent=failure_artifacts_by_parent,
+        )
 
         with ThreadPoolExecutor(max_workers=max(1, budgets.max_concurrent_candidates)) as executor:
             # Orphans first (by id, i.e. oldest crashed attempt first -- see

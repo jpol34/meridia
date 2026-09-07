@@ -14,7 +14,10 @@ import pytest
 
 from meridia.evaluation.baseline_benchmark import recall_by_case
 from meridia.evolution.fitness import (
+    ConcreteMiss,
     behavioral_signature,
+    classify_miss,
+    concrete_misses,
     control_score_summary,
     fitness,
     hamming_distance,
@@ -337,3 +340,190 @@ def test_control_score_summary_no_no_candidate_rows():
     assert summary["n"] == 2
     assert summary["n_no_candidate"] == 0
     assert summary["median"] == pytest.approx(6.0)
+
+
+# --- Phase 1.1: classify_miss / concrete_misses -------------------------------------------------
+
+_TAU = 10.0
+
+
+def _miss_row(**overrides) -> dict:
+    row = {
+        "tic_id": "TIC1",
+        "seed": 1,
+        "case": "weak",
+        "injected_rp_rs": 0.05,
+        "true_period_days": 5.0,
+        "recovered_period_days": None,
+        "status": "not_recovered",
+        "top_score": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_classify_miss_crashed_marker_wins_regardless_of_score():
+    row = _miss_row(crashed=True, status="not_recovered", top_score=None)
+    assert classify_miss(row, _TAU) == "crashed"
+
+
+def test_classify_miss_no_candidate_when_no_crashed_marker_and_no_score():
+    row = _miss_row(status="not_recovered", top_score=None)
+    assert classify_miss(row, _TAU) == "no_candidate"
+
+
+def test_classify_miss_legacy_row_without_crashed_key_is_no_candidate():
+    """Back-compat: rows persisted before this PR never carry a 'crashed' key at all -- must not
+    be mistaken for a crash."""
+    row = {
+        "tic_id": "TIC1",
+        "seed": 1,
+        "case": "weak",
+        "injected_rp_rs": 0.05,
+        "true_period_days": 5.0,
+        "recovered_period_days": None,
+        "status": "not_recovered",
+        "top_score": None,
+    }
+    assert "crashed" not in row
+    assert classify_miss(row, _TAU) == "no_candidate"
+
+
+def test_classify_miss_below_own_threshold():
+    row = _miss_row(status="exact", top_score=5.0, recovered_period_days=5.0)
+    assert classify_miss(row, _TAU) == "below_own_threshold"
+
+
+def test_classify_miss_below_own_threshold_for_harmonic_status_too():
+    row = _miss_row(status="harmonic", top_score=5.0, recovered_period_days=10.0)
+    assert classify_miss(row, _TAU) == "below_own_threshold"
+
+
+def test_classify_miss_wrong_period():
+    row = _miss_row(status="not_recovered", top_score=15.0, recovered_period_days=0.83)
+    assert classify_miss(row, _TAU) == "wrong_period"
+
+
+def test_classify_miss_harmonic_ratio_row_is_wrong_period_not_a_separate_alias_kind():
+    """docs/phase1_plan_review.md section C: harmonic_alias was dropped as a distinct MissKind --
+    a recovered_period_days at 1.5x/2x true_period_days that classify_recovery did NOT accept as
+    a harmonic still classifies as plain wrong_period (the ratio is visible via
+    ConcreteMiss.period_ratio, not via a separate kind)."""
+    row = _miss_row(
+        status="not_recovered", top_score=15.0, true_period_days=5.0, recovered_period_days=7.5
+    )  # 1.5x
+    assert classify_miss(row, _TAU) == "wrong_period"
+    row2x = _miss_row(
+        status="not_recovered", top_score=15.0, true_period_days=5.0, recovered_period_days=10.0
+    )  # 2x
+    assert classify_miss(row2x, _TAU) == "wrong_period"
+
+
+def test_classify_miss_none_when_genuinely_recovered_above_threshold():
+    row = _miss_row(status="exact", top_score=15.0, recovered_period_days=5.0)
+    assert classify_miss(row, _TAU) is None
+
+
+def test_concrete_misses_stratifies_round_robin_most_actionable_first():
+    rows = [
+        _miss_row(tic_id="T-below", status="exact", top_score=5.0, recovered_period_days=5.0),
+        _miss_row(
+            tic_id="T-wrong", status="not_recovered", top_score=15.0, recovered_period_days=0.5
+        ),
+        _miss_row(tic_id="T-nocand", status="not_recovered", top_score=None),
+        _miss_row(tic_id="T-crash", status="not_recovered", top_score=None, crashed=True),
+        {"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": 10.0},
+    ]
+    misses = concrete_misses(rows, q=0.5, limit=4)
+    kinds = [m.kind for m in misses]
+    assert kinds == ["below_own_threshold", "wrong_period", "no_candidate", "crashed"]
+
+
+def test_concrete_misses_orders_ascending_nominal_depth_within_kind():
+    rows = [
+        _miss_row(
+            tic_id="T-deep",
+            seed=1,
+            injected_rp_rs=0.1,
+            status="exact",
+            top_score=1.0,
+            recovered_period_days=5.0,
+        ),
+        _miss_row(
+            tic_id="T-shallow",
+            seed=1,
+            injected_rp_rs=0.02,
+            status="exact",
+            top_score=1.0,
+            recovered_period_days=5.0,
+        ),
+        {"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": 10.0},
+    ]
+    misses = concrete_misses(rows, q=0.5, limit=8)
+    assert [m.tic_id for m in misses] == ["T-shallow", "T-deep"]
+    assert misses[0].nominal_depth_ppm < misses[1].nominal_depth_ppm
+
+
+def test_concrete_misses_respects_limit():
+    rows = [
+        _miss_row(tic_id=f"T{i}", seed=i, status="not_recovered", top_score=None) for i in range(5)
+    ] + [{"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": 10.0}]
+    misses = concrete_misses(rows, q=0.5, limit=2)
+    assert len(misses) == 2
+
+
+def test_concrete_misses_deterministic_under_shuffled_input():
+    import random
+
+    rows = [
+        _miss_row(tic_id="T-below", status="exact", top_score=5.0, recovered_period_days=5.0),
+        _miss_row(
+            tic_id="T-wrong", status="not_recovered", top_score=15.0, recovered_period_days=0.5
+        ),
+        _miss_row(tic_id="T-nocand", status="not_recovered", top_score=None),
+        _miss_row(tic_id="T-crash", status="not_recovered", top_score=None, crashed=True),
+        {"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": 10.0},
+    ]
+    baseline = concrete_misses(rows, q=0.5, limit=8)
+    shuffled = list(rows)
+    random.Random(42).shuffle(shuffled)
+    assert concrete_misses(shuffled, q=0.5, limit=8) == baseline
+
+
+def test_concrete_misses_excludes_control_rows():
+    rows = [
+        {"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": None},
+        {"tic_id": "C2", "seed": 2, "case": "control", "status": None, "top_score": 50.0},
+    ]
+    assert concrete_misses(rows, q=0.5, limit=8) == []
+
+
+def test_concrete_misses_empty_when_tau_undefined_no_control_rows():
+    rows = [_miss_row(status="not_recovered", top_score=None)]
+    assert concrete_misses(rows, q=0.5, limit=8) == []
+
+
+def test_concrete_misses_limit_zero_disables():
+    rows = [
+        _miss_row(status="not_recovered", top_score=None),
+        {"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": 1.0},
+    ]
+    assert concrete_misses(rows, q=0.5, limit=0) == []
+
+
+def test_concrete_misses_empty_rows_or_none():
+    assert concrete_misses([], q=0.5, limit=8) == []
+    assert concrete_misses(None, q=0.5, limit=8) == []
+
+
+def test_concrete_miss_period_ratio_visible_for_wrong_period():
+    rows = [
+        _miss_row(
+            status="not_recovered", top_score=15.0, true_period_days=5.0, recovered_period_days=7.5
+        ),
+        {"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": 1.0},
+    ]
+    misses = concrete_misses(rows, q=0.5, limit=8)
+    assert len(misses) == 1
+    assert isinstance(misses[0], ConcreteMiss)
+    assert misses[0].period_ratio == pytest.approx(1.5)

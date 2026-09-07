@@ -511,6 +511,11 @@ def _run_stage(
                             "recovered_period_days": None,
                             "status": RecoveryStatus.NOT_RECOVERED.value,
                             "top_score": None,
+                            # Phase 1.1 (evolution/fitness.py::classify_miss): marks this row as an
+                            # in-worker crash, not a "no candidate returned" outcome. Non-crash rows
+                            # omit the key entirely (row.get("crashed", False) everywhere it's read)
+                            # to keep persisted JSON size flat.
+                            "crashed": True,
                         }
                     )
                 continue
@@ -636,6 +641,8 @@ def _run_stage(
                         "recovered_period_days": None,
                         "status": RecoveryStatus.NOT_RECOVERED.value,
                         "top_score": None,
+                        # Phase 1.1: see the resume-path append above for the marker's rationale.
+                        "crashed": True,
                     }
                 )
         else:

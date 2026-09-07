@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from meridia.evolution.fitness import ConcreteMiss
 
 from meridia.evolution.failure_artifacts import FailureArtifact, render_failure_artifacts
 
@@ -211,6 +215,7 @@ def build_program_block(
     tau: float | None = None,
     q: float | None = None,
     control_score_summary: dict | None = None,
+    concrete_misses: list[ConcreteMiss] | None = None,
     failure_artifacts: list[FailureArtifact] | None = None,
 ) -> str:
     """One archive program as prompt context: its idea, its thresholded per-case performance,
@@ -234,6 +239,16 @@ def build_program_block(
     EXCLUDING the -inf no-candidate sentinel from median/p90/max and counting it separately as
     `n_no_candidate`; this function only renders what it's given) adds an optional second line,
     rendered only alongside the pauc/tau line (never on its own).
+
+    Phase 1.1 (docs/phase1_plan_draft.md section 1.1): `concrete_misses`
+    (evolution/fitness.py::concrete_misses/ConcreteMiss) is a list of specific stage3 rows this
+    program missed -- one line each, under a header naming this program's own tau_q. `None`/`[]`
+    (the default) renders nothing, for back-compat with every existing caller/test. Caller
+    contract (loop.py::_program_block_for, "show-once" rule, docs/phase1_plan_draft.md D8): only
+    ever pass this for the PARENT block, never the inspiration block, so the miss table isn't
+    double-billed in token cost. Depths are rendered as "nominal depth" -- see
+    `ConcreteMiss.nominal_depth_ppm`'s docstring for why "depth" alone would be misleading for a
+    grazing-transit injection.
 
     Phase 1.3 (docs/phase1_plan_draft.md section 1.3): `failure_artifacts` (a list of
     `evolution/failure_artifacts.py::FailureArtifact`) renders a "recent failed attempts" block
@@ -285,6 +300,42 @@ def build_program_block(
     if unique_failures:
         items = "; ".join(f"TIC {tic} / {case} (seed {sd})" for tic, sd, case in unique_failures)
         lines.append(f"Items the best archive program recovers that this one misses: {items}")
+    if concrete_misses:
+        tau_text = f"{concrete_misses[0].tau:.2f}" if concrete_misses[0].tau is not None else "?"
+        lines.append(
+            f"Specific cases this program misses (its own threshold tau_q={tau_text}; "
+            "depth = nominal (Rp/Rs)^2 depth, not the true geometric depth -- grazing "
+            "injections can be shallower than this):"
+        )
+        for miss in concrete_misses:
+            depth_text = (
+                f"{miss.nominal_depth_ppm:.0f} ppm" if miss.nominal_depth_ppm is not None else "?"
+            )
+            period_text = f"{miss.true_period_days:.2f} d" if miss.true_period_days else "? d"
+            case_text = f"TIC {miss.tic_id} {miss.case} seed {miss.seed}"
+            if miss.kind == "below_own_threshold":
+                lines.append(
+                    f"- {case_text}: FOUND-BUT-BELOW-THRESHOLD -- score {miss.top_score:.1f} < "
+                    f"tau {tau_text} (nominal depth {depth_text}, P={period_text})"
+                )
+            elif miss.kind == "wrong_period":
+                ratio_text = f"{miss.period_ratio:.2f}" if miss.period_ratio is not None else "?"
+                recovered_text = (
+                    f"{miss.recovered_period_days:.2f} d"
+                    if miss.recovered_period_days is not None
+                    else "? d"
+                )
+                lines.append(
+                    f"- {case_text}: WRONG PERIOD -- recovered {recovered_text} vs true "
+                    f"{period_text} (ratio {ratio_text}), nominal depth {depth_text}"
+                )
+            elif miss.kind == "no_candidate":
+                lines.append(
+                    f"- {case_text}: NO CANDIDATE returned, nominal depth {depth_text}, "
+                    f"P={period_text}"
+                )
+            else:  # "crashed"
+                lines.append(f"- {case_text}: CRASHED in the sandbox, nominal depth {depth_text}")
     failure_artifacts_block = render_failure_artifacts(failure_artifacts)
     if failure_artifacts_block:
         lines.append(failure_artifacts_block)

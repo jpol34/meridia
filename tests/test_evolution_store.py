@@ -1047,3 +1047,59 @@ def test_insert_evaluation_event_recovers_from_a_wedged_connection(tmp_path):
         assert count == 1, "the write should have landed against the fresh connection"
     finally:
         store.close()
+
+
+# --- Phase 1.1: get_stage3_raw_rows_for_candidate_ids --------------------------------------------
+
+
+def _insert_stage3_candidate(store: EvolutionStore, rows: list[dict]) -> int:
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_metrics(
+        candidate_id, "stage3", {"case": "weak"}, 0.5, 8.0, 8, stage3_raw_rows=rows
+    )
+    return candidate_id
+
+
+def test_get_stage3_raw_rows_for_candidate_ids_scopes_to_requested_ids(store):
+    rows_a = [{"tic_id": "T1", "seed": 1, "case": "weak", "status": "exact", "top_score": 9.0}]
+    rows_b = [{"tic_id": "T2", "seed": 2, "case": "weak", "status": "exact", "top_score": 8.0}]
+    cid_a = _insert_stage3_candidate(store, rows_a)
+    cid_b = _insert_stage3_candidate(store, rows_b)
+    cid_c = _insert_stage3_candidate(store, [{"tic_id": "T3", "seed": 3, "case": "weak"}])
+
+    result = store.get_stage3_raw_rows_for_candidate_ids([cid_a, cid_b])
+    assert set(result.keys()) == {cid_a, cid_b}
+    assert result[cid_a] == rows_a
+    assert result[cid_b] == rows_b
+    assert cid_c not in result
+
+
+def test_get_stage3_raw_rows_for_candidate_ids_missing_ids_absent_not_errored(store):
+    cid = _insert_stage3_candidate(store, [{"tic_id": "T1", "seed": 1, "case": "weak"}])
+    result = store.get_stage3_raw_rows_for_candidate_ids([cid, 999999])
+    assert cid in result
+    assert 999999 not in result
+
+
+def test_get_stage3_raw_rows_for_candidate_ids_empty_input_returns_empty_dict(store):
+    assert store.get_stage3_raw_rows_for_candidate_ids([]) == {}
+
+
+def test_get_stage3_raw_rows_for_candidate_ids_excludes_null_stage3_raw_rows(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    # No stage3_raw_rows given -> NULL column.
+    store.insert_metrics(candidate_id, "stage3", {"case": "weak"}, 0.5, 8.0, 8)
+    result = store.get_stage3_raw_rows_for_candidate_ids([candidate_id])
+    assert candidate_id not in result
+
+
+def test_get_stage3_raw_rows_for_candidate_ids_chunks_over_500(store):
+    """A request for >500 candidate ids must be chunked into multiple IN queries (SQLite's
+    default bound-parameter ceiling) and still return every match."""
+    ids = []
+    for _ in range(520):
+        ids.append(_insert_stage3_candidate(store, [{"tic_id": "T", "seed": 1, "case": "weak"}]))
+
+    result = store.get_stage3_raw_rows_for_candidate_ids(ids)
+    assert len(result) == 520
+    assert all(cid in result for cid in ids)
