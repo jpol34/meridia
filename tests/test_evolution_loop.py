@@ -174,6 +174,22 @@ class _MessageRecordingLLMProvider:
         )
 
 
+def _make_ctx(
+    *,
+    best_entry,
+    digest="",
+    budget_summary="$0.0000 spent of $0.00 total; 0/0 calls used this generation",
+):
+    from meridia.llm.prompt_config import PromptingConfig
+
+    return loop_module._GenerationPromptContext(
+        digest=digest,
+        best_entry=best_entry,
+        budget_summary=budget_summary,
+        prompting=PromptingConfig(),
+    )
+
+
 def _manifest():
     entries = [
         DatasetStarEntry(
@@ -2660,7 +2676,8 @@ def test_program_block_for_includes_pauc_gate_note_for_a_gated_entry():
         source_len=10,
         status="active",
     )
-    block = loop_module._program_block_for(gated, "PARENT program", best, [])
+    ctx = _make_ctx(best_entry=best)
+    block = loop_module._program_block_for(gated, "PARENT program", ctx, [])
     assert "NOTE:" in block
     assert "blocked from becoming champion" in block
 
@@ -2681,8 +2698,294 @@ def test_program_block_for_omits_note_for_a_clean_entry():
         hypothesis="h",
         source_code="DETECTOR = None",
     )
-    block = loop_module._program_block_for(clean, "PARENT program", clean, [])
+    ctx = _make_ctx(best_entry=clean)
+    block = loop_module._program_block_for(clean, "PARENT program", ctx, [])
     assert "NOTE:" not in block
+
+
+# --- Phase 1 PR-1: _GenerationPromptContext / PromptingConfig plumbing ------------------------
+
+
+def test_prompting_config_rejects_unknown_key():
+    from pydantic import ValidationError
+
+    from meridia.llm.prompt_config import PromptingConfig
+
+    with pytest.raises(ValidationError):
+        PromptingConfig.model_validate({"not_a_real_field": True})
+
+
+def test_prompting_config_hash_differs_for_different_configs():
+    from meridia.llm.prompt_config import PromptingConfig
+
+    a = loop_module._hash_prompting_config(PromptingConfig())
+    b = loop_module._hash_prompting_config(PromptingConfig(concrete_misses_limit=8))
+    assert a != b
+    assert a == loop_module._hash_prompting_config(PromptingConfig())
+
+
+def test_prompting_config_hash_round_trips_through_runs(monkeypatch, store, tmp_path):
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    prompting = PromptingConfig(concrete_misses_limit=8)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        prompting_config=prompting,
+    )
+    run_id = _only_run_id(store)
+    row = store._conn.execute(
+        "SELECT prompting_config_hash FROM runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    assert row["prompting_config_hash"] == loop_module._hash_prompting_config(prompting)
+
+
+def test_resume_with_matching_prompting_config_succeeds(monkeypatch, store, tmp_path):
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    prompting = PromptingConfig(concrete_misses_limit=8)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        prompting_config=prompting,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    result = run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        prompting_config=prompting,
+        resume=True,
+    )
+    assert result.generations_run == 2
+
+
+def test_resume_with_different_prompting_config_raises_config_mismatch(
+    monkeypatch, store, tmp_path
+):
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        prompting_config=PromptingConfig(concrete_misses_limit=0),
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    with pytest.raises(loop_module.ResumeConfigMismatchError):
+        run_evolution(
+            generations=1,
+            population=1,
+            manifest=manifest,
+            cache_dir=tmp_path,
+            seed=1,
+            llm_provider=FakeLLMProvider(),
+            store=store,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            prompting_config=PromptingConfig(concrete_misses_limit=8),  # differs
+            resume=True,
+        )
+
+
+def test_resume_with_null_stored_prompting_hash_allows_without_raising(
+    monkeypatch, store, tmp_path
+):
+    """A run started before this migration has no prompting_config_hash at all (NULL, not a
+    hash of the all-defaults config) -- resuming it must not raise, since its actual prompt
+    config is genuinely unknown rather than known-and-different."""
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+    store._conn.execute("UPDATE runs SET prompting_config_hash = NULL WHERE run_id = ?", (run_id,))
+    store._conn.commit()
+
+    result = run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        prompting_config=PromptingConfig(concrete_misses_limit=8),
+        resume=True,
+    )
+    assert result.generations_run == 2
+
+
+def test_prompting_config_does_not_affect_scope_key():
+    """Regression guard (docs/phase1_plan_draft.md D5): prompt-content dials must never enter
+    scope_key_for's inputs -- doing so would silently reset the archive on a prompting-config
+    change, repeating the 100->150-star scope-stability mistake this pattern already burned the
+    project on once. scope_key_for's signature doesn't accept a PromptingConfig at all, so this
+    is true by construction; assert it directly (a future refactor that widens the signature
+    should have to consciously break this test, not silently pass it)."""
+    import inspect
+
+    params = inspect.signature(loop_module.scope_key_for).parameters
+    assert "prompting_config" not in params
+    assert "prompting" not in params
+
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    key_a = loop_module.scope_key_for(manifest, funnel_config, seed=1)
+    key_b = loop_module.scope_key_for(manifest, funnel_config, seed=1)
+    assert key_a == key_b  # same inputs -> same key regardless of any ambient prompting config
+
+
+def test_identical_seed_produces_identical_persisted_prompts(monkeypatch, tmp_path):
+    """Regression guard for the pre-fan-out _GenerationPromptContext snapshot (Phase 1 D6):
+    two independent runs with the same seed/population/generations must persist byte-identical
+    llm_calls.prompt_text sequences. This already held on master at
+    max_concurrent_candidates=1 (no cross-thread race at concurrency 1) -- it is not a
+    before/after proof of the budget_summary race fix, just a regression guard that the fix
+    (and everything built on _GenerationPromptContext going forward) must keep passing."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, max_concurrent_candidates=1
+    )
+
+    def _run_once(cache_dir: Path) -> list[str]:
+        s = EvolutionStore(cache_dir / "evolve.db")
+        s.init_schema()
+        run_evolution(
+            generations=2,
+            population=2,
+            manifest=manifest,
+            cache_dir=cache_dir,
+            seed=7,
+            llm_provider=FakeLLMProvider(),
+            store=s,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+        )
+        rows = s._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id ASC").fetchall()
+        s.close()
+        return [r["prompt_text"] for r in rows]
+
+    first = _run_once(tmp_path / "a")
+    second = _run_once(tmp_path / "b")
+    assert first  # sanity: the fixture actually produced calls
+    assert first == second
+
+
+def test_budget_summary_is_computed_once_pre_fan_out(monkeypatch, store, tmp_path):
+    """Phase 1.4: no worker thread may call store.total_cost_usd/total_llm_calls_this_generation
+    for prompt construction (only BudgetTracker.check_before_llm_call may, for budget-limit
+    checks unrelated to prompt text) -- assert instead that the persisted budget-summary line is
+    identical across every candidate in a generation and matches the pre-fan-out value the main
+    thread computed."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=3,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    rows = store._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id ASC").fetchall()
+    assert len(rows) == 3
+    budget_lines = {
+        line
+        for r in rows
+        for line in r["prompt_text"].splitlines()
+        if "calls used this generation" in line
+    }
+    # Every slot in the (fresh, gen-1) generation started from the same pre-fan-out snapshot --
+    # 0 calls/$0 spent at generation start -- regardless of how many of the OTHER concurrently
+    # dispatched slots had already completed their own LLM call by the time this one fired.
+    assert len(budget_lines) == 1
+    assert "0/10 calls used this generation" in next(iter(budget_lines))
 
 
 def test_archive_digest_tags_gated_entries_and_leaves_clean_ones_untagged(monkeypatch):

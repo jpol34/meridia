@@ -405,6 +405,14 @@ _MIGRATIONS = [
     "ALTER TABLE promotion_attempts ADD COLUMN champion_pauc_before REAL",
     "ALTER TABLE promotion_attempts ADD COLUMN pauc_regression_flagged INTEGER",
     "ALTER TABLE generations ADD COLUMN champion_pauc REAL",
+    # Phase 1 (docs/ROADMAP.md, docs/phase1_plan_draft.md): content hash of the run's
+    # PromptingConfig (llm/prompt_config.py), alongside manifest_hash/funnel_config_hash/
+    # selection_config_hash -- lets --resume detect a prompting-config change mid-run (loop.py's
+    # resume mismatch check) and gives the measurement gate's compare_runs.py a run-level
+    # attribution key. NULL for every run started before this column existed; loop.py's resume
+    # check treats a NULL stored hash as "unknown, allow" rather than a hard mismatch, since
+    # raising for every in-flight pre-migration run would break resume the day this merges.
+    "ALTER TABLE runs ADD COLUMN prompting_config_hash TEXT",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -843,13 +851,14 @@ class EvolutionStore:
         manifest_hash: str | None = None,
         funnel_config_hash: str | None = None,
         selection_config_hash: str | None = None,
+        prompting_config_hash: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO runs "
                 "(run_id, started_at, generations_requested, population, model, dataset_name, seed, "
-                " manifest_hash, funnel_config_hash, selection_config_hash) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " manifest_hash, funnel_config_hash, selection_config_hash, prompting_config_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     started_at,
@@ -861,6 +870,7 @@ class EvolutionStore:
                     manifest_hash,
                     funnel_config_hash,
                     selection_config_hash,
+                    prompting_config_hash,
                 ),
             )
             self._conn.commit()
@@ -1540,18 +1550,21 @@ class EvolutionStore:
                 return None
             return (row["manifest_hash"], row["funnel_config_hash"], row["seed"])
 
-    def get_run_config(self, run_id: str) -> tuple[int, str] | None:
-        """(population, model) as recorded for `run_id` at `insert_run` time -- used by
-        `run_evolution`'s resume path to reject a `--resume` invocation whose `population`/
-        `model` don't match the original run (silently proceeding would shift archive-sampling
-        and per-generation LLM-call semantics mid-run while this row keeps reporting the
-        ORIGINAL config, since resume never re-calls `insert_run`). Returns `None` if `run_id`
-        doesn't exist."""
+    def get_run_config(self, run_id: str) -> tuple[int, str, str | None] | None:
+        """(population, model, prompting_config_hash) as recorded for `run_id` at `insert_run`
+        time -- used by `run_evolution`'s resume path to reject a `--resume` invocation whose
+        `population`/`model` don't match the original run (silently proceeding would shift
+        archive-sampling and per-generation LLM-call semantics mid-run while this row keeps
+        reporting the ORIGINAL config, since resume never re-calls `insert_run`), and to detect a
+        prompting-config change mid-run (`prompting_config_hash` is NULL for any run started
+        before that column existed -- callers must treat NULL as 'unknown, allow', not a
+        mismatch). Returns `None` if `run_id` doesn't exist."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT population, model FROM runs WHERE run_id = ?", (run_id,)
+                "SELECT population, model, prompting_config_hash FROM runs WHERE run_id = ?",
+                (run_id,),
             ).fetchone()
-            return (row["population"], row["model"]) if row else None
+            return (row["population"], row["model"], row["prompting_config_hash"]) if row else None
 
     def most_recent_different_scope_run(
         self, manifest_hash: str, funnel_config_hash: str, seed: int, exclude_run_id: str

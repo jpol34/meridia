@@ -51,6 +51,7 @@ from meridia.evolution.statistics import (
 )
 from meridia.evolution.store import EvolutionStore
 from meridia.injection.sampling import INJECTION_SCHEME_VERSION
+from meridia.llm.prompt_config import PromptingConfig
 from meridia.llm.prompts import (
     _REPAIR_SUFFIX,
     SYSTEM_PROMPT,
@@ -213,6 +214,17 @@ def _hash_selection_config(selection: SelectionConfig) -> str:
     return hashlib.sha256(selection.model_dump_json().encode("utf-8")).hexdigest()
 
 
+def _hash_prompting_config(prompting: PromptingConfig) -> str:
+    """Content fingerprint of Phase 1's PromptingConfig, alongside _hash_manifest/
+    _hash_funnel_config/_hash_selection_config -- persisted on `runs.prompting_config_hash` so
+    --resume can detect (and refuse) a mid-run prompt-content change instead of silently mixing
+    prompt regimes within one run's archive/promotion history. Deliberately NOT part of
+    scope_key_for/_hash_manifest/_hash_funnel_config: prompt content doesn't change the
+    signature/fitness universe those hash the archive by (see
+    test_prompting_config_does_not_affect_scope_key)."""
+    return hashlib.sha256(prompting.model_dump_json().encode("utf-8")).hexdigest()
+
+
 @dataclass
 class GenerationRecord:
     generation: int
@@ -268,10 +280,51 @@ def _pauc_gate_note_for(entry: ArchiveEntry) -> str | None:
     )
 
 
-def _program_block_for(entry: ArchiveEntry, label: str, best: ArchiveEntry, universe: list) -> str:
+@dataclass(frozen=True)
+class _GenerationPromptContext:
+    """Everything a generation's slots need to build their prompts, computed ONCE in the main
+    thread before the ThreadPoolExecutor fan-out (see run_evolution) -- the load-bearing piece of
+    Phase 1's determinism contract (docs/phase1_plan_draft.md D6): every worker thread reads this
+    object read-only and performs NO store reads of its own for prompt construction, closing the
+    budget_summary race this type was introduced to fix (see _budget_summary).
+
+    `stage3_rows_by_candidate` and `failure_artifacts_by_parent` are placeholders for Phase 1.1
+    and 1.3 respectively -- PR-1 declares the field (empty dict) so those PRs only need to
+    populate it, never touch this dataclass's shape or _evaluate_one_candidate's signature again.
+    Key `None` in `stage3_rows_by_candidate` is reserved for the baseline's rows."""
+
+    digest: str
+    best_entry: ArchiveEntry
+    budget_summary: str
+    prompting: PromptingConfig
+    stage3_rows_by_candidate: dict[int | None, list[dict]] = field(default_factory=dict)
+    failure_artifacts_by_parent: dict[int | None, list] = field(default_factory=dict)
+
+
+def _budget_summary(store: EvolutionStore, run_id: str, gen: int, budgets: Budgets) -> str:
+    """Computed ONCE in the main thread, pre-fan-out (see _GenerationPromptContext) -- NOT inside
+    each worker thread as before Phase 1.4. The old in-worker version read
+    `store.total_cost_usd`/`store.total_llm_calls_this_generation` live from each of a
+    generation's concurrently-dispatched sibling threads: those calls race each other (and
+    BudgetTracker's own reservations) and a candidate's own repair-retry continuations could see
+    a DIFFERENT number than attempt 0 mid-conversation, violating the 'identical seed -> identical
+    persisted prompt' determinism contract. Reporting 'as of generation start' instead of live is
+    a deliberate, documented semantics change: the number is 0 for a fresh generation and non-zero
+    only when resuming orphaned candidates from a crashed prior attempt at this same generation."""
+    return (
+        f"${store.total_cost_usd(run_id=run_id):.4f} spent of ${budgets.max_external_spend_usd:.2f} total; "
+        f"{store.total_llm_calls_this_generation(gen, run_id)}/{budgets.max_llm_calls_per_generation} "
+        f"calls used this generation (as of generation start)"
+    )
+
+
+def _program_block_for(
+    entry: ArchiveEntry, label: str, ctx: _GenerationPromptContext, universe: list
+) -> str:
     """Prompt block for one archive representative. The baseline cluster has no candidate module
     -- its 'source' is the standing description of the BLS baseline, same as the old
     champion-summary behavior."""
+    best = ctx.best_entry
     failures = None
     if entry.signature != best.signature:
         failures = unique_failures(entry.signature, best.signature, universe)
@@ -312,8 +365,7 @@ def _evaluate_one_candidate(
     parent: ArchiveEntry,
     inspiration: ArchiveEntry | None,
     diverge: bool,
-    archive_digest: str,
-    best_entry: ArchiveEntry,
+    ctx: _GenerationPromptContext,
     universe: list,
     baseline_dev_score: float | None,
     manifest: DatasetManifest,
@@ -340,19 +392,14 @@ def _evaluate_one_candidate(
     happens in the main thread; see run_evolution), not mutated by any candidate mid-generation.
     The caller reduces over results in SLOT ORDER after all of a generation's candidates
     complete -- archive insertion and promotion never happen here."""
-    parent_block = _program_block_for(parent, "PARENT program", best_entry, universe)
+    parent_block = _program_block_for(parent, "PARENT program", ctx, universe)
     inspiration_block = (
-        _program_block_for(inspiration, "Inspiration program", best_entry, universe)
+        _program_block_for(inspiration, "Inspiration program", ctx, universe)
         if inspiration is not None and inspiration.signature != parent.signature
         else None
     )
-    budget_summary = (
-        f"${store.total_cost_usd(run_id=run_id):.4f} spent of ${budgets.max_external_spend_usd:.2f} total; "
-        f"{store.total_llm_calls_this_generation(gen, run_id)}/{budgets.max_llm_calls_per_generation} "
-        f"calls used this generation"
-    )
     cached_prefix, rest = build_generation_prompt(
-        parent_block, inspiration_block, archive_digest, budget_summary, diverge=diverge
+        parent_block, inspiration_block, ctx.digest, ctx.budget_summary, diverge=diverge
     )
 
     # Attempt 0 is the real generation prompt; attempts 1..max_repair_attempts continue the SAME
@@ -1075,6 +1122,7 @@ def run_evolution(
     funnel_config: FunnelConfig,
     pricing: dict,
     selection_config: SelectionConfig | None = None,
+    prompting_config: PromptingConfig | None = None,
     on_progress: Callable[[str], None] | None = None,
     fresh_start: bool = False,
     resume: bool = False,
@@ -1096,6 +1144,8 @@ def run_evolution(
     manifest_hash = _hash_manifest(manifest)
     funnel_config_hash = _hash_funnel_config(funnel_config)
     selection_config_hash = _hash_selection_config(selection_config or SelectionConfig())
+    prompting_config = prompting_config or PromptingConfig()
+    prompting_config_hash = _hash_prompting_config(prompting_config)
 
     if resume:
         resume_target = store.get_last_completed_generation(manifest_hash, seed, funnel_config_hash)
@@ -1107,7 +1157,7 @@ def run_evolution(
         run_id, start_generation = resume_target
         original_config = store.get_run_config(run_id)
         if original_config is not None:
-            original_population, original_model = original_config
+            original_population, original_model, original_prompting_hash = original_config
             if original_population != population or original_model != llm_provider.model:
                 raise ResumeConfigMismatchError(
                     f"--resume: run {run_id} was started with population={original_population} "
@@ -1116,6 +1166,28 @@ def run_evolution(
                     "would silently change archive-sampling and per-generation call semantics "
                     "mid-run. Re-run with the original --population/--model, or start fresh."
                 )
+            # A NULL original_prompting_hash means run_id predates this column (before Phase
+            # 1's PR-1) -- its actual prompt config is unknown, not "no config", so treat that
+            # as "unknown, allow" rather than a hard mismatch: raising here would break every
+            # in-flight resume the day this merges. Only raise when both hashes are known and
+            # differ -- a live prompting-config change mid-run would otherwise silently mix
+            # prompt regimes within one run's archive/promotion history.
+            if (
+                original_prompting_hash is not None
+                and original_prompting_hash != prompting_config_hash
+            ):
+                raise ResumeConfigMismatchError(
+                    f"--resume: run {run_id} was started with a different --prompting-config "
+                    "(prompting_config_hash mismatch) -- resuming with different prompt content "
+                    "would silently mix prompt regimes within one run. Re-run with the original "
+                    "--prompting-config, or start fresh."
+                )
+            elif original_prompting_hash is None and on_progress:
+                with contextlib.suppress(Exception):
+                    on_progress(
+                        f"Resuming run {run_id}: original prompting_config_hash is unknown "
+                        "(started before Phase 1 PR-1) -- proceeding without a mismatch check."
+                    )
         if on_progress:
             try:
                 on_progress(f"Resuming run {run_id} from generation {start_generation}")
@@ -1140,6 +1212,7 @@ def run_evolution(
             manifest_hash,
             funnel_config_hash,
             selection_config_hash,
+            prompting_config_hash=prompting_config_hash,
         )
 
     with _run_lock(cache_dir, run_id):
@@ -1155,6 +1228,7 @@ def run_evolution(
             funnel_config=funnel_config,
             pricing=pricing,
             selection_config=selection_config,
+            prompting_config=prompting_config,
             on_progress=on_progress,
             fresh_start=fresh_start,
             resume=resume,
@@ -1178,6 +1252,7 @@ def _run_evolution_locked(
     funnel_config: FunnelConfig,
     pricing: dict,
     selection_config: SelectionConfig | None,
+    prompting_config: PromptingConfig | None,
     on_progress: Callable[[str], None] | None,
     fresh_start: bool,
     resume: bool,
@@ -1266,6 +1341,7 @@ def _run_evolution_locked(
     # invocations sharing this DB (same table the dashboard reads). The item universe comes from
     # the baseline's injected rows: the full validation-star x stage3-seed x fitness-case battery.
     selection = selection_config or SelectionConfig()
+    prompting = prompting_config or PromptingConfig()
     scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
     universe = item_universe_from_rows([baseline_val_rows])
     archive = Archive(store, scope_key, universe, selection, seed)
@@ -1407,6 +1483,12 @@ def _run_evolution_locked(
         # from their original attempt.
         best_entry = archive.best()
         digest = _archive_digest(archive)
+        gen_ctx = _GenerationPromptContext(
+            digest=digest,
+            best_entry=best_entry,
+            budget_summary=_budget_summary(store, run_id, gen, budgets),
+            prompting=prompting,
+        )
         slot_draws = []
         for offset in range(n_new_needed):
             slot = next_slot + offset
@@ -1454,8 +1536,7 @@ def _run_evolution_locked(
                     parent,
                     inspiration,
                     diverge,
-                    digest,
-                    best_entry,
+                    gen_ctx,
                     universe,
                     baseline_dev_score,
                     manifest,
