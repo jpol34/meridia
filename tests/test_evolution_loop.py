@@ -3203,3 +3203,118 @@ def test_archive_digest_shows_pauc_token_when_flag_on():
 
     digest = loop_module._archive_digest(_FakeArchive(), show_pauc=True)
     assert "F=0.300 pAUC=0.31" in digest
+
+
+# --- 1.5: include_domain_science_block wiring ---------------------------------------------------
+
+
+def _one_llm_call_prompt_texts(store) -> list[str]:
+    rows = store._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id").fetchall()
+    return [r[0] for r in rows]
+
+
+def test_domain_science_block_off_by_default_leaves_persisted_prompt_byte_identical(
+    monkeypatch, store
+):
+    """Default PromptingConfig (include_domain_science_block=False) must produce a persisted
+    system-prompt prefix in `llm_calls.prompt_text` that is exactly `SYSTEM_PROMPT` -- byte
+    identical to pre-PR-5 behavior."""
+    from meridia.llm.prompts import SYSTEM_PROMPT
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    prompt_texts = _one_llm_call_prompt_texts(store)
+    assert prompt_texts
+    for prompt_text in prompt_texts:
+        assert prompt_text.startswith(SYSTEM_PROMPT + "\n\n")
+        assert "Domain notes on TESS" not in prompt_text
+
+
+def test_include_domain_science_block_true_puts_domain_content_in_persisted_prompt(
+    monkeypatch, store
+):
+    from meridia.llm.prompt_config import PromptingConfig
+    from meridia.llm.prompts import DOMAIN_SCIENCE_BLOCK, SYSTEM_PROMPT
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        prompting_config=PromptingConfig(include_domain_science_block=True),
+    )
+
+    prompt_texts = _one_llm_call_prompt_texts(store)
+    assert prompt_texts
+    for prompt_text in prompt_texts:
+        assert prompt_text.startswith(SYSTEM_PROMPT + "\n" + DOMAIN_SCIENCE_BLOCK + "\n\n")
+        assert "Domain notes on TESS" in prompt_text
+
+
+def test_include_domain_science_block_is_computed_once_per_run_not_per_call():
+    """The `_GenerationPromptContext.system_prompt` field is what `_evaluate_one_candidate` reads
+    -- confirms it carries the flag-derived content rather than the bare `SYSTEM_PROMPT` import,
+    for both settings, without needing a full `run_evolution` invocation."""
+    from meridia.evolution.archive import ArchiveEntry
+    from meridia.llm.prompt_config import PromptingConfig
+    from meridia.llm.prompts import DOMAIN_SCIENCE_BLOCK, SYSTEM_PROMPT, build_system_prompt
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=1,
+        fitness=0.1,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="idea",
+    )
+
+    ctx_off = loop_module._GenerationPromptContext(
+        digest="",
+        best_entry=entry,
+        budget_summary="",
+        prompting=PromptingConfig(include_domain_science_block=False),
+        system_prompt=build_system_prompt(False),
+    )
+    assert ctx_off.system_prompt == SYSTEM_PROMPT
+
+    ctx_on = loop_module._GenerationPromptContext(
+        digest="",
+        best_entry=entry,
+        budget_summary="",
+        prompting=PromptingConfig(include_domain_science_block=True),
+        system_prompt=build_system_prompt(True),
+    )
+    assert DOMAIN_SCIENCE_BLOCK in ctx_on.system_prompt

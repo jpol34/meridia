@@ -57,6 +57,7 @@ from meridia.llm.prompts import (
     SYSTEM_PROMPT,
     build_generation_prompt,
     build_program_block,
+    build_system_prompt,
     build_validation_repair_message,
     extract_hypothesis_and_code,
 )
@@ -310,6 +311,12 @@ class _GenerationPromptContext:
     # its chance-floor/perfect anchors. Defaulted to SelectionConfig's own default (0.10) so
     # existing test-only construction sites predating this field keep working unchanged.
     selection_q: float = 0.10
+    # 1.5: `build_system_prompt(prompting.include_domain_science_block)`, computed ONCE per run
+    # (not per call) in `run_evolution` -- see `_evaluate_one_candidate`, which uses this instead
+    # of the bare `SYSTEM_PROMPT` import for both the live call and the persisted `prompt_text`.
+    # Defaults to `SYSTEM_PROMPT` so existing tests that build a bare `_GenerationPromptContext`
+    # (without this field) still see today's behavior.
+    system_prompt: str = SYSTEM_PROMPT
 
 
 def _budget_summary(store: EvolutionStore, run_id: str, gen: int, budgets: Budgets) -> str:
@@ -471,7 +478,7 @@ def _evaluate_one_candidate(
         call_started = time_module.monotonic()
         log(f"  [llm] gen={gen} slot={slot} attempt={_attempt} calling {llm_provider.model} ...")
         try:
-            response = llm_provider.generate(SYSTEM_PROMPT, messages)
+            response = llm_provider.generate(ctx.system_prompt, messages)
         except Exception:
             # Nothing was committed to the store -- safe (and necessary, or a failed call would
             # hold its reservation forever) to release immediately.
@@ -505,7 +512,7 @@ def _evaluate_one_candidate(
             run_id,
             response.cache_creation_input_tokens,
             response.cache_read_input_tokens,
-            f"{SYSTEM_PROMPT}\n\n{joined}",
+            f"{ctx.system_prompt}\n\n{joined}",
             response.text,
         )
         # Release only AFTER the real call is committed (matches BudgetTracker's documented
@@ -1365,6 +1372,10 @@ def _run_evolution_locked(
     # the baseline's injected rows: the full validation-star x stage3-seed x fitness-case battery.
     selection = selection_config or SelectionConfig()
     prompting = prompting_config or PromptingConfig()
+    # Computed ONCE per run (not per candidate/call) -- static text, so this is cheap either way,
+    # but keeping it off the hot path matches D6's "pure function of run-level state, snapshotted
+    # once" contract the rest of _GenerationPromptContext follows.
+    system_prompt = build_system_prompt(prompting.include_domain_science_block)
     scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
     universe = item_universe_from_rows([baseline_val_rows])
     archive = Archive(store, scope_key, universe, selection, seed)
@@ -1512,6 +1523,7 @@ def _run_evolution_locked(
             budget_summary=_budget_summary(store, run_id, gen, budgets),
             prompting=prompting,
             selection_q=selection.q,
+            system_prompt=system_prompt,
         )
         slot_draws = []
         for offset in range(n_new_needed):
