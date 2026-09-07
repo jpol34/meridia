@@ -1853,3 +1853,46 @@ stress test (8 threads x 25 iterations) hits zero errors with an exact final ent
 verified (scratch script, not committed) that the atomicity test correctly FAILS against the old
 `write_text`-based `save()` — not vacuous — and that concurrent reads against the old
 implementation do reproduce real `JSONDecodeError`s. 491/491 tests passing, lint clean.
+
+## 2026-09-06 — Multi-agent research pass on driving mutation toward real transit detection
+
+After both fixes above landed, a full run (population=4, generations=4) completed cleanly for the
+first time end-to-end: baseline F=0.130 -> candidate 301 (gen 1, F=0.404) -> candidate 312 (gen 4,
+F=0.438), $2.57 total cost. That prompted a deliberate step back: dispatched 8 research agents
+(evolutionary computation / FunSearch-AlphaEvolve-Eureka literature, transit-detection domain
+science, a full codebase audit of the mutation prompt, LLM-prompting-for-mutation literature) plus
+an Opus Plan + Opus adversarial plan-critic pass, then a second round of 8 Fable-model agents
+specifically pressure-testing the plan from scientific/mathematical/software-architecture angles
+and going deeper on TESS-specific constraints.
+
+Headline findings, most consequential first:
+1. **The goal was reframed mid-session**: not "beat BLS/TLS on the synthetic benchmark" but "find a
+   real exoplanet in real TESS data." This demoted synthetic F(q) from end-goal to proxy metric and
+   added two new phases (real-planet validation, post-evolution real-corpus search) that didn't
+   exist in the original plan.
+2. **The project's own false-positive-rate metric is a measurement artifact, not a detector
+   pathology** — it's defined as "fraction of controls beating the single weakest true detection," a
+   min-statistic near 100% for any method without a hard significance gate. Would have been Phase
+   1's primary success metric had this not been caught; replaced with partial-AUC.
+3. **Verified, not hypothesized: the injection generator is exploitable.** `sampling.py` fixes
+   limb-darkening coefficients and eccentricity to the same constants for every single injection, and
+   caps impact parameter at 0.5 (no grazing transits ever). A candidate could specialize on this one
+   fixed transit-shape family with no real planet population sharing it.
+4. **Most classic per-event vetoes (odd/even, Chases, Kepler DV tests) assume Kepler-scale transit
+   counts and partly don't apply here** — this project's single-sector, 0.5-15-day search range means
+   many targets have only 1-3 observed transits, a regime where several textbook vetoes are either
+   useless or actively wrong (a literal "drop the strongest event" rule would veto real planets at
+   N=2). Corrected, event-count-aware formulas were sourced from 2018-2026 literature instead.
+5. Also found: a real DB-persistence bug in the original plan's FPR-visibility fix (would have
+   silently cleared `fpr_gated` flags); crashed/timed-out candidates currently leave zero trace in
+   any future prompt (bigger gap than the one the plan's headline fix addressed); the annealed-
+   softmax parent-sampling schedule is inert at this project's actual 4-generation run length;
+   behavioral-signature clustering is nearly vacuous as a novelty signal; and the observed
+   "non-monotonic recall by difficulty" isn't a mystery — it's Goodhart's law from a fitness formula
+   that only weights weak/moderate cases.
+
+Full synthesized roadmap now lives at `docs/ROADMAP.md` (rewritten in place; the pre-2026-09
+version is archived at `docs/ROADMAP_ARCHIVE_2026-08.md`). Detailed original implementation plan
+(still valid for Phase 1/2 mechanics, superseded at the strategic level by the roadmap):
+`~/.claude/plans/llm-mutation-loop-improvements.md`. Nothing in this pass has been built yet —
+planning only, picked up in a future session.
