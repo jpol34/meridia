@@ -11,7 +11,15 @@ from meridia.evolution.run_health import (
     build_run_health_report,
     count_anomalous_null_status,
     count_duplicate_evaluation_events,
+    distinct_signatures_admitted,
+    mean_input_cost_per_call,
+    mean_output_tokens_per_call,
+    mean_pauc_stage3_passing,
+    median_pauc_stage3_passing,
     most_recent_run_id,
+    parse_failure_rate,
+    stage0_rejection_rate,
+    stage3_reach_rate,
 )
 from meridia.evolution.store import EvolutionStore
 
@@ -208,3 +216,88 @@ def test_most_recent_run_id_picks_latest_started(store, db_path):
     store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "claude-sonnet-5", "smoke", 1)
     store.insert_run("run2", "2026-01-02T00:00:00", 1, 1, "claude-sonnet-5", "smoke", 1)
     assert most_recent_run_id(db_path) == "run2"
+
+
+# --- Phase 1 measurement-tooling additions (PR-6) -----------------------------------------------
+
+
+def _make_stage3_passing_candidate(store, run_id, generation, pauc, signature, source="x = 1"):
+    candidate_id = store.insert_candidate(
+        generation, None, "idea", source, "pending", run_id=run_id
+    )
+    store.insert_metrics(candidate_id, "stage3", {"weak": {"recall": 0.5}}, 0.5, 1.0, 10)
+    store.update_stage3_fitness(candidate_id, 0.5, 0.10, 12.0, signature, pauc=pauc)
+    store.update_candidate_status(candidate_id, "stage3")
+    return candidate_id
+
+
+def test_median_and_mean_pauc_stage3_passing(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 3, "claude-sonnet-5", "smoke", 1)
+    _make_stage3_passing_candidate(store, "run1", 1, 0.10, "sig-a")
+    _make_stage3_passing_candidate(store, "run1", 1, 0.20, "sig-b")
+    _make_stage3_passing_candidate(store, "run1", 1, 0.30, "sig-c")
+    # Rejected candidate should not count -- lower pauc than any passing one.
+    rejected_id = store.insert_candidate(1, None, "idea", "x = 1", "pending", run_id="run1")
+    store.insert_metrics(rejected_id, "stage3", None, None, 1.0, 5, "crash rate exceeded")
+    store.update_stage3_fitness(rejected_id, 0.1, 0.10, 12.0, "sig-rejected", pauc=0.01)
+    store.update_candidate_status(rejected_id, "rejected_at_stage3")
+
+    conn = store._conn
+    assert median_pauc_stage3_passing(conn, "run1") == pytest.approx(0.20)
+    assert mean_pauc_stage3_passing(conn, "run1") == pytest.approx(0.20)
+    assert distinct_signatures_admitted(conn, "run1") == 3
+    assert median_pauc_stage3_passing(conn, "no-such-run") is None
+
+
+def test_stage3_reach_rate(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 3, "claude-sonnet-5", "smoke", 1)
+    _make_stage3_passing_candidate(store, "run1", 1, 0.2, "sig-a")
+    store.insert_candidate(1, None, "idea", "x = 1", "rejected_at_stage2", run_id="run1")
+    store.insert_candidate(1, None, None, None, "llm_invalid_output", run_id="run1")  # no source
+
+    conn = store._conn
+    # 1 stage3-passing out of 2 candidates WITH source (the llm_invalid_output one is excluded).
+    assert stage3_reach_rate(conn, "run1") == pytest.approx(0.5)
+    assert stage3_reach_rate(conn, "no-such-run") is None
+
+
+def test_mean_output_tokens_per_call(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 3, "claude-sonnet-5", "smoke", 1)
+    store.insert_llm_call(None, 1, "claude-sonnet-5", 100, 200, 0.01, "run1")
+    store.insert_llm_call(None, 1, "claude-sonnet-5", 100, 400, 0.01, "run1")
+    conn = store._conn
+    assert mean_output_tokens_per_call(conn, "run1") == pytest.approx(300.0)
+    assert mean_output_tokens_per_call(conn, "no-such-run") is None
+
+
+def test_mean_input_cost_per_call(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 3, "claude-sonnet-5", "smoke", 1)
+    store.insert_llm_call(
+        None,
+        1,
+        "claude-sonnet-5",
+        1000,
+        200,
+        999.0,  # deliberately wrong estimated_cost_usd -- must not be read directly
+        "run1",
+        cache_creation_input_tokens=0,
+        cache_read_input_tokens=0,
+    )
+    pricing = {"claude-sonnet-5": {"input_usd_per_1k": 0.003, "output_usd_per_1k": 0.015}}
+    conn = store._conn
+    cost = mean_input_cost_per_call(conn, "run1", pricing)
+    assert cost == pytest.approx(0.003)  # 1000 input tokens * 0.003/1k, output excluded
+    assert mean_input_cost_per_call(conn, "no-such-run", pricing) is None
+
+
+def test_parse_failure_and_stage0_rejection_rate(store, db_path):
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 3, "claude-sonnet-5", "smoke", 1)
+    store.insert_candidate(1, None, None, None, "llm_invalid_output", run_id="run1")
+    store.insert_candidate(1, None, "idea", "x = 1", "rejected_at_stage0", run_id="run1")
+    store.insert_candidate(1, None, "idea", "x = 1", "stage3", run_id="run1")
+    store.insert_candidate(1, None, "idea", "x = 1", "stage3", run_id="run1")
+    conn = store._conn
+    assert parse_failure_rate(conn, "run1") == pytest.approx(0.25)
+    assert stage0_rejection_rate(conn, "run1") == pytest.approx(0.25)
+    assert parse_failure_rate(conn, "no-such-run") is None
+    assert stage0_rejection_rate(conn, "no-such-run") is None
