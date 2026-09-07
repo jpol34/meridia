@@ -875,6 +875,68 @@ def test_get_next_available_slot_follows_max_recorded_slot(store):
     assert store.get_next_available_slot("run2", 3) == 0
 
 
+def test_get_recent_rejected_candidates_scopes_by_run_id_and_generation_window(store):
+    c_in_window = store.insert_candidate(
+        3, None, "hyp", "code", "rejected_at_stage1", run_id="run1"
+    )
+    store.insert_metrics(c_in_window, "stage1", None, None, 1.0, 0, error="sandbox timed out")
+    # Different run -- must not appear.
+    other_run = store.insert_candidate(3, None, "hyp", "code", "rejected_at_stage1", run_id="run2")
+    store.insert_metrics(other_run, "stage1", None, None, 1.0, 0, error="sandbox timed out")
+    # Too old -- generation 1 is outside a lookback=2 window ending before generation 4.
+    too_old = store.insert_candidate(1, None, "hyp", "code", "rejected_at_stage1", run_id="run1")
+    store.insert_metrics(too_old, "stage1", None, None, 1.0, 0, error="sandbox timed out")
+    # This generation itself -- not yet decided, must not appear for a caller at generation 4.
+    current_gen = store.insert_candidate(
+        4, None, "hyp", "code", "rejected_at_stage1", run_id="run1"
+    )
+    store.insert_metrics(current_gen, "stage1", None, None, 1.0, 0, error="sandbox timed out")
+
+    rows = store.get_recent_rejected_candidates("run1", before_generation=4, lookback_generations=2)
+    assert [r["id"] for r in rows] == [c_in_window]
+
+
+def test_get_recent_rejected_candidates_excludes_non_rejected_statuses(store):
+    rejected = store.insert_candidate(2, None, "hyp", "code", "rejected_at_stage2", run_id="run1")
+    store.insert_metrics(rejected, "stage2", None, 0.1, 1.0, 0, error=None)
+    store.insert_candidate(2, None, "hyp", "code", "pending", run_id="run1")
+    store.insert_candidate(2, None, "hyp", "code", "stage3", run_id="run1")
+    store.insert_candidate(2, None, "hyp", "code", "llm_invalid_output", run_id="run1")
+    store.insert_candidate(2, None, "hyp", "code", "skipped_duplicate", run_id="run1")
+
+    rows = store.get_recent_rejected_candidates("run1", before_generation=3, lookback_generations=2)
+    assert [r["id"] for r in rows] == [rejected]
+
+
+def test_get_recent_rejected_candidates_picks_terminal_metrics_row(store):
+    """A candidate that reached stage1 then was rejected at stage2 has TWO candidate_metrics
+    rows (one per stage it passed through) -- only the terminal (highest id, stage2) row's error
+    is the real rejection reason."""
+    candidate_id = store.insert_candidate(
+        2, None, "hyp", "code", "rejected_at_stage2", run_id="run1"
+    )
+    store.insert_metrics(candidate_id, "stage1", {"case": "weak"}, 0.9, 1.0, 4, error=None)
+    store.insert_metrics(candidate_id, "stage2", None, None, 1.0, 0, error="crashed: boom")
+
+    rows = store.get_recent_rejected_candidates("run1", before_generation=3, lookback_generations=2)
+    assert len(rows) == 1
+    assert rows[0]["stage"] == "stage2"
+    assert rows[0]["error"] == "crashed: boom"
+
+
+def test_get_recent_rejected_candidates_includes_baseline_children(store):
+    """`parent_id IS NULL` (a baseline-parented candidate) must be retrievable, not silently
+    dropped by the query."""
+    candidate_id = store.insert_candidate(
+        2, None, "hyp", "code", "rejected_at_stage0", run_id="run1"
+    )
+    store.insert_metrics(candidate_id, "stage0", None, None, 0.0, 0, error="bad import")
+
+    rows = store.get_recent_rejected_candidates("run1", before_generation=3, lookback_generations=2)
+    assert len(rows) == 1
+    assert rows[0]["parent_id"] is None
+
+
 def test_store_open_checkpoints_and_truncates_a_pre_existing_wal(tmp_path):
     """Simulates the only way `evolve` is ever actually stopped today (a hard kill --
     Stop-Process -Force / TerminateProcess -- which gives zero chance for any in-process cleanup

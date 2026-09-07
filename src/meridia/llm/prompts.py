@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 
+from meridia.evolution.failure_artifacts import FailureArtifact, render_failure_artifacts
+
 SYSTEM_PROMPT = """\
 You are an algorithm researcher improving a transit-detection pipeline for TESS light curves.
 
@@ -209,6 +211,7 @@ def build_program_block(
     tau: float | None = None,
     q: float | None = None,
     control_score_summary: dict | None = None,
+    failure_artifacts: list[FailureArtifact] | None = None,
 ) -> str:
     """One archive program as prompt context: its idea, its thresholded per-case performance,
     the specific items it fails that the best archive member recovers, and its code.
@@ -230,7 +233,14 @@ def build_program_block(
     evolution/fitness.py::control_score_summary, which computes it from `control_scores(rows)`
     EXCLUDING the -inf no-candidate sentinel from median/p90/max and counting it separately as
     `n_no_candidate`; this function only renders what it's given) adds an optional second line,
-    rendered only alongside the pauc/tau line (never on its own)."""
+    rendered only alongside the pauc/tau line (never on its own).
+
+    Phase 1.3 (docs/phase1_plan_draft.md section 1.3): `failure_artifacts` (a list of
+    `evolution/failure_artifacts.py::FailureArtifact`) renders a "recent failed attempts" block
+    via `render_failure_artifacts` -- one line (plus optional error/stderr-tail continuation
+    lines) per artifact. `None`/`[]` (the default) renders nothing. Per D8 (show-once), the
+    caller (`evolution/loop.py::_program_block_for`) passes this only when rendering the PARENT
+    block, never the inspiration block."""
     lines = [f"### {label}"]
     if pauc_gate_note:
         lines.append(f"NOTE: {pauc_gate_note}")
@@ -275,6 +285,9 @@ def build_program_block(
     if unique_failures:
         items = "; ".join(f"TIC {tic} / {case} (seed {sd})" for tic, sd, case in unique_failures)
         lines.append(f"Items the best archive program recovers that this one misses: {items}")
+    failure_artifacts_block = render_failure_artifacts(failure_artifacts)
+    if failure_artifacts_block:
+        lines.append(failure_artifacts_block)
     lines.append(f"```python\n{source_text.strip()}\n```")
     return "\n".join(lines)
 
