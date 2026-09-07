@@ -1,0 +1,28 @@
+# Phase 1 prompt-content dials for `meridia evolve` (llm/prompt_config.py::PromptingConfig) --
+# ARM B of the clean-arm A/B (docs/phase1_plan_draft.md Section 4, docs/phase1_measurement_gate.md).
+#
+# Every dial here is ON, at the plan's recommended values -- this is the config the gate compares
+# against configs/prompting.yaml ("arm A", all off). Only a passing gate (Section 4.4's go/no-go
+# rule) should ever make these the new DEFAULTS in configs/prompting.yaml (PR-7,
+# phase1_plan_draft.md Section 5's table); until then this file exists only to be passed
+# explicitly via `--prompting-config` (or Railway's `EVOLVE_EXTRA_ARGS`) for a gate run.
+
+# 1.2: show every candidate's own pAUC(q) and detection threshold (tau_q) in its program block,
+# not just gated challengers.
+show_pauc_and_tau: true
+
+# 1.1: max concrete per-example misses (specific failing TIC/case/seed rows, stratified by
+# failure type) shown in a PARENT program block. Recommended arm-B value per the plan.
+concrete_misses_limit: 8
+
+# 1.3: max recent rejected-sibling failure artifacts (crash/timeout/OOM/stage2-gate reasons from
+# candidates that mutated this same parent) shown per PARENT program block, and the artifacts'
+# own truncation dials -- recommended arm-B values per the plan.
+failure_artifacts_per_parent: 3
+failure_artifact_lookback_generations: 2
+failure_artifact_stderr_tail_chars: 400
+failure_artifact_error_chars: 240
+
+# 1.5: static SES-first / N-aware-veto / segmented-detrending domain-science block, appended to
+# the (1h-cached) system prompt. TLS-excluded by construction -- see docs/ENDPOINT.md.
+include_domain_science_block: true

@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from meridia.dashboard.queries import _connect, load_promotion_attempts
+from meridia.llm.provider import estimate_cost_usd
 
 # Read-only queries computing deterministic run-health signals from the evolution DB, shared by
 # `meridia analyze-run` and the `watch` TUI so both report the same numbers from one
@@ -136,6 +137,157 @@ def _runtime_percentiles(conn: sqlite3.Connection, run_id: str) -> dict[str, flo
         "p90": float(np.percentile(values, 90)),
         "p99": float(np.percentile(values, 99)),
     }
+
+
+def median_pauc_stage3_passing(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """Phase 1 primary metric input (docs/phase1_plan_draft.md section 4.4): median
+    `candidate_metrics.pauc` over stage3-PASSING candidates (`candidates.status = 'stage3'`,
+    joined to the candidate's stage3 metrics row, which is the one Phase 1.2 writes `pauc` onto
+    unconditionally for every archived candidate -- see `evolution/loop.py`). None if no
+    stage3-passing candidate exists for this run, or none of them carry a non-NULL pauc (e.g. a
+    pre-Phase-1.2 run)."""
+    rows = conn.execute(
+        "SELECT m.pauc AS pauc FROM candidates c "
+        "JOIN candidate_metrics m ON m.candidate_id = c.id AND m.stage = 'stage3' "
+        "WHERE c.run_id = ? AND c.status = 'stage3' AND m.pauc IS NOT NULL",
+        (run_id,),
+    ).fetchall()
+    if not rows:
+        return None
+    return float(np.median(np.array([r["pauc"] for r in rows], dtype=float)))
+
+
+def mean_pauc_stage3_passing(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """Mean of the same set `median_pauc_stage3_passing` computes over -- the plan's secondary
+    "mean stage3 pauc" metric (section 4.4)."""
+    rows = conn.execute(
+        "SELECT m.pauc AS pauc FROM candidates c "
+        "JOIN candidate_metrics m ON m.candidate_id = c.id AND m.stage = 'stage3' "
+        "WHERE c.run_id = ? AND c.status = 'stage3' AND m.pauc IS NOT NULL",
+        (run_id,),
+    ).fetchall()
+    if not rows:
+        return None
+    return float(np.mean(np.array([r["pauc"] for r in rows], dtype=float)))
+
+
+def distinct_signatures_admitted(conn: sqlite3.Connection, run_id: str) -> int:
+    """Count of distinct behavioral signatures (`candidate_metrics.signature`, written by
+    `store.update_stage3_fitness` for every stage3-scored candidate, see loop.py) among this
+    run's stage3-PASSING candidates -- a proxy for the plan's "distinct signatures admitted
+    (new_cluster count)" secondary metric (section 4.4). `archive.insert`'s own "new_cluster" /
+    "replaced_representative" / "cluster_member" outcome is a live return value, never persisted,
+    so this counts unique signature VALUES actually produced instead of replaying that decision;
+    the two agree on which signatures exist, just not on eviction history (an evicted cluster's
+    signature still counts here, since it WAS admitted at some point)."""
+    row = conn.execute(
+        "SELECT COUNT(DISTINCT m.signature) AS n FROM candidates c "
+        "JOIN candidate_metrics m ON m.candidate_id = c.id AND m.stage = 'stage3' "
+        "WHERE c.run_id = ? AND c.status = 'stage3' AND m.signature IS NOT NULL",
+        (run_id,),
+    ).fetchone()
+    return int(row["n"])
+
+
+def stage3_reach_rate(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """stage3-passing candidates / candidates that reached the LLM successfully enough to have
+    real source code (`candidates.source_code IS NOT NULL` -- excludes `llm_invalid_output` and
+    the pre-funnel budget-stop cases, but includes `skipped_duplicate`, which did receive real
+    source). None if this run has no such candidates (avoids a 0/0 division)."""
+    row = conn.execute(
+        "SELECT "
+        "  SUM(CASE WHEN status = 'stage3' THEN 1 ELSE 0 END) AS passing, "
+        "  COUNT(*) AS with_source "
+        "FROM candidates WHERE run_id = ? AND source_code IS NOT NULL",
+        (run_id,),
+    ).fetchone()
+    if not row["with_source"]:
+        return None
+    return float(row["passing"] or 0) / float(row["with_source"])
+
+
+def mean_output_tokens_per_call(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """Guardrail metric (docs/phase1_plan_draft.md section 4.3): output is priced ~5x input, so a
+    prompt-content change that makes the model write more/longer code is a real cost lever this
+    guardrail exists to catch. None if this run made no LLM calls."""
+    row = conn.execute(
+        "SELECT AVG(output_tokens) AS avg_out, COUNT(*) AS n FROM llm_calls WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if not row["n"]:
+        return None
+    return float(row["avg_out"])
+
+
+def mean_input_cost_per_call(conn: sqlite3.Connection, run_id: str, pricing: dict) -> float | None:
+    """Guardrail metric (section 4.3): mean per-call cost restricted to the INPUT side (base
+    input + cache write + cache read; excludes output tokens, which `mean_output_tokens_per_call`
+    guards separately) -- isolates the guardrail from an output-length change inflating the
+    number this checks. Recomputed per-row via `llm/provider.py::estimate_cost_usd` with
+    `output_tokens=0` (rather than read from the persisted `estimated_cost_usd`, which mixes
+    input+output) using each row's own `model`; a row with no pricing entry for its model is
+    skipped (KeyError), not fatal, since a live DB can carry rows from an unpriced/retired model.
+    `cache_creation_1h_input_tokens` isn't persisted per-call in this schema (only baked into the
+    live `estimated_cost_usd` at call time), so this treats the full `cache_creation_input_tokens`
+    as 5-minute-TTL-priced -- a documented, slightly-conservative-on-1h-writes simplification, not
+    a schema change. None if this run made no LLM calls."""
+    rows = conn.execute(
+        "SELECT model, input_tokens, cache_creation_input_tokens, cache_read_input_tokens "
+        "FROM llm_calls WHERE run_id = ?",
+        (run_id,),
+    ).fetchall()
+    if not rows:
+        return None
+    costs = []
+    for r in rows:
+        try:
+            costs.append(
+                estimate_cost_usd(
+                    r["model"],
+                    r["input_tokens"] or 0,
+                    0,
+                    pricing,
+                    r["cache_creation_input_tokens"] or 0,
+                    r["cache_read_input_tokens"] or 0,
+                    0,
+                )
+            )
+        except KeyError:
+            continue
+    if not costs:
+        return None
+    return float(np.mean(np.array(costs, dtype=float)))
+
+
+def parse_failure_rate(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """`llm_invalid_output` candidates / all candidates for this run (section 4.3) -- the model's
+    output didn't parse into <hypothesis>/code even after repair retries. None if this run has no
+    candidates at all."""
+    row = conn.execute(
+        "SELECT "
+        "  SUM(CASE WHEN status = 'llm_invalid_output' THEN 1 ELSE 0 END) AS failed, "
+        "  COUNT(*) AS total "
+        "FROM candidates WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if not row["total"]:
+        return None
+    return float(row["failed"] or 0) / float(row["total"])
+
+
+def stage0_rejection_rate(conn: sqlite3.Connection, run_id: str) -> float | None:
+    """`rejected_at_stage0` candidates / all candidates for this run (section 4.3) -- static
+    safety-validation failures. None if this run has no candidates at all."""
+    row = conn.execute(
+        "SELECT "
+        "  SUM(CASE WHEN status = 'rejected_at_stage0' THEN 1 ELSE 0 END) AS rejected, "
+        "  COUNT(*) AS total "
+        "FROM candidates WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if not row["total"]:
+        return None
+    return float(row["rejected"] or 0) / float(row["total"])
 
 
 @dataclass

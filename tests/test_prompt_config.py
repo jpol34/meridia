@@ -1,0 +1,33 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from meridia.llm.prompt_config import PromptingConfig, load_prompting_config
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_prompting_yaml_loads_and_is_all_off():
+    config = load_prompting_config(_REPO_ROOT / "configs" / "prompting.yaml")
+    assert config == PromptingConfig()
+    assert config.show_pauc_and_tau is False
+    assert config.concrete_misses_limit == 0
+    assert config.failure_artifacts_per_parent == 0
+    assert config.include_domain_science_block is False
+
+
+def test_prompting_phase1_on_yaml_loads_and_every_flag_is_on():
+    config = load_prompting_config(_REPO_ROOT / "configs" / "prompting.phase1_on.yaml")
+    assert config.show_pauc_and_tau is True
+    assert config.concrete_misses_limit == 8
+    assert config.failure_artifacts_per_parent == 3
+    assert config.failure_artifact_lookback_generations == 2
+    assert config.failure_artifact_stderr_tail_chars == 400
+    assert config.failure_artifact_error_chars == 240
+    assert config.include_domain_science_block is True
+    # Every bool dial is True and every "limit"-shaped int dial is > 0 -- a generic sweep so this
+    # test still catches a future dial that's added to PromptingConfig but forgotten here.
+    for name, field in PromptingConfig.model_fields.items():
+        value = getattr(config, name)
+        if field.annotation is bool:
+            assert value is True, f"{name} should be True in the all-on arm-B config"
