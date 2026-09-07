@@ -62,6 +62,27 @@ The run happens once. The result is reported whatever it is.
 
 ## Amendments
 
+- **[2026-09-07]** Added a static domain-science block to the (cached) system prompt
+  (`docs/phase1_plan_draft.md` Section 1.5, `PromptingConfig.include_domain_science_block`,
+  default off) covering SES-first single/multi-event detection, N-aware per-event vetoes, and
+  segmented gap-aware detrending for the TESS single-sector regime. This does not weaken the
+  TLS-like quarantine above: `tls_like.py`'s actual technique -- a smoothed-trapezoid transit
+  template refit scored by its chi-squared delta against a no-transit baseline -- remains fully
+  excluded from all prompt content, and a tripwire test
+  (`tests/test_llm_prompts.py::test_prompt_scaffolding_never_names_tls`) scans every static
+  prompt string this codebase can produce for that vocabulary (`trapezoid`, `smoothstep`,
+  `rounded shoulders`, "chi-squared"/"χ²" near "landscape"/"surface", `template (fit|refit|bank)`,
+  `TLS`/"transit least squares", limb-darkening terms, and the reference detector's own cited
+  authors) plus fails the build if any of it reappears. Disclosed overlap: the new block's
+  N>=2 "leave-strongest-out" depth-consistency veto and N>=3 "single-event-domination" pre-filter
+  share the same underlying idea as `tls_like.py` v0.2.0's own per-event score -- a
+  "max-event-excluded" delta-chi-squared computation that drops the single strongest contributing
+  orbit event before scoring (`tls_like.py:53`, `:187-192`). This is (a) not TLS's actual delta
+  over BLS (the trapezoid-template-vs-flat-model chi-squared fit, which stays excluded
+  entirely), (b) sourced from public literature -- Robnik et al. (2026), arXiv:2601.07465, MNRAS
+  -- not from reading `tls_like.py`'s source, and (c) recorded here per this document's
+  quarantine-transparency convention rather than left as an unstated "TLS excluded" claim.
+
 - **[2026-08-24]** Added entrant-vs-TLS-like as disclosed secondary context in the final holdout
   report (`evaluate-holdout --include-secondary-tls-like`, now the default). This is NOT a second
   primary claim and does not gate or alter the decision rule above — the primary claim remains

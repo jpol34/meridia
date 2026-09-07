@@ -48,13 +48,15 @@ Rules for the Python module:
 - The evaluator compares your top candidate's `period_days` to hidden ground truth -- you do
   not receive ground truth, and must not try to access it.
 - `metadata` values must be plain bool/int/float/str only (no lists/dicts/arrays), and small.
-- You may only import from: numpy, scipy (and its submodules), astropy (and its submodules,
-  e.g. astropy.timeseries, astropy.stats), sklearn (and its submodules), pandas, math,
-  itertools, collections, functools, dataclasses, typing, time, and
-  meridia.detectors.base. Any other import (including os, sys, subprocess, socket,
-  shutil, pathlib, io, requests, urllib), or any use of
-  open/eval/exec/__import__/compile/getattr(..., "__...__"), will cause your candidate to be
-  rejected before it ever runs. Use `time.perf_counter()` to measure `runtime_seconds`.
+- You may import numpy, scipy, astropy, sklearn, pandas (and any of their submodules),
+  `meridia.detectors.base`, and most of the Python standard library (e.g. math, itertools,
+  collections, functools, dataclasses, typing, time, random, heapq, statistics, bisect,
+  enum, warnings, array). Process/filesystem/network modules -- os, sys, subprocess, socket,
+  shutil, pathlib, io, urllib, pickle, threading, multiprocessing, and a few others in the
+  same family -- are rejected, along with any use of
+  open/eval/exec/__import__/compile/getattr(..., "__...__") or access to a dunder attribute
+  like `.__globals__`/`.__subclasses__`. All of this is rejected before your code ever runs.
+  Use `time.perf_counter()` to measure `runtime_seconds`.
 - You don't have to just tweak the existing BLS-based approach -- sklearn is available for
   structurally different strategies (e.g. an ensemble over multiple detrending/search methods, a
   learned classifier or anomaly-detection step over periodogram peaks, GP-style smoothing via
@@ -73,11 +75,107 @@ Rules for the Python module:
 - Do not add explanatory prose outside the <hypothesis> tag and the code block.
 """
 
+# Realistic-expectations note (docs/phase1_plan_draft.md Section 1.5, review items A.3/C): at a
+# single TESS sector the number of observed transits N ranges from ~50 down to 1-2, and the
+# literature's own completeness ceiling for N=1-2 at typical planet sizes is only ~50-60% -- part
+# of the hardest "weak" tier is a real information-theoretic limit, not a pure algorithm gap. The
+# block below is framed accordingly (ideas to consider, not a checklist) and is deliberately kept
+# free of the excluded reference detector's own template-refit/chi-squared-landscape technique
+# (docs/ENDPOINT.md quarantine) -- see the closing paragraph and `test_prompt_scaffolding_never_
+# names_tls` in tests/test_llm_prompts.py.
+DOMAIN_SCIENCE_BLOCK = """\
+Domain notes on TESS single-sector transit detection
+
+The following are ideas to consider, not a checklist -- pick whatever your hypothesis actually
+needs. The population is already prone to collapsing onto one recipe; a detector that implements
+every item below is not the goal, and a detector that implements none of them but has a clear,
+well-tested idea is fine too.
+
+Regime facts. Each star has a single TESS sector (~27 days) at 2-minute cadence; injected periods
+run 0.5-15 days, so the number of observed transits N ranges from roughly 50 down to 1-2. The hard
+"weak" tier concentrates at the few-transit, shallow-depth end of that range. Realistically, the
+literature's own completeness ceiling for N=1-2 observed transits at typical planet sizes is only
+about 50-60% -- some fraction of the weak cases may be genuinely undetectable at single-sector SNR
+no matter the algorithm. Don't over-fit chasing every last one of those; a detector that is honest
+about its own uncertainty on them is doing the right thing.
+
+A. SES-first detection strategy (priority 1). Build around a per-cadence, duration-gridded,
+noise-whitened single-event statistic (SES): for each candidate time t and trial duration D, the
+matched-filter response of a box (top-hat) dip against the detrended flux, normalized by the local
+noise so SES(t, D) is in sigma units (estimate local noise per segment, e.g. a robust MAD of
+nearby residuals, or a per-cadence flux_err-weighted scheme). Periodic detection is then the
+combination of per-event statistics along a period/epoch grid -- e.g. a depth-weighted combination
+with weights w_n (larger w_n for a more precisely measured event n), significance ~ sum(w_n *
+depth_n) / sqrt(sum(w_n)), or a simple quadrature sum of per-event SES/N -- rather than a
+periodogram that implicitly needs two or more events to build power. This works down to N=1, where
+the combined statistic reduces to the single event's own SES. Whatever you build, keep the score a
+calibrated, sigma-like statistic: the evaluator thresholds you against your OWN scores on
+transit-free control curves, so a score that isn't a real detection statistic (a rank, a constant,
+an uncalibrated magnitude) buys nothing even when it's numerically large on real signal.
+
+B. N-aware per-event vetoes. Apply only what's valid at the observed N for a given star -- a veto
+tuned for a many-transit regime can reject real planets outright at N=2-3, where a single event
+being slightly different from the rest is expected sampling noise, not evidence of a false alarm.
+  - N >= 2, depth-consistency / leave-strongest-out (subsumes odd-even checks). With per-event
+    depths A_n and inverse-variance weights w_n = 1/sigma_n^2, let m be the index of the strongest
+    event and A_rest the w-weighted mean depth of the rest. A reasonable heuristic statistic is
+    T = (A_m - A_rest) / sqrt(1/w_m + 1/sum_{n != m} w_n), rejecting when T is large relative to a
+    Bonferroni-style threshold that accounts for testing N different "strongest" choices (roughly
+    the inverse-normal quantile at 1 - 0.01/N). Treat the exact threshold as tunable, not gospel.
+  - N >= 3, transit-significance-consistency check. If all events truly share one depth, event n
+    should carry an expected share of the combined significance proportional to its own weight:
+    E_n ~ w_n / sqrt(sum(w_i^2)) * (combined significance), with w_n ~ 1/sigma_n. Comparing
+    observed per-event SNR_n against E_n with a chi-squared statistic on N degrees of freedom and
+    rejecting at p < 0.01 is a standard consistency test in this literature; Robnik et al. (2026)
+    report roughly +52% true-positive probability at fixed false-alarm probability from using a
+    fixed-p chi-squared consistency test like this one (not a threshold that scales with SNR).
+  - N >= 3, single-event-domination pre-filter. If one event accounts for the large majority of
+    the combined detection significance (very roughly 85-90% or more), treat the candidate with
+    suspicion -- scattered light and momentum-dump edges tend to produce exactly this pattern.
+  - N <= 5, long-period "nearby comparable feature" check. For each event, search a window of a
+    few transit durations around it for another dip or bump of comparable size; if one exists, the
+    event may be ordinary variability or systematics rather than a transit. This is explicitly a
+    long-period test only -- near useless once the search window starts overlapping itself at
+    short period.
+  - N = 1, no consistency veto is possible (there's only one event to compare to). Instead lean on
+    the SES's own calibrated significance plus a model-comparison check at the event itself: fit
+    the local window with a handful of alternative models (a box dip, a step, a single-cadence
+    outlier, smooth local variability) and require the transit-shaped model to win by a real
+    margin (BIC or delta-chi-squared), in the spirit of the single-transit approach in Foreman-
+    Mackey et al. (2016). Also treat events sitting right at a data-gap edge with extra suspicion.
+
+C. Segmented, gap-aware detrending. A Wotan-style sliding-window robust location filter (Tukey
+biweight, window a few times your longest trial duration) works well, but should not run as one
+continuous filter across the whole sector: split into segments at data gaps (mask cadences with a
+non-zero QUALITY flag when available, otherwise treat long NaN/outlier runs as gaps), breaking at
+gaps longer than roughly 2-3 hours, and fit/normalize each segment independently. Downweight the
+first ~0.25-0.5 day after any gap -- this is where TESS scattered-light and momentum-dump ramps
+concentrate, and an SES peak whose in-transit window straddles a segment boundary should be
+discounted or dropped rather than trusted at face value.
+
+D. What NOT to do. Do not reach for a stellar-physics-parameterized transit shape (one that
+models the star's own brightness profile across the disk) as your dip model, and do not make a
+fitted-shape badness-of-fit your primary detection statistic -- these are deliberately excluded
+directions here, not omissions. The plain box/top-hat matched filter in (A) is the intended
+starting point; a more elaborate dip shape is not what closes the gap on this benchmark.
+"""
+
+
 _REPAIR_SUFFIX = """
 Your previous response could not be parsed. Reply again with EXACTLY the format:
 <hypothesis>...</hypothesis> followed by a single ```python ... ``` fenced code block, and
 nothing else.
 """
+
+
+def build_system_prompt(include_domain_science_block: bool = False) -> str:
+    """`SYSTEM_PROMPT` unchanged (default) or `SYSTEM_PROMPT` plus `DOMAIN_SCIENCE_BLOCK` when
+    the caller's `PromptingConfig.include_domain_science_block` is on (docs/phase1_plan_draft.md
+    Section 1.5.1). Both are static text -- the whole thing is still cacheable as one 1h-TTL
+    system block (`anthropic_provider.py`); this function does not change that."""
+    if not include_domain_science_block:
+        return SYSTEM_PROMPT
+    return SYSTEM_PROMPT + "\n" + DOMAIN_SCIENCE_BLOCK
 
 
 def build_validation_repair_message(violations: list[str]) -> str:
