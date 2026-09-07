@@ -1347,3 +1347,135 @@ def test_run_funnel_stage1_rejects_immediately_on_a_preloaded_crash_without_sand
     assert result.stage_reached == "stage1"
     assert result.passed is False
     assert count["n"] == 0
+
+
+# --- Phase 1.1: "crashed" row marker (docs/phase1_plan_draft.md section 1.1, review A.7) --------
+
+
+def test_crash_tolerant_live_path_marks_row_crashed(monkeypatch, make_synthetic_light_curve):
+    """An in-worker sandbox exception (case_flux prep succeeded, the sandbox call itself raised)
+    appends a row carrying `"crashed": True` -- the marker `evolution/fitness.py::classify_miss`
+    reads to distinguish an in-worker crash from a genuine "no candidate returned" outcome."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    manifest = _manifest(["d1"], [])
+    star_cache = _PreparedStarCache()
+
+    with fn_module._InlineSandboxPool(_VALID_CANDIDATE_SOURCE, 1, _fake_sandbox_crash) as pool:
+        outcome = fn_module._run_stage(
+            _VALID_CANDIDATE_SOURCE,
+            manifest.stars_in_split(SplitName.DEV),
+            ".",
+            1,
+            FunnelConfig(),
+            300.0,
+            star_cache,
+            pool,
+            crash_tolerant=True,
+            stage_name="stage2",
+        )
+
+    assert outcome.rows  # case_flux prep succeeded -> a row was appended, not silently dropped
+    assert all(row["crashed"] is True for row in outcome.rows)
+    assert all(row["top_score"] is None for row in outcome.rows)
+
+
+def test_crash_tolerant_resume_path_marks_row_crashed(monkeypatch, make_synthetic_light_curve):
+    """The resume-reconstruction path (`completed_rows`, from a prior attempt's persisted
+    `evaluation_events`) must carry the same `"crashed": True` marker for a row whose prior status
+    was 'crashed' -- both row-append sites need it, not just the live one."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    manifest = _manifest(["d1"], [])
+    star_cache = _PreparedStarCache()
+
+    completed_rows = {
+        ("d1", "easy", 1): {
+            "status": "crashed",
+            "elapsed_seconds": 1.0,
+            "injected_rp_rs": 0.1,
+            "true_period_days": _FIXED_PERIOD,
+            "recovered_period_days": None,
+        }
+    }
+
+    with fn_module._InlineSandboxPool(
+        _VALID_CANDIDATE_SOURCE, 1, _fake_sandbox_always_correct
+    ) as pool:
+        outcome = fn_module._run_stage(
+            _VALID_CANDIDATE_SOURCE,
+            manifest.stars_in_split(SplitName.DEV),
+            ".",
+            1,
+            FunnelConfig(),
+            300.0,
+            star_cache,
+            pool,
+            crash_tolerant=True,
+            cases=(fn_module.DEFAULT_CASES[0],),
+            seeds=(1,),
+            stage_name="stage2",
+            completed_rows=completed_rows,
+        )
+
+    assert len(outcome.rows) == 1
+    assert outcome.rows[0]["crashed"] is True
+    assert outcome.rows[0]["top_score"] is None
+
+
+def test_normal_row_does_not_carry_crashed_key(monkeypatch, make_synthetic_light_curve):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    manifest = _manifest(["d1"], [])
+    star_cache = _PreparedStarCache()
+
+    with fn_module._InlineSandboxPool(
+        _VALID_CANDIDATE_SOURCE, 1, _fake_sandbox_always_correct
+    ) as pool:
+        outcome = fn_module._run_stage(
+            _VALID_CANDIDATE_SOURCE,
+            manifest.stars_in_split(SplitName.DEV),
+            ".",
+            1,
+            FunnelConfig(),
+            300.0,
+            star_cache,
+            pool,
+            crash_tolerant=True,
+            stage_name="stage2",
+        )
+
+    assert outcome.rows
+    assert all("crashed" not in row for row in outcome.rows)
+
+
+def test_run_funnel_crash_tolerant_stage3_row_carries_marker_and_replay_still_works(
+    monkeypatch, make_synthetic_light_curve
+):
+    """End-to-end via `run_funnel`: a single tolerated stage3 crash lands in the persisted
+    `stage3_raw_rows` with the marker, alongside normal rows lacking it -- and existing consumers
+    that index by name (recall_score_from_recall_by_case, control_scores/partial_auc) still work
+    with the extra key present."""
+    from meridia.evolution.fitness import control_scores, partial_auc
+
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _make_indexed_crash_sandbox({12}))
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=1),
+        300.0,
+        champion_recall_score=None,
+    )
+
+    assert result.stage_reached == "stage3"
+    assert result.passed is True
+    crashed_rows = [r for r in result.stage3_raw_rows if r.get("crashed")]
+    normal_rows = [r for r in result.stage3_raw_rows if not r.get("crashed")]
+    assert len(crashed_rows) == 1
+    assert normal_rows  # most rows are unaffected
+    assert all("crashed" not in row for row in normal_rows)
+    # Downstream consumers index by name -- must tolerate the extra key without error.
+    assert control_scores(result.stage3_raw_rows) is not None
+    assert partial_auc(result.stage3_raw_rows, 0.5) is not None

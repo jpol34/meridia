@@ -1410,6 +1410,37 @@ class EvolutionStore:
             for row in rows
         ]
 
+    def get_stage3_raw_rows_for_candidate_ids(
+        self, candidate_ids: list[int]
+    ) -> dict[int, list[dict]]:
+        """Batch stage3_raw_rows lookup for a specific set of candidate ids -- unlike
+        `get_stage3_candidates` (whole-DB, built for replay.py's counterfactual re-scoring), this
+        is the narrow accessor Phase 1.1's per-generation prompt snapshot needs: only the
+        parent/inspiration candidate ids actually being shown to slots THIS generation
+        (evolution/loop.py::run_evolution), never all sampleable archive entries.
+
+        `WHERE candidate_id IN (...) AND stage = 'stage3' AND stage3_raw_rows IS NOT NULL`. An id
+        with no matching row (no stage3 row yet, or its stage3_raw_rows is NULL) is simply absent
+        from the returned dict -- callers degrade gracefully via `.get(id)`. `candidate_ids` is
+        chunked at 500 per query to stay under SQLite's default bound-parameter limit."""
+        if not candidate_ids:
+            return {}
+        result: dict[int, list[dict]] = {}
+        chunk_size = 500
+        with self._lock:
+            for start in range(0, len(candidate_ids), chunk_size):
+                chunk = candidate_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    "SELECT candidate_id, stage3_raw_rows FROM candidate_metrics "
+                    f"WHERE candidate_id IN ({placeholders}) AND stage = 'stage3' "
+                    "AND stage3_raw_rows IS NOT NULL",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    result[row["candidate_id"]] = json.loads(row["stage3_raw_rows"])
+        return result
+
     def get_baseline_row_sets(self) -> list[dict]:
         """All cached baseline validation row sets with their scope hashes -- replay seeds each
         scope's counterfactual archive with the BLS baseline's own rows, exactly as the live loop

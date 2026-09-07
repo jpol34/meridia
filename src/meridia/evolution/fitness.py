@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -318,3 +319,183 @@ def score_rows(rows: list[dict], q: float, universe: list[ItemKey]) -> ScoredRow
         recall_by_case=thresholded_recall_by_case(rows, q),
         signature=behavioral_signature(rows, tau, universe),
     )
+
+
+# --- Phase 1.1: concrete per-example misses ----------------------------------------------------
+#
+# MissKind deliberately has FOUR members, not five: docs/phase1_plan_draft.md's original draft
+# proposed a fifth kind, "harmonic_alias", for a recovered_period_days that lands near a small
+# rational multiple (m/n) of true_period_days but which classify_recovery (evaluation/recovery.py)
+# did NOT accept as a harmonic (n outside [2, max_harmonic=4], or outside the 3% tolerance).
+# docs/phase1_plan_review.md section C (adopted, see phase1_plan_draft.md's "Judgment calls
+# resolved") dropped that as a distinct class: the 3% tolerance and m,n<=6 bound are arbitrary and
+# add test surface for no decision the LLM would make differently. A harmonic-ratio miss is
+# therefore classified as plain "wrong_period" -- but ConcreteMiss.period_ratio still carries the
+# ratio, so a 1.5x/2x pattern is visible in the rendered line even without a separate label.
+MissKind = Literal["crashed", "no_candidate", "below_own_threshold", "wrong_period"]
+
+
+@dataclass(frozen=True)
+class ConcreteMiss:
+    """One row this candidate missed (or found-but-didn't-trust), for prompt display
+    (llm/prompts.py::build_program_block's `concrete_misses` param) -- the "specific cases this
+    program misses" table (docs/phase1_plan_draft.md section 1.1).
+
+    `nominal_depth_ppm` is deliberately named "nominal", NOT "depth_ppm": it is
+    `(injected_rp_rs ** 2) * 1e6`, the depth a purely equatorial (b=0) transit of that Rp/Rs would
+    have -- NOT the actual observed/geometric depth. docs/phase1_plan_review.md section A.6: Phase
+    0.3 diversified injections to sample impact parameter b in [0, 1] INCLUDING grazing transits
+    (injection/sampling.py), so a grazing weak injection's true observed depth is shallower than
+    `(Rp/Rs)^2` -- sometimes much shallower. The stage3 row dict does not carry
+    `inclination_deg`/`a_rs`/`duration_days` needed to compute a real geometric depth (funnel.py
+    drops them from the row even though `EvaluationEvent` has them), and the review's judgment
+    call (given this PR's scope/risk) is to label the field honestly as nominal rather than take on
+    the schema-shape risk of threading those fields through both the live-write and
+    resume-reconstruction row-append sites. This also means the "shallowest first" depth ordering
+    within a miss-kind (see `concrete_misses`) is a NOMINAL-depth ordering, which is fine as long
+    as it's labeled -- which it is, both here and in the rendered prompt text."""
+
+    tic_id: str
+    seed: int
+    case: str
+    kind: MissKind
+    nominal_depth_ppm: float | None
+    true_period_days: float | None
+    recovered_period_days: float | None
+    period_ratio: float | None  # recovered / true; None if either is missing (or true == 0)
+    top_score: float | None
+    tau: float | None  # this candidate's own tau_q (matched_fpr_threshold), for context
+    status: str | None  # raw row status ("exact" / "harmonic" / "not_recovered" / None)
+
+
+def classify_miss(row: dict, tau: float) -> MissKind | None:
+    """Classify one non-control stage3 row as a miss kind, or None when the row is actually a
+    thresholded recovery (not a miss at all). Order of checks (most-diagnostic-first):
+
+    1. `row.get("crashed", False)` -> "crashed". The `crashed` key is a Phase 1.1 addition to the
+       row dict (funnel.py, both the live-write and resume-reconstruction sites) marking a row
+       that was appended after an IN-WORKER sandbox exception. A row with no `crashed` key (every
+       row persisted before this PR) is treated as `False` -- back-compat for legacy rows.
+
+       IMPORTANT LIMITATION (docs/phase1_plan_review.md section A.7): this can only ever catch
+       IN-WORKER exceptions, because that is the only crash path that still produces a row to
+       classify. When the sandbox worker POOL kills a candidate itself -- a timeout or an OOM,
+       resolved via `sandbox/pool.py::_handle_dead_worker` / the pool's own monitor loop -- the
+       work item resolves with `case_flux_result=None`, `true_period` is unknown, and
+       `funnel.py`'s crash-row append is gated on `true_period is not None`: NO ROW IS EVER
+       APPENDED for that case. Such pool-level kills are therefore not merely misclassified here,
+       they are structurally INVISIBLE to `classify_miss`/`concrete_misses` -- there is no row in
+       `stage3_raw_rows` for them to look at. This is a real, permanent limitation of computing
+       misses from `stage3_raw_rows` alone; fixing it would mean sourcing crash info from
+       `evaluation_events` instead (a bigger change, out of scope for this PR per the review).
+    2. `top_score is None` -> "no_candidate": the candidate returned no detection at all.
+    3. `status` in the recovered statuses and `top_score < tau` -> "below_own_threshold": found it,
+       but its own score didn't clear its own detection threshold.
+    4. Otherwise, if `status` is in the recovered statuses (so top_score >= tau): this is a real
+       recovery, not a miss -- returns None.
+    5. Otherwise -> "wrong_period" (covers `status == "not_recovered"` with any top_score,
+       including a recovered_period_days that happens to be a rational multiple of true_period_days
+       -- see the MissKind docstring on why that is not a separate class)."""
+    if row.get("crashed", False):
+        return "crashed"
+    top_score = row.get("top_score")
+    if top_score is None:
+        return "no_candidate"
+    status = row.get("status")
+    if status in _RECOVERED_STATUSES:
+        if float(top_score) < tau:
+            return "below_own_threshold"
+        return None  # genuinely recovered above its own threshold -- not a miss
+    return "wrong_period"
+
+
+# Most-actionable-first order used by concrete_misses' round-robin stratification.
+_MISS_KIND_ORDER: tuple[MissKind, ...] = (
+    "below_own_threshold",
+    "wrong_period",
+    "no_candidate",
+    "crashed",
+)
+
+
+def concrete_misses(rows: list[dict] | None, q: float, limit: int = 8) -> list[ConcreteMiss]:
+    """Up to `limit` concrete per-example misses from `rows` (a candidate's `stage3_raw_rows`),
+    for prompt display. Pure, deterministic, no RNG. Non-control rows only. `tau` is derived via
+    `matched_fpr_threshold(rows, q)`; returns `[]` when `rows` is empty/None, when `limit <= 0`
+    (the "0 = off" convention shared with `PromptingConfig.concrete_misses_limit`), or when `tau`
+    is undefined (no control rows at all).
+
+    Stratified across whichever miss kinds are actually present: round-robin over
+    `_MISS_KIND_ORDER` (below_own_threshold, wrong_period, no_candidate, crashed --
+    most-actionable-first, see `classify_miss`'s docstring for the rationale), taking one item per
+    kind per round until `limit` is reached. Within a kind, items are sorted ascending by
+    `nominal_depth_ppm` (shallowest first -- the weak tier is where recall is lost; missing depths
+    sort last), ties broken by `(tic_id, seed, case)` for full determinism regardless of input
+    order."""
+    if not rows or limit <= 0:
+        return []
+    tau = matched_fpr_threshold(rows, q)
+    if tau is None:
+        return []
+
+    misses_by_kind: dict[MissKind, list[ConcreteMiss]] = {k: [] for k in _MISS_KIND_ORDER}
+    for row in rows:
+        if row.get("case") == CONTROL_CASE:
+            continue
+        kind = classify_miss(row, tau)
+        if kind is None:
+            continue
+        injected_rp_rs = row.get("injected_rp_rs")
+        nominal_depth_ppm = (
+            (float(injected_rp_rs) ** 2) * 1e6 if injected_rp_rs is not None else None
+        )
+        true_period = row.get("true_period_days")
+        recovered_period = row.get("recovered_period_days")
+        ratio = (
+            recovered_period / true_period
+            if recovered_period is not None and true_period is not None and true_period != 0
+            else None
+        )
+        top_score = row.get("top_score")
+        misses_by_kind[kind].append(
+            ConcreteMiss(
+                tic_id=str(row.get("tic_id")),
+                seed=int(row.get("seed")),
+                case=str(row.get("case")),
+                kind=kind,
+                nominal_depth_ppm=nominal_depth_ppm,
+                true_period_days=true_period,
+                recovered_period_days=recovered_period,
+                period_ratio=ratio,
+                top_score=float(top_score) if top_score is not None else None,
+                tau=tau,
+                status=row.get("status"),
+            )
+        )
+
+    for kind in _MISS_KIND_ORDER:
+        misses_by_kind[kind].sort(
+            key=lambda m: (
+                m.nominal_depth_ppm if m.nominal_depth_ppm is not None else math.inf,
+                m.tic_id,
+                m.seed,
+                m.case,
+            )
+        )
+
+    result: list[ConcreteMiss] = []
+    cursor = dict.fromkeys(_MISS_KIND_ORDER, 0)
+    while len(result) < limit:
+        appended = False
+        for kind in _MISS_KIND_ORDER:
+            bucket = misses_by_kind[kind]
+            i = cursor[kind]
+            if i < len(bucket):
+                result.append(bucket[i])
+                cursor[kind] = i + 1
+                appended = True
+                if len(result) >= limit:
+                    break
+        if not appended:
+            break
+    return result

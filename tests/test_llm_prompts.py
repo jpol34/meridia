@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from meridia.evolution.fitness import ConcreteMiss
 from meridia.llm.prompts import (
     DOMAIN_SCIENCE_BLOCK,
     SYSTEM_PROMPT,
@@ -121,6 +122,94 @@ def test_build_program_block_control_summary_ignored_without_pauc_tau():
         control_score_summary={"n": 10, "median": 1.0, "p90": 2.0, "max": 3.0, "n_no_candidate": 0},
     )
     assert "control scores" not in block
+
+
+# --- Phase 1.1: concrete_misses rendering -------------------------------------------------------
+
+
+def test_build_program_block_concrete_misses_none_or_empty_renders_nothing():
+    block_none = build_program_block(
+        "PARENT program", "DETECTOR = None", "an idea", 0.3, None, None, concrete_misses=None
+    )
+    assert "Specific cases this program misses" not in block_none
+
+    block_empty = build_program_block(
+        "PARENT program", "DETECTOR = None", "an idea", 0.3, None, None, concrete_misses=[]
+    )
+    assert "Specific cases this program misses" not in block_empty
+
+
+def test_build_program_block_concrete_misses_renders_nominal_depth_wording():
+    """A.6 (docs/phase1_plan_review.md): the rendered line must say 'nominal depth', never bare
+    'depth' -- a grazing-transit injection's true observed depth is shallower than (Rp/Rs)^2."""
+    misses = [
+        ConcreteMiss(
+            tic_id="1234567",
+            seed=3,
+            case="weak",
+            kind="below_own_threshold",
+            nominal_depth_ppm=310.0,
+            true_period_days=7.42,
+            recovered_period_days=7.42,
+            period_ratio=1.0,
+            top_score=9.8,
+            tau=12.3,
+            status="exact",
+        ),
+        ConcreteMiss(
+            tic_id="2345678",
+            seed=1,
+            case="weak",
+            kind="wrong_period",
+            nominal_depth_ppm=280.0,
+            true_period_days=5.02,
+            recovered_period_days=7.53,
+            period_ratio=1.5,
+            top_score=15.0,
+            tau=12.3,
+            status="not_recovered",
+        ),
+        ConcreteMiss(
+            tic_id="4567890",
+            seed=4,
+            case="weak",
+            kind="no_candidate",
+            nominal_depth_ppm=250.0,
+            true_period_days=13.1,
+            recovered_period_days=None,
+            period_ratio=None,
+            top_score=None,
+            tau=12.3,
+            status=None,
+        ),
+        ConcreteMiss(
+            tic_id="5678901",
+            seed=1,
+            case="moderate",
+            kind="crashed",
+            nominal_depth_ppm=700.0,
+            true_period_days=3.0,
+            recovered_period_days=None,
+            period_ratio=None,
+            top_score=None,
+            tau=12.3,
+            status=None,
+        ),
+    ]
+    block = build_program_block(
+        "PARENT program", "DETECTOR = None", "an idea", 0.3, None, None, concrete_misses=misses
+    )
+    assert "Specific cases this program misses" in block
+    assert "tau_q=12.30" in block
+    assert "nominal depth 310 ppm" in block
+    assert "depth 310 ppm" in block and "nominal depth 310 ppm" in block
+    assert "FOUND-BUT-BELOW-THRESHOLD" in block
+    assert "WRONG PERIOD" in block
+    assert "ratio 1.50" in block
+    assert "NO CANDIDATE" in block
+    assert "CRASHED" in block
+    # Never bare "depth NNN ppm" without the "nominal" qualifier.
+    assert re.search(r"(?<!nominal )depth \d+ ppm", block) is None
 
 
 # --- 1.5: build_system_prompt / DOMAIN_SCIENCE_BLOCK -----------------------------------------
