@@ -360,6 +360,11 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     store = EvolutionStore(args.db)
+    # EvolutionStore.__init__ does NOT run migrations on its own (every production caller --
+    # cli/main.py's evolve/benchmark/replay commands -- calls init_schema() explicitly right
+    # after construction); a DB written by an older schema version (e.g. pre-Phase-1's pauc
+    # columns) would otherwise fail with "no such column" the moment this script reads it.
+    store.init_schema()
     try:
         selection_config: SelectionConfig = load_selection_config(args.selection_config)
         budgets: Budgets = load_budgets(args.budgets_config)
