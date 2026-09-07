@@ -45,6 +45,7 @@ from meridia.evolution.loop import (
 from meridia.evolution.store import EvolutionStore
 from meridia.injection.inject import InjectionParams, inject_transit
 from meridia.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
+from meridia.llm.prompt_config import PromptingConfig, load_prompting_config
 from meridia.preprocessing.clean import clean_light_curve
 from meridia.sandbox.runner import kill_all_active_sandboxes
 from meridia.utils.timing import Timer
@@ -376,6 +377,11 @@ def evolve(
     selection_config_path: Path = typer.Option(
         Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
     ),
+    prompting_config_path: Path = typer.Option(
+        Path("configs/prompting.yaml"),
+        "--prompting-config",
+        help="Phase 1 prompt-content dials YAML (llm/prompt_config.py::PromptingConfig)",
+    ),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed"),
     output_dir: Path = typer.Option(Path("output/evolve"), help="Where to write the run summary"),
     fresh_start: bool = typer.Option(
@@ -426,6 +432,11 @@ def evolve(
         if selection_config_path.exists()
         else SelectionConfig()
     )
+    prompting_config = (
+        load_prompting_config(prompting_config_path)
+        if prompting_config_path.exists()
+        else PromptingConfig()
+    )
     pricing = yaml.safe_load(pricing_config.read_text())["models"]
 
     try:
@@ -468,6 +479,7 @@ def evolve(
             funnel_config,
             pricing,
             selection_config=selection_config,
+            prompting_config=prompting_config,
             on_progress=lambda msg: typer.echo(msg),
             fresh_start=fresh_start,
             resume=resume,

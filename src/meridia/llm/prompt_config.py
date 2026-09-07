@@ -1,0 +1,38 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, ConfigDict
+
+
+class PromptingConfig(BaseModel):
+    """Dials for Phase 1's prompt-content additions (docs/ROADMAP.md, docs/phase1_plan_draft.md).
+    Every field defaults to OFF (False/0) so `configs/prompting.yaml`'s defaults reproduce
+    exactly today's prompt content -- the A/B gate compares this ("arm A") against an
+    all-on config ("arm B"); only a passing gate should ever flip these defaults (see
+    phase1_plan_draft.md Section 4's go/no-go rule). Fields are predeclared here in PR-1 for every
+    sub-phase (1.1-1.5) even though most aren't consumed until their own PR lands, so later PRs
+    only need to wire a value through, never touch this file's shape or add a migration here.
+    `extra="forbid"` catches a stale/renamed YAML key instead of silently ignoring it (same
+    rationale as SelectionConfig, archive.py)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # 1.2: render every candidate's own pAUC(q) and detection threshold tau_q in its program
+    # block, not just gated challengers.
+    show_pauc_and_tau: bool = False
+    # 1.1: max concrete per-example misses rendered in a PARENT block (0 = off).
+    concrete_misses_limit: int = 0
+    # 1.3: max recent rejected-sibling failure artifacts rendered per PARENT block (0 = off).
+    failure_artifacts_per_parent: int = 0
+    failure_artifact_lookback_generations: int = 2
+    failure_artifact_stderr_tail_chars: int = 400
+    failure_artifact_error_chars: int = 240
+    # 1.5: static SES-first/N-aware-veto/segmented-detrending domain-science block in the
+    # (cached) system prompt.
+    include_domain_science_block: bool = False
+
+
+def load_prompting_config(path: Path) -> PromptingConfig:
+    return PromptingConfig.model_validate(yaml.safe_load(Path(path).read_text()))

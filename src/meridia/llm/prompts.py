@@ -158,7 +158,10 @@ def build_generation_prompt(
     Returns `(cached_prefix, rest)` instead of one string: `archive_digest` is computed once per
     generation and is byte-identical across every one of that generation's concurrently-sampled
     candidates (see `loop.py::_evaluate_one_candidate`), unlike `parent_block`/`inspiration_block`
-    (differ per slot) and `budget_summary` (changes call-to-call). The caller puts `cached_prefix`
+    (differ per slot). `budget_summary` is ALSO computed once per generation, pre-fan-out (Phase
+    1.4, `loop.py::_budget_summary`) -- it reports spend/calls as of generation start, not live,
+    so repair-retry continuations within one candidate see the same number as attempt 0. The
+    caller puts `cached_prefix`
     in its own message content block with a `cache_control` breakpoint so those concurrent
     candidates -- and a candidate's own repair-retry continuations -- can share a cache read on it
     instead of reprocessing it from scratch every call. It has to be the prefix (not any other
