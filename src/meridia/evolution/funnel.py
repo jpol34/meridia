@@ -276,7 +276,7 @@ class CandidateFunnelResult:
     runtime_exceeded: bool
     static_violations: list[str]
     # Raw (pre-aggregation) stage3 rows -- carries tic_id/seed/case/status per evaluation, needed
-    # by evolution/context.py::paired_significance_test to pair a candidate's stage3 results
+    # by evolution/statistics.py::paired_bootstrap_delta to pair a candidate's stage3 results
     # against the champion's on identical (tic_id, seed, case) items. None unless stage3 actually
     # ran (even if it then rejected -- a crash-tolerant reject still has real rows to compare).
     stage3_raw_rows: list[dict] | None = None

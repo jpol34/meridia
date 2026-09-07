@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-# Statuses that count as a recovery, matching context.py::paired_significance_test's set.
+# Statuses that count as a recovery, matching context.py::_RECOVERED_STATUSES.
 _RECOVERED_STATUSES = ("exact", "harmonic")
 # The cases fitness (and signatures) are computed over -- same pair recall_score uses.
 FITNESS_CASES = ("weak", "moderate")

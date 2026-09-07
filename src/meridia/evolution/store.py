@@ -1072,6 +1072,8 @@ class EvolutionStore:
         raise NotImplementedError("evaluation_events retention policy is not implemented yet")
 
     def get_recent_candidates(self, n: int) -> list[dict]:
+        """Test-only accessor; no production caller (its former caller,
+        context.py::summarize_recent_candidates, was dead code and removed)."""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT c.id, c.generation, c.hypothesis, c.status, "

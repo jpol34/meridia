@@ -28,8 +28,8 @@ class Budgets(BaseModel):
     max_concurrent_candidates: int = 4
     # Nothing stops the LLM from proposing a candidate whose source is identical (or
     # near-identical after whitespace normalization) to one already tried earlier in the run --
-    # `summarize_recent_candidates` only shows the last 5, so a repeat of anything older is
-    # invisible to the prompt. When True, a candidate whose normalized source exactly matches an
+    # the recent-candidates prompt content only shows a handful of recent attempts, so a repeat
+    # of anything older is invisible to the prompt. When True, a candidate whose normalized source exactly matches an
     # already-tried candidate's is skipped before the (expensive, minutes-long) funnel runs --
     # recorded as status "skipped_duplicate", still gets a candidate_id/lineage row, but never
     # scored. Deliberately exact-match only (not fuzzy/AST similarity) -- a looser similarity

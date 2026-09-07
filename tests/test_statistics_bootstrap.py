@@ -10,14 +10,66 @@ is far outside noise.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import pytest
+from scipy.stats import binomtest
 
-from meridia.evolution.context import paired_significance_test
 from meridia.evolution.statistics import holm_reject, paired_bootstrap_delta
 
 N_STARS = 27
 SEEDS = (42, 1042)
+
+_SIGNIFICANCE_CASES = ("weak", "moderate")
+_RECOVERED_STATUSES = {"exact", "harmonic"}
+
+
+@dataclass
+class _SignificanceResult:
+    significant: bool
+    p_value: float
+    n_discordant: int
+
+
+def _paired_significance_test(
+    champion_rows: list[dict], candidate_rows: list[dict], alpha: float = 0.05
+) -> _SignificanceResult:
+    """The old procedure this test module measures against: McNemar's exact test (via
+    scipy.stats.binomtest) on champion vs. candidate stage3 results, paired by (tic_id, seed,
+    case) identity present on both sides. Kept here only as the "old" arm of
+    test_type_one_error_old_vs_new -- production code uses statistics.py::paired_bootstrap_delta
+    + holm_reject instead (see RESEARCH_LOG.md for why)."""
+    champion_by_key = {
+        (row["tic_id"], row["seed"], row["case"]): row["status"]
+        for row in champion_rows
+        if row.get("case") in _SIGNIFICANCE_CASES
+    }
+    candidate_by_key = {
+        (row["tic_id"], row["seed"], row["case"]): row["status"]
+        for row in candidate_rows
+        if row.get("case") in _SIGNIFICANCE_CASES
+    }
+    shared_keys = champion_by_key.keys() & candidate_by_key.keys()
+
+    b = 0  # champion recovered, candidate did not
+    c = 0  # candidate recovered, champion did not
+    for key in shared_keys:
+        champion_recovered = champion_by_key[key] in _RECOVERED_STATUSES
+        candidate_recovered = candidate_by_key[key] in _RECOVERED_STATUSES
+        if champion_recovered and not candidate_recovered:
+            b += 1
+        elif candidate_recovered and not champion_recovered:
+            c += 1
+
+    n_discordant = b + c
+    if n_discordant == 0:
+        return _SignificanceResult(significant=False, p_value=1.0, n_discordant=0)
+
+    p_value = float(binomtest(min(b, c), n_discordant, 0.5).pvalue)
+    return _SignificanceResult(
+        significant=bool(p_value < alpha), p_value=p_value, n_discordant=n_discordant
+    )
 
 
 def _row_set(
@@ -135,7 +187,7 @@ def test_type_one_error_old_vs_new():
 
         # OLD: pick the argmax by raw recall, McNemar it, uncorrected.
         best = max(challengers, key=recall)
-        sig = paired_significance_test(champion, best, alpha=alpha)
+        sig = _paired_significance_test(champion, best, alpha=alpha)
         if sig.significant and recall(best) > recall(champion):
             old_rejections += 1
 
