@@ -81,6 +81,18 @@ def paired_bootstrap_delta(
     resulting discreteness at small star counts is accepted and disclosed. The two-sided p-value
     uses (count+1)/(n_resamples+1) smoothing so it is never exactly 0 at finite B.
 
+    Phase 2.4 (B4a): mid-p tie correction. A resampled delta landing EXACTLY at 0.0 (a real,
+    non-negligible occurrence at this project's small star counts and coarse threshold-matched
+    recall, which only takes values on a small discrete grid) previously counted toward BOTH
+    `n_le` and `n_ge` -- the standard exact-test convention, but one that makes the two-sided
+    p-value systematically conservative (inflated) whenever ties are common, because every tied
+    resample inflates whichever tail ends up smaller. The mid-p correction instead splits each
+    tie 0.5/0.5 between the two tails (the standard fix for this exact defect in small-sample
+    paired/sign tests) -- a resample at 0 contributes half a count to `n_le` and half to `n_ge`
+    rather than a full count to both. This is provably less conservative than the uncorrected
+    version whenever ties occur (see `tests/test_evolution_statistics.py`'s hand-constructed
+    tied-sample case) and identical to it whenever they don't.
+
     Only stars present in BOTH candidates' rows participate (paired comparison). Returns None if
     fewer than 2 shared stars, or if F(q) is undefined for either candidate on the shared stars
     (no control rows)."""
@@ -122,8 +134,15 @@ def paired_bootstrap_delta(
         deltas.append(0.0 if delta is None else delta)
 
     deltas_arr = np.asarray(deltas)
-    n_le = int(np.sum(deltas_arr <= 0.0))
-    n_ge = int(np.sum(deltas_arr >= 0.0))
+    n_lt = int(np.sum(deltas_arr < 0.0))
+    n_gt = int(np.sum(deltas_arr > 0.0))
+    n_eq = int(np.sum(deltas_arr == 0.0))
+    # Mid-p: each exact tie contributes half a count to EACH tail instead of a full count to
+    # BOTH (the uncorrected/conservative convention) -- see this function's docstring. `n_le`/
+    # `n_ge` below are therefore floats, not counts of resamples; `n_discordant` (below) rounds
+    # for a human-readable integer, matching what promotion_attempts.n_discordant already stores.
+    n_le = n_lt + 0.5 * n_eq
+    n_ge = n_gt + 0.5 * n_eq
     p_value = min(1.0, 2.0 * (min(n_le, n_ge) + 1) / (n_resamples + 1))
 
     return PairedBootstrapResult(
@@ -133,7 +152,7 @@ def paired_bootstrap_delta(
         ci_upper=float(np.percentile(deltas_arr, 100 * (1 - alpha / 2))),
         n_stars=len(shared),
         n_resamples=n_resamples,
-        n_discordant=min(n_le, n_ge),
+        n_discordant=round(min(n_le, n_ge)),
     )
 
 

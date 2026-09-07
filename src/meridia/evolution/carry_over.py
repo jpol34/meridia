@@ -31,7 +31,7 @@ import pandas as pd
 
 from meridia.data.dataset_manifest import DatasetManifest
 from meridia.evolution.archive import ACTIVE_STATUS, BASELINE_STATUS, Archive
-from meridia.evolution.fitness import score_rows
+from meridia.evolution.fitness import partial_auc, score_rows
 from meridia.evolution.funnel import (
     FunnelConfig,
     _PreparedStarCache,
@@ -251,6 +251,13 @@ def carry_over_archive(
             generation=0,
             run_id=run_id,
             status=ACTIVE_STATUS,
+            # Without this, grid-mode novelty admission (SelectionConfig.novelty_mode == "grid")
+            # silently falls back to signature_exact for every carried-over candidate (Archive.
+            # insert's `use_grid = novelty_mode == "grid" and pauc is not None`) and the entry's
+            # `pauc` stays None forever, collapsing it into pauc_bin 0 in all future grid-cell
+            # comparisons regardless of its real score -- exactly the scope/run boundary carry-over
+            # exists to cross cleanly.
+            pauc=partial_auc(funnel_result.stage3_raw_rows, selection_config.q),
         )
         store.update_stage3_fitness(
             new_candidate_id, scored.fitness, scored.q, scored.threshold, scored.signature

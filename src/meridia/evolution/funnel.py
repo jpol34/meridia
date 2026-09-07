@@ -33,6 +33,31 @@ from meridia.sandbox.runner import (
 from meridia.sandbox.validate import validate_candidate_source
 
 
+def _estimate_star_noise_ppm(flux: np.ndarray) -> float | None:
+    """Robust photometric noise-floor estimate for a cleaned (normalized-to-~1.0), NOT-yet
+    injected flux array, in parts-per-million -- Phase 2.4 (B3)'s SNR-plumbing prerequisite
+    (docs/phase2_plan.md's corrected B3 analysis): a graded difficulty/SNR axis for a future
+    isotonic completeness-curve fitness aggregation needs a per-star noise scale, which nothing
+    in this codebase computed before this PR (confirmed via full-file grep -- genuinely new,
+    unlike inclination_deg/a_rs/duration_days below, which were already computed and just not
+    threaded through).
+
+    Uses the median absolute deviation (MAD), scaled by the standard 1.4826 factor to a
+    Gaussian-equivalent sigma, rather than a raw standard deviation -- MAD is robust to the
+    occasional un-cleaned outlier/systematic a raw std would inflate. Computed on the RAW cleaned
+    flux (before any transit injection/control-scrambling), so it reflects this star's intrinsic
+    photometric noise floor, not a property of any one injected case. Returns None for a
+    degenerate (empty or entirely non-finite) flux array rather than raising -- a missing noise
+    estimate should degrade gracefully (star_noise_ppm stays NULL downstream), not crash a whole
+    candidate evaluation over a display/future-feature field."""
+    finite = flux[np.isfinite(flux)]
+    if finite.size == 0:
+        return None
+    median = float(np.median(finite))
+    mad = float(np.median(np.abs(finite - median)))
+    return mad * 1.4826 * 1e6
+
+
 @dataclass
 class CaseFluxResult:
     """Return type of `_PreparedStarCache.get_or_prepare_case_flux`. Beyond the flux array a
@@ -40,7 +65,12 @@ class CaseFluxResult:
     (inclination_deg/a_rs/duration_days) behind it -- previously computed and discarded once
     `case_flux` was produced. `meridia serve`'s live particle-viewer PoC needs these to
     animate the actual star+planet orbit for a clicked evaluation, not just its period/radius
-    ratio. All three (plus true_period_days) are None for control (non-injected) cases."""
+    ratio. All three (plus true_period_days) are None for control (non-injected) cases.
+
+    `star_noise_ppm` (Phase 2.4 / B3 prerequisite): the STAR's photometric noise floor
+    (`_estimate_star_noise_ppm`, computed once per (star, seed) in `get_or_prepare`, independent
+    of `case` -- unlike the other fields here, it is populated for control cases too, since noise
+    is a property of the star/light-curve, not of whether a transit was injected)."""
 
     time: np.ndarray
     flux: np.ndarray
@@ -49,6 +79,7 @@ class CaseFluxResult:
     inclination_deg: float | None
     a_rs: float | None
     duration_days: float | None
+    star_noise_ppm: float | None = None
 
 
 class _PreparedStarCache:
@@ -135,7 +166,8 @@ class _PreparedStarCache:
                     )
                     time_arr, flux_arr, flux_err, _report = clean_light_curve(lc)
                     base_params = sample_base_params(entry.tic_id, time_arr, seed)
-                    outcome["value"] = (time_arr, flux_arr, flux_err, base_params)
+                    star_noise_ppm = _estimate_star_noise_ppm(flux_arr)
+                    outcome["value"] = (time_arr, flux_arr, flux_err, base_params, star_noise_ppm)
                 except Exception as exc:  # noqa: BLE001 -- re-raised on the caller's thread below
                     outcome["error"] = exc
 
@@ -173,7 +205,7 @@ class _PreparedStarCache:
         -- see the class docstring."""
         is_control = case.rp_rs is None
         prepare_seed = seed if is_control else sd
-        time_arr, flux_arr, flux_err, base_params = self.get_or_prepare(
+        time_arr, flux_arr, flux_err, base_params, star_noise_ppm = self.get_or_prepare(
             entry, cache_dir, prepare_seed
         )
 
@@ -198,6 +230,7 @@ class _PreparedStarCache:
                     inclination_deg=None,
                     a_rs=None,
                     duration_days=None,
+                    star_noise_ppm=star_noise_ppm,
                 )
             else:
                 params = replace(base_params, rp_rs=case.rp_rs)
@@ -220,6 +253,7 @@ class _PreparedStarCache:
                     inclination_deg=params.inclination_deg,
                     a_rs=params.a_rs,
                     duration_days=duration_days,
+                    star_noise_ppm=star_noise_ppm,
                 )
 
             with self._meta_lock:
@@ -371,6 +405,11 @@ class EvaluationEvent:
     inclination_deg: float | None = None
     a_rs: float | None = None
     duration_days: float | None = None
+    # Phase 2.4 (B3 prerequisite): the STAR's photometric noise floor (`_estimate_star_noise_ppm`)
+    # -- unlike the three fields above, populated for control evaluations too (noise is a
+    # property of the star, not of whether a transit was injected). See
+    # `evaluation_events.star_noise_ppm`'s migration comment in store.py.
+    star_noise_ppm: float | None = None
 
 
 def _run_stage(
@@ -516,6 +555,12 @@ def _run_stage(
                             # omit the key entirely (row.get("crashed", False) everywhere it's read)
                             # to keep persisted JSON size flat.
                             "crashed": True,
+                            # Phase 2.4 (B3 prerequisite): threaded through from the resumed
+                            # evaluation_events row -- see get_completed_evaluation_rows' SELECT.
+                            "inclination_deg": ev.get("inclination_deg"),
+                            "a_rs": ev.get("a_rs"),
+                            "duration_days": ev.get("duration_days"),
+                            "star_noise_ppm": ev.get("star_noise_ppm"),
                         }
                     )
                 continue
@@ -529,6 +574,10 @@ def _run_stage(
                     "recovered_period_days": ev["recovered_period_days"],
                     "status": ev["status"],
                     "top_score": ev["score"],
+                    "inclination_deg": ev.get("inclination_deg"),
+                    "a_rs": ev.get("a_rs"),
+                    "duration_days": ev.get("duration_days"),
+                    "star_noise_ppm": ev.get("star_noise_ppm"),
                 }
             )
     else:
@@ -588,6 +637,7 @@ def _run_stage(
                 inclination_deg=case_flux_result.inclination_deg if case_flux_result else None,
                 a_rs=case_flux_result.a_rs if case_flux_result else None,
                 duration_days=case_flux_result.duration_days if case_flux_result else None,
+                star_noise_ppm=case_flux_result.star_noise_ppm if case_flux_result else None,
             )
         )
 
@@ -643,6 +693,19 @@ def _run_stage(
                         "top_score": None,
                         # Phase 1.1: see the resume-path append above for the marker's rationale.
                         "crashed": True,
+                        # Phase 2.4 (B3 prerequisite): see CaseFluxResult's docstring -- these
+                        # were already computed by star_cache.get_or_prepare_case_flux, just not
+                        # previously threaded into the row dict fitness.py/archive.py consume.
+                        "inclination_deg": (
+                            case_flux_result.inclination_deg if case_flux_result else None
+                        ),
+                        "a_rs": case_flux_result.a_rs if case_flux_result else None,
+                        "duration_days": (
+                            case_flux_result.duration_days if case_flux_result else None
+                        ),
+                        "star_noise_ppm": (
+                            case_flux_result.star_noise_ppm if case_flux_result else None
+                        ),
                     }
                 )
         else:
@@ -667,6 +730,14 @@ def _run_stage(
                     "recovered_period_days": top.period_days if top else None,
                     "status": status.value if status else None,
                     "top_score": top.score if top else None,
+                    "inclination_deg": (
+                        case_flux_result.inclination_deg if case_flux_result else None
+                    ),
+                    "a_rs": case_flux_result.a_rs if case_flux_result else None,
+                    "duration_days": (case_flux_result.duration_days if case_flux_result else None),
+                    "star_noise_ppm": (
+                        case_flux_result.star_noise_ppm if case_flux_result else None
+                    ),
                 }
             )
 

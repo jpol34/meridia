@@ -431,6 +431,31 @@ _MIGRATIONS = [
     # Both NULL for every parent_samples row inserted before this migration.
     "ALTER TABLE parent_samples ADD COLUMN direction TEXT",
     "ALTER TABLE parent_samples ADD COLUMN digest_sample_ids TEXT",
+    # Phase 2.4 (B4b): optimizer's-curse re-evaluation. A promoted champion's stored `fitness` is
+    # the MAX of several noisy per-seed estimates -- biased upward by construction
+    # (regression-to-the-mean applies to any max-of-noisy-samples selection). These columns hold
+    # a de-biased re-score of the champion's own representative `source_code` against FRESH
+    # injection seeds (seeds that had no chance to be selected FOR by the promotion decision) --
+    # see evolution/champion_reeval.py for the function that populates them and why it builds on
+    # carry_over.py's pattern (run_funnel against stored source under a different seed) rather
+    # than replay.py's crash-resume path (continues at the SAME seeds -- wrong precedent here).
+    # NULL until a champion has actually been re-evaluated at least once; never backfilled for
+    # legacy rows. `reeval_candidate_id` points at the synthetic candidate row the re-eval
+    # created (same store.insert_candidate/insert_metrics path every real candidate uses), so its
+    # stage3_raw_rows are queryable/pairable via candidate_metrics like any other candidate's.
+    "ALTER TABLE archive ADD COLUMN reeval_fitness REAL",
+    "ALTER TABLE archive ADD COLUMN reeval_pauc REAL",
+    "ALTER TABLE archive ADD COLUMN reeval_candidate_id INTEGER",
+    "ALTER TABLE archive ADD COLUMN reeval_at TEXT",
+    # Phase 2.4 (B3 prerequisite): a graded difficulty/SNR axis for a future isotonic
+    # completeness-curve fitness aggregation (B3 itself, deferred -- see docs/phase2_plan.md and
+    # this PR's final report) needs a per-star noise scale, which nothing in this codebase
+    # computed before this PR (confirmed via full-file grep -- genuinely new, unlike
+    # inclination_deg/a_rs/duration_days above, which were already computed and just not threaded
+    # through). funnel.py::_estimate_star_noise_ppm computes it once per (star, seed); populated
+    # for control evaluations too (noise is a property of the star, not of injection). NULL for
+    # all pre-migration rows.
+    "ALTER TABLE evaluation_events ADD COLUMN star_noise_ppm REAL",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -1052,6 +1077,7 @@ class EvolutionStore:
         inclination_deg: float | None = None,
         a_rs: float | None = None,
         duration_days: float | None = None,
+        star_noise_ppm: float | None = None,
     ) -> None:
         """INSERT OR IGNORE: see the `_DEDUP_INDEX_MIGRATIONS` comment -- a second insert for the
         same (candidate_id, stage, tic_id, case_label, seed) should never happen by construction,
@@ -1067,8 +1093,8 @@ class EvolutionStore:
             "INSERT OR IGNORE INTO evaluation_events "
             "(run_id, generation, candidate_id, tic_id, case_label, seed, stage, status, score, "
             " elapsed_seconds, created_at, injected_rp_rs, true_period_days, recovered_period_days, "
-            " inclination_deg, a_rs, duration_days) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " inclination_deg, a_rs, duration_days, star_noise_ppm) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         params = (
             run_id,
@@ -1088,6 +1114,7 @@ class EvolutionStore:
             inclination_deg,
             a_rs,
             duration_days,
+            star_noise_ppm,
         )
         with self._lock:
             if not self._execute_commit_bounded_locked(sql, params):
@@ -1245,6 +1272,12 @@ class EvolutionStore:
         pauc: float | None = None,
         pauc_gated_vs_champion_pauc: float | None = None,
         pauc_gated: bool | None = None,
+        signature: str | None = None,
+        fitness: float | None = None,
+        threshold: float | None = None,
+        recall_weak: float | None = None,
+        recall_moderate: float | None = None,
+        recall_easy: float | None = None,
     ) -> None:
         """Same behavior, shorter program -- fitness/signature are identical by construction, so
         only the representative pointer and its length change. Builds a genuinely partial SET
@@ -1265,7 +1298,18 @@ class EvolutionStore:
           recovers nothing, so for any real challenger call `pauc_gated_vs_champion_pauc` and
           `pauc_gated` are non-None together -- that pair is genuinely atomic under one flag, but
           `pauc` itself is no longer tied to it: a non-challenger replace supplies `pauc` alone
-          and must NOT touch (and must not clear) an existing `pauc_gated=True` flag."""
+          and must NOT touch (and must not clear) an existing `pauc_gated=True` flag.
+
+        - `signature`/`fitness`/`threshold`/`recall_weak`/`recall_moderate`/`recall_easy` (Phase
+          2.4 / B1, grid novelty mode ONLY): under `SelectionConfig.novelty_mode == "signature_exact"`
+          these are never passed (None, the default) -- a signature-exact cluster's representative
+          is replaced only by another candidate with the IDENTICAL signature, so fitness/threshold/
+          recall are identical by construction and there is nothing to update. Under grid mode a
+          cell can hold candidates with genuinely different signatures/fitness (see
+          `Archive.insert`'s grid-replace branch), so replacing the representative must also
+          refresh these columns or the archive row would keep showing the OLD representative's
+          scores next to the NEW representative's code/id -- each written independently
+          (whenever not None), same partial-SET-clause pattern as the rest of this method."""
         set_clauses = ["candidate_id = ?", "source_len = ?"]
         params: list = [candidate_id, source_len]
         if pauc is not None:
@@ -1276,6 +1320,24 @@ class EvolutionStore:
             set_clauses.append("pauc_gated = ?")
             params.append(pauc_gated_vs_champion_pauc)
             params.append(int(pauc_gated))
+        if signature is not None:
+            set_clauses.append("cluster_signature = ?")
+            params.append(signature)
+        if fitness is not None:
+            set_clauses.append("fitness = ?")
+            params.append(fitness)
+        if threshold is not None:
+            set_clauses.append("threshold = ?")
+            params.append(threshold)
+        if recall_weak is not None:
+            set_clauses.append("recall_weak = ?")
+            params.append(recall_weak)
+        if recall_moderate is not None:
+            set_clauses.append("recall_moderate = ?")
+            params.append(recall_moderate)
+        if recall_easy is not None:
+            set_clauses.append("recall_easy = ?")
+            params.append(recall_easy)
         params.append(archive_id)
         with self._lock:
             self._conn.execute(
@@ -1297,6 +1359,33 @@ class EvolutionStore:
             )
             self._conn.commit()
 
+    def update_archive_reeval(
+        self,
+        archive_id: int,
+        reeval_fitness: float,
+        reeval_candidate_id: int,
+        reeval_pauc: float | None = None,
+    ) -> None:
+        """Phase 2.4 (B4b): record a fresh-seed de-biased re-evaluation of an archive entry's
+        (typically the champion's) representative source. Unconditional overwrite -- a later
+        re-evaluation always supersedes an earlier one, there is no "keep the best of several
+        re-evals" semantics here (each re-eval is a fresh, independent estimate, not a candidate
+        being selected for; averaging or max-ing across re-evals would reintroduce exactly the
+        optimizer's-curse bias this feature exists to remove)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE archive SET reeval_fitness = ?, reeval_pauc = ?, reeval_candidate_id = ?, "
+                "reeval_at = ? WHERE id = ?",
+                (
+                    reeval_fitness,
+                    reeval_pauc,
+                    reeval_candidate_id,
+                    datetime.now().isoformat(),
+                    archive_id,
+                ),
+            )
+            self._conn.commit()
+
     def evict_archive_entry(self, archive_id: int) -> None:
         with self._lock:
             self._conn.execute(
@@ -1313,7 +1402,8 @@ class EvolutionStore:
                 "SELECT a.id AS archive_id, a.cluster_signature AS signature, a.candidate_id, "
                 "       a.fitness, a.threshold, a.recall_weak, a.recall_moderate, a.recall_easy, "
                 "       a.source_len, a.status, c.hypothesis, c.source_code, "
-                "       a.pauc, a.pauc_gated_vs_champion_pauc, a.pauc_gated "
+                "       a.pauc, a.pauc_gated_vs_champion_pauc, a.pauc_gated, "
+                "       a.reeval_fitness, a.reeval_pauc, a.reeval_candidate_id, a.reeval_at "
                 "FROM archive a LEFT JOIN candidates c ON c.id = a.candidate_id "
                 "WHERE a.scope_key = ? AND a.status != 'evicted' "
                 "ORDER BY a.id ASC",
@@ -1752,7 +1842,8 @@ class EvolutionStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT tic_id, case_label, seed, status, score, elapsed_seconds, "
-                "       injected_rp_rs, true_period_days, recovered_period_days "
+                "       injected_rp_rs, true_period_days, recovered_period_days, "
+                "       inclination_deg, a_rs, duration_days, star_noise_ppm "
                 "FROM evaluation_events WHERE candidate_id = ? AND stage = ? "
                 "AND (case_label = 'control' OR true_period_days IS NOT NULL)",
                 (candidate_id, stage),

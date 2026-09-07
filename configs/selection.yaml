@@ -7,24 +7,31 @@
 # the holdout endpoint, and q=0.01 is unreachable at this dataset size (docs/ENDPOINT.md).
 q: 0.10
 
-# Softmax parent-sampling temperature over cluster fitness -- THE selection-pressure dial.
-# F is in [0, 1]: at T=0.1 a 0.05 fitness edge multiplies sampling odds by ~1.65x. Anneals
-# linearly from temperature_initial to temperature_min over anneal_generations, then holds --
-# broad exploration early, sharpening exploitation late (FunSearch-style annealing).
-#
-# Raised 0.10 -> 0.25 (temperature_min 0.02 -> 0.05, same 5x initial:min ratio) on 2026-08-24:
-# a real pilot run (88185e43554240edaea9f401acbaa5af, post archive-redesign PRs #4/#5) hit
-# top2_parent_share=41.7%, tripping run_health.py's 40% over-exploitation flag -- the exact
-# concentration risk this dial exists to control. Verified directionally against the real archive
-# fitness spread from that scope (tests/fixtures/pilot_archive_fitnesses.json, 32 entries incl.
-# baseline): simulate_configs() shows 0.25/0.05 roughly halves top2_share and gini vs 0.10/0.02 at
-# every generation checkpoint (gen 1/6/12). Confirm live via the next real evolve run's
-# `analyze-run`'s top2_parent_share -- this is a directional simulation over a point-in-time
-# snapshot, not a bit-exact replay (see selection_simulation.py's own documented limitation).
-temperature_initial: 0.25
-temperature_min: 0.05
-anneal_generations: 12
+# Phase 2.4 (B2): fixed-temperature rank-softmax parent-sampling temperature -- THE
+# selection-pressure dial, replacing the old temperature_initial/temperature_min/
+# anneal_generations linear anneal over raw fitness (removed: verified inert at this project's
+# actual ~4-generation run length, since that schedule assumed ~12 generations to reach its
+# floor -- see git blame for the superseded schedule and its history/rationale). Ranking first
+# and taking softmax(-rank/T) makes T scale-invariant to the archive's fitness spread (no anneal
+# schedule needed, nothing to retune per run length): T=2.0 means one rank step multiplies
+# sampling odds by ~e^0.5 = 1.65x, the same ballpark of "real pressure without collapsing onto
+# the single best cluster" the old T=0.1-over-fitness dial targeted. Recalibrate from live
+# `analyze-run` concentration metrics (top2_parent_share, gini) the same way the old
+# temperature_initial/temperature_min pair was (see git blame for that history) -- do not treat
+# 2.0 as validated beyond the synthetic/rank-based sanity checks in
+# tests/test_selection_simulation.py until a live run confirms it.
+rank_softmax_temperature: 2.0
 
 # Max behavioral clusters kept active; the lowest-F cluster is evicted first (the BLS baseline
 # cluster is never evicted). Far above realistic candidate counts at current budgets.
 archive_capacity: 32
+
+# Phase 2.4 (B1): novelty/admission test. "signature_exact" (default) is the original
+# exact-behavioral-signature clustering rule, unchanged. "grid" is the new MAP-Elites-style
+# descriptor-cell admission test -- NOT the default yet; see
+# src/meridia/evolution/archive.py::SelectionConfig.novelty_mode's docstring for the
+# selection_simulation.py replay finding this default is waiting on before flipping.
+novelty_mode: signature_exact
+novelty_grid_pauc_bins: 4
+novelty_grid_easy_recall_bins: 3
+novelty_grid_knn_k: 3
