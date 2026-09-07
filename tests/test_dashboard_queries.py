@@ -14,7 +14,7 @@ def db_path(tmp_path):
 
     store.insert_run("run1", "2026-01-01T00:00:00", 2, 2, "claude-sonnet-5", "smoke", 42)
 
-    # Generation 0: baseline champion, with raw rows for CI/FPR computation.
+    # Generation 0: baseline champion, with raw rows for CI/pAUC computation.
     baseline_rows = [
         {
             "tic_id": f"v{i}",
@@ -37,7 +37,7 @@ def db_path(tmp_path):
     ]
     store.insert_generation("run1", 0, None, 0.0, 0.5, False, 0, baseline_rows)
 
-    # Candidate 1: promoted champion of generation 1, with a better score and better FPR.
+    # Candidate 1: promoted champion of generation 1, with a better score and better pAUC.
     candidate_id = store.insert_candidate(
         1, None, "try a different window", "print('hi')", "stage3", run_id="run1"
     )
@@ -128,7 +128,7 @@ def test_load_generation_history_forward_fills_champion_raw_rows_and_computes_ci
     assert list(df["generation"]) == [0, 1]
 
     gen0 = df[df["generation"] == 0].iloc[0]
-    assert gen0["champion_fpr"] == pytest.approx(0.5)
+    assert gen0["champion_pauc"] == pytest.approx(0.5)
     assert bool(gen0["promoted"]) is False
     # Baseline champion_candidate_id is None -- fully determined recall (all not_recovered) -> CI collapses to a point.
     assert gen0["ci_lower"] == pytest.approx(0.0)
@@ -136,7 +136,7 @@ def test_load_generation_history_forward_fills_champion_raw_rows_and_computes_ci
 
     gen1 = df[df["generation"] == 1].iloc[0]
     assert bool(gen1["promoted"]) is True
-    assert gen1["champion_fpr"] == pytest.approx(0.0)
+    assert gen1["champion_pauc"] == pytest.approx(0.0)
     assert gen1["ci_lower"] == pytest.approx(1.0)
     assert gen1["ci_upper"] == pytest.approx(1.0)
 
@@ -150,15 +150,17 @@ def test_load_candidates_includes_latest_stage_and_runtime(db_path):
     assert row["total_runtime_seconds"] == pytest.approx(20.0)  # 12.0 (stage2) + 8.0 (stage3)
 
 
-def test_load_candidate_detail_includes_fpr_from_stage3_raw_rows(db_path):
+def test_load_candidate_detail_includes_pauc_from_stage3_raw_rows(db_path):
     detail = queries.load_candidate_detail(db_path, 1)
     assert detail["hypothesis"] == "try a different window"
     assert detail["status"] == "stage3"
     assert detail["total_cost_usd"] == pytest.approx(0.12)
     stage3_metric = next(m for m in detail["metrics"] if m["stage"] == "stage3")
-    # floor = 5.0 (the one recovered weak row); control rows: None (excluded), 6.0 (>=5.0, counted)
-    # -> 1 of 2 -> 0.5
-    assert stage3_metric["fpr"] == pytest.approx(0.5)
+    # fitness_q is unset on this fixture's insert_metrics call, so the default q=0.10 applies.
+    # negatives=[-inf, 6.0], positives=[5.0] (the one recovered weak row) -- with only 2 controls,
+    # the achievable FPR grid is {0, 0.5, 1.0}, coarser than q=0.10, so the interpolated TPR at
+    # FPR=0.10 is 0 and pAUC(0.10) = 0.0 (see test_fitness.py for partial_auc's own unit tests).
+    assert stage3_metric["pauc"] == pytest.approx(0.0)
 
 
 def test_load_candidate_detail_none_for_unknown_id(db_path):
@@ -301,12 +303,12 @@ def test_load_promotion_attempts_empty_run_keeps_expected_columns(tmp_path):
     assert df.empty
 
 
-def test_load_overview_metrics_computes_relative_improvement_and_fpr_comparison(db_path, tmp_path):
+def test_load_overview_metrics_computes_relative_improvement_and_pauc_comparison(db_path, tmp_path):
     metrics = queries.load_overview_metrics(db_path, tmp_path)
     assert metrics["baseline_score"] == pytest.approx(0.0)
     assert metrics["champion_score"] == pytest.approx(0.75)
-    assert metrics["baseline_fpr"] == pytest.approx(0.5)
-    assert metrics["champion_fpr"] == pytest.approx(0.0)
+    assert metrics["baseline_pauc"] == pytest.approx(0.5)
+    assert metrics["champion_pauc"] == pytest.approx(0.0)
     assert metrics["experiment_count"] == 2
     assert metrics["cumulative_llm_spend_usd"] == pytest.approx(0.12)
     assert metrics["cumulative_detector_runtime_seconds"] == pytest.approx(25.0)  # 20.0 + 5.0

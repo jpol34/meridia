@@ -31,12 +31,11 @@ from meridia.evolution.archive import (
 from meridia.evolution.budgets import Budgets, BudgetTracker
 from meridia.evolution.carry_over import carry_over_archive
 from meridia.evolution.context import (
-    false_positive_rate,
     format_recall_delta,
     monotonicity_warning,
     recall_delta_vs_baseline,
 )
-from meridia.evolution.fitness import item_universe_from_rows, unique_failures
+from meridia.evolution.fitness import item_universe_from_rows, partial_auc, unique_failures
 from meridia.evolution.funnel import (
     CandidateFunnelResult,
     EvaluationEvent,
@@ -199,7 +198,7 @@ def scope_key_for(manifest: DatasetManifest, funnel_config: FunnelConfig, seed: 
 
 def _hash_selection_config(selection: SelectionConfig) -> str:
     """Content fingerprint of the archive-selection config (q, temperature schedule,
-    fpr_regression_tolerance, ...), alongside _hash_manifest/_hash_funnel_config -- a change here
+    pauc_regression_tolerance, ...), alongside _hash_manifest/_hash_funnel_config -- a change here
     (e.g. q) makes prior fitness/threshold values not directly comparable, so resume/cache lookups
     should not silently span a config change. SelectionConfig is already a pydantic BaseModel, so
     (unlike _hash_funnel_config) no extra payload beyond model_dump_json is needed."""
@@ -240,21 +239,22 @@ class _CandidateEvalResult:
     hypothesis: str | None = None
 
 
-def _fpr_gate_note_for(entry: ArchiveEntry) -> str | None:
-    """None unless this archive representative was blocked from champion promotion for an
-    FPR regression beyond tolerance (loop.py's promotion gate, PR #43) -- see
-    llm/prompts.py::build_program_block's fpr_gate_note param."""
-    if not entry.fpr_gated:
+def _pauc_gate_note_for(entry: ArchiveEntry) -> str | None:
+    """None unless this archive representative was blocked from champion promotion for a
+    pAUC(q) regression beyond tolerance (loop.py's promotion gate, formerly the FPR gate from
+    PR #43, renamed in Phase 0.1 -- see fitness.py::partial_auc) -- see
+    llm/prompts.py::build_program_block's pauc_gate_note param."""
+    if not entry.pauc_gated:
         return None
-    fpr_text = f"{entry.fpr:.0%}" if entry.fpr is not None else "an unknown value"
+    pauc_text = f"{entry.pauc:.0%}" if entry.pauc is not None else "an unknown value"
     champion_text = (
-        f"{entry.fpr_gated_vs_champion_fpr:.0%}"
-        if entry.fpr_gated_vs_champion_fpr is not None
+        f"{entry.pauc_gated_vs_champion_pauc:.0%}"
+        if entry.pauc_gated_vs_champion_pauc is not None
         else "the champion's"
     )
     return (
-        f"this idea was blocked from becoming champion -- its false-positive rate rose to "
-        f"{fpr_text} (vs {champion_text} at the time), beyond the regression tolerance. If you "
+        f"this idea was blocked from becoming champion -- its pAUC(q) fell to "
+        f"{pauc_text} (vs {champion_text} at the time), beyond the regression tolerance. If you "
         "build on it, fix the scoring/threshold change that caused this, don't carry it forward "
         "unchanged."
     )
@@ -281,7 +281,7 @@ def _program_block_for(entry: ArchiveEntry, label: str, best: ArchiveEntry, univ
         entry.fitness,
         recall_by_case_view or None,
         failures,
-        fpr_gate_note=_fpr_gate_note_for(entry),
+        pauc_gate_note=_pauc_gate_note_for(entry),
     )
 
 
@@ -292,7 +292,7 @@ def _archive_digest(archive: Archive) -> str:
         idea = (entry.hypothesis or "").strip().splitlines()[0][:120] if entry.hypothesis else ""
         idea_part = f" -- {idea}" if idea else ""
         gate_part = (
-            f" [FPR-GATED {entry.fpr:.0%}]" if entry.fpr_gated and entry.fpr is not None else ""
+            f" [pAUC-GATED {entry.pauc:.0%}]" if entry.pauc_gated and entry.pauc is not None else ""
         )
         lines.append(f"- F={entry.fitness:.3f} ({label}){gate_part}{idea_part}")
     return "\n".join(lines)
@@ -1355,7 +1355,7 @@ def _run_evolution_locked(
             start_generation,
             champion_candidate_id,
             champion_score,
-            false_positive_rate(champion_val_rows),
+            partial_auc(champion_val_rows, selection.q),
             champion_candidate_id is not None,
             0,
             champion_val_rows,
@@ -1482,20 +1482,21 @@ def _run_evolution_locked(
         # Holm across the family -- never just the argmax.
         promoted = False
         champion_fitness_before = champion_fitness
-        # Legacy FPR (a second, different axis from F(q) -- see archive.py::SelectionConfig.
-        # fpr_regression_tolerance) computed against the CURRENT champion, before any promotion
-        # this generation reassigns champion_val_rows below. Computed BEFORE archive insertion
-        # (moved up from after it, 2026-08-24) so a challenger's own FPR-gate outcome can be
-        # tagged onto its archive entry at insertion time -- see archive.py::Archive.insert's
-        # fpr_gated param and its docstring for why this closes a real gap (an FPR-gated candidate
-        # was otherwise archived as an ordinary sampleable entry and kept getting resampled as
-        # parent/inspiration, re-deriving the same already-known-bad scoring trick).
-        champion_fpr_before = false_positive_rate(champion_val_rows)
+        # pAUC(q) (a second, different axis from F(q) -- see archive.py::SelectionConfig.
+        # pauc_regression_tolerance; formerly the legacy FPR metric, renamed in Phase 0.1)
+        # computed against the CURRENT champion, before any promotion this generation reassigns
+        # champion_val_rows below. Computed BEFORE archive insertion (moved up from after it,
+        # 2026-08-24) so a challenger's own pAUC-gate outcome can be tagged onto its archive entry
+        # at insertion time -- see archive.py::Archive.insert's pauc_gated param and its docstring
+        # for why this closes a real gap (a gated candidate was otherwise archived as an ordinary
+        # sampleable entry and kept getting resampled as parent/inspiration, re-deriving the same
+        # already-known-bad scoring trick).
+        champion_pauc_before = partial_auc(champion_val_rows, selection.q)
 
         # Archive insertion in slot order for every stage3-passing candidate (a materially
         # complete row set by construction -- crashed/timed-out stage3 runs have passed=False
         # and are recorded in the store but not archived; a partial signature is not comparable).
-        # Tuple: (result, fitness, fpr, fpr_gated) -- fpr/fpr_gated are only ever computed for
+        # Tuple: (result, fitness, pauc, pauc_gated) -- pauc/pauc_gated are only ever computed for
         # challengers (fitness > champion_fitness), always a real float/bool for those, never None.
         challengers: list[tuple[_CandidateEvalResult, float, float | None, bool | None]] = []
         for r in results:
@@ -1512,14 +1513,14 @@ def _run_evolution_locked(
             )
 
             is_challenger = scored.fitness > champion_fitness
-            candidate_fpr: float | None = None
-            fpr_gated: bool | None = None
+            candidate_pauc: float | None = None
+            pauc_gated: bool | None = None
             if is_challenger:
-                candidate_fpr = false_positive_rate(r.stage3_raw_rows)
-                fpr_gated = (
-                    candidate_fpr is not None
-                    and champion_fpr_before is not None
-                    and candidate_fpr > champion_fpr_before + selection.fpr_regression_tolerance
+                candidate_pauc = partial_auc(r.stage3_raw_rows, selection.q)
+                pauc_gated = (
+                    candidate_pauc is not None
+                    and champion_pauc_before is not None
+                    and candidate_pauc < champion_pauc_before - selection.pauc_regression_tolerance
                 )
 
             outcome = archive.insert(
@@ -1529,16 +1530,16 @@ def _run_evolution_locked(
                 r.hypothesis,
                 gen,
                 run_id,
-                fpr=candidate_fpr,
-                fpr_gated_vs_champion_fpr=champion_fpr_before if is_challenger else None,
-                fpr_gated=fpr_gated,
+                pauc=candidate_pauc,
+                pauc_gated_vs_champion_pauc=champion_pauc_before if is_challenger else None,
+                pauc_gated=pauc_gated,
             )
-            gate_suffix = " FPR-GATED" if fpr_gated else ""
+            gate_suffix = " pAUC-GATED" if pauc_gated else ""
             _log(
                 f"  candidate {r.candidate_id}: F={scored.fitness:.3f} archive={outcome}{gate_suffix}"
             )
             if is_challenger:
-                challengers.append((r, scored.fitness, candidate_fpr, fpr_gated))
+                challengers.append((r, scored.fitness, candidate_pauc, pauc_gated))
 
         if challengers:
             with ThreadPoolExecutor(
@@ -1553,7 +1554,7 @@ def _run_evolution_locked(
                         seed=_hash64(seed, "promo", gen, r.candidate_id),
                         n_resamples=4000,
                     )
-                    for r, _f, _fpr, _gated in challengers
+                    for r, _f, _pauc, _gated in challengers
                 ]
                 # Challenger order, not as_completed: Holm rejection below zips bootstrap_results
                 # against challengers positionally, and must be a deterministic function of the
@@ -1568,15 +1569,15 @@ def _run_evolution_locked(
             # challenger against an unnecessarily weak champion) does.
             rejections = holm_reject(p_values, alpha=0.10)
 
-            # fpr/fpr_gated already computed once, above, alongside archive insertion -- carried
+            # pauc/pauc_gated already computed once, above, alongside archive insertion -- carried
             # through the challengers tuple rather than recomputed here (this used to be two
             # separate dict comprehensions independently re-deriving the identical values the
             # archive-insertion loop just computed; consolidated 2026-08-24 to remove that
-            # drift risk). Every entry here is a challenger, so fpr_gated is always a real bool,
+            # drift risk). Every entry here is a challenger, so pauc_gated is always a real bool,
             # never None (see the challengers-list comment above).
             promotable = [
-                (r, f, b, p, adj_rejected, fpr, fpr_gated)
-                for (r, f, fpr, fpr_gated), b, p, adj_rejected in zip(
+                (r, f, b, p, adj_rejected, pauc, pauc_gated)
+                for (r, f, pauc, pauc_gated), b, p, adj_rejected in zip(
                     challengers, bootstrap_results, p_values, rejections, strict=False
                 )
             ]
@@ -1591,7 +1592,7 @@ def _run_evolution_locked(
                 default=None,
             )
 
-            for r, f, b, p, adj_rejected, fpr, fpr_gated in promotable:
+            for r, f, b, p, adj_rejected, pauc, pauc_gated in promotable:
                 is_winner = winner is not None and r.candidate_id == winner[0].candidate_id
                 store.insert_promotion_attempt(
                     run_id,
@@ -1609,24 +1610,26 @@ def _run_evolution_locked(
                     is_winner,
                     p_value_adjusted=p * len(p_values) if p is not None else None,
                     test_kind="paired_bootstrap_holm",
-                    fpr=fpr,
-                    champion_fpr_before=champion_fpr_before,
-                    fpr_regression_flagged=fpr_gated,
+                    pauc=pauc,
+                    champion_pauc_before=champion_pauc_before,
+                    pauc_regression_flagged=pauc_gated,
                 )
                 if not adj_rejected:
                     _log(
                         f"  candidate {r.candidate_id}: F +{f - champion_fitness_before:.4f} over champion "
                         f"but not significant under Holm (p={p:.3f}, family={len(p_values)}) -- not promoting"
                     )
-                elif fpr_gated:
+                elif pauc_gated:
+                    # pauc_gated=True only when both values were non-None (see the flip condition
+                    # above), so the unconditional format is safe.
                     _log(
-                        f"  candidate {r.candidate_id}: significant (p={p:.3f}) but FPR regressed "
-                        f"{champion_fpr_before:.1%} -> {fpr:.1%} beyond "
-                        f"tolerance ({selection.fpr_regression_tolerance:.1%}) -- gated, not promoting"
+                        f"  candidate {r.candidate_id}: significant (p={p:.3f}) but pAUC(q) fell "
+                        f"{champion_pauc_before:.1%} -> {pauc:.1%} beyond "
+                        f"tolerance ({selection.pauc_regression_tolerance:.1%}) -- gated, not promoting"
                     )
 
             if winner is not None:
-                r, f, b, p, _adj, _fpr, _gated = winner
+                r, f, b, p, _adj, _pauc, _gated = winner
                 champion_fitness = f
                 champion_score = r.recall_score if r.recall_score is not None else champion_score
                 champion_candidate_id = r.candidate_id
@@ -1648,7 +1651,7 @@ def _run_evolution_locked(
             gen,
             champion_candidate_id,
             champion_score,
-            false_positive_rate(champion_val_rows),
+            partial_auc(champion_val_rows, selection.q),
             promoted,
             candidates_tried,
             champion_val_rows if promoted else None,

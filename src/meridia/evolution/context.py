@@ -1,10 +1,6 @@
 from __future__ import annotations
 
 _DIFFICULTY_ORDER = ("easy", "moderate", "weak")
-_RECOVERED_STATUSES = {
-    "exact",
-    "harmonic",
-}  # matches evaluation/baseline_benchmark.py::recall_by_case
 
 
 def recall_delta_vs_baseline(
@@ -48,43 +44,3 @@ def monotonicity_warning(recall_by_case: list[dict]) -> str | None:
             pairs = ", ".join(f"{c}={by_case[c]:.3f}" for c in _DIFFICULTY_ORDER if c in by_case)
             return f"non-monotonic recall by difficulty ({pairs})"
     return None
-
-
-def false_positive_rate(stage3_raw_rows: list[dict]) -> float | None:
-    """Fraction of stage3 control-case rows (no injected transit) where the detector's top score
-    is at or above this SAME row set's own recovery floor -- the lowest top_score among its
-    genuinely recovered (status in _RECOVERED_STATUSES) injected (weak/moderate/easy) rows.
-
-    Relative rather than existence-based ("top_score is not None"): BLSDetector.detect() (and any
-    BLS-derived candidate) always returns its top-N periodogram peaks with no significance gate,
-    so an existence check on control rows reads ~100% forever regardless of detector quality --
-    there's no natural zero to compare against without an arbitrary absolute threshold. Comparing
-    each control top_score against this row set's own demonstrated "this score corresponds to a
-    real detection" floor gives a parameter-free, detector-relative baseline instead.
-
-    Returns None if there are no control rows, OR if this row set never recovered an injected case
-    (floor undefined) -- a candidate that never demonstrates a genuine detection has no basis for
-    comparison; treat this as "undefined," not "0% FPR." Used both for display AND, since PR #43
-    (2026-08-24), as a promotion gate: evolution/loop.py's promotion block blocks a challenger
-    from becoming champion if this regresses beyond SelectionConfig.fpr_regression_tolerance
-    (archive.py) past the current champion's FPR -- see RESEARCH_LOG.md for the original
-    display-only decision and its later supersession."""
-    control_rows = [row for row in stage3_raw_rows if row.get("case") == "control"]
-    if not control_rows:
-        return None
-
-    recovery_floor_scores = [
-        row["top_score"]
-        for row in stage3_raw_rows
-        if row.get("case") != "control"
-        and row.get("status") in _RECOVERED_STATUSES
-        and row.get("top_score") is not None
-    ]
-    if not recovery_floor_scores:
-        return None
-    floor = min(recovery_floor_scores)
-
-    n_false_positive = sum(
-        1 for row in control_rows if row.get("top_score") is not None and row["top_score"] >= floor
-    )
-    return n_false_positive / len(control_rows)

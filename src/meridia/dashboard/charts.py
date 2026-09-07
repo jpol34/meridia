@@ -30,7 +30,7 @@ def evolution_chart(gen_history: pd.DataFrame) -> alt.Chart:
             tooltip=[
                 "generation",
                 "champion_recall_score",
-                "champion_fpr",
+                "champion_pauc",
                 "promoted",
                 "candidates_tried",
             ],

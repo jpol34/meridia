@@ -316,11 +316,11 @@ def test_insert_generation_round_trip_with_and_without_raw_rows(store):
     store.insert_generation("run1", 1, 7, 0.5, 0.1, False, 3, None)  # no promotion -> no raw rows
 
     rows = store._conn.execute(
-        "SELECT generation, champion_fpr, promoted, champion_raw_rows FROM generations WHERE run_id = ? ORDER BY generation",
+        "SELECT generation, champion_pauc, promoted, champion_raw_rows FROM generations WHERE run_id = ? ORDER BY generation",
         ("run1",),
     ).fetchall()
     assert rows[0]["generation"] == 0
-    assert rows[0]["champion_fpr"] == pytest.approx(0.1)
+    assert rows[0]["champion_pauc"] == pytest.approx(0.1)
     assert rows[0]["promoted"] == 0
     assert json.loads(rows[0]["champion_raw_rows"]) == [{"tic_id": "v0"}]
     assert rows[1]["champion_raw_rows"] is None
@@ -611,9 +611,9 @@ def test_insert_promotion_attempt_round_trip_including_near_miss(store):
     assert rows[2]["n_discordant"] == 10
 
 
-def test_insert_promotion_attempt_persists_fpr_regression_fields(store):
+def test_insert_promotion_attempt_persists_pauc_regression_fields(store):
     store.insert_run("run1", "2026-01-01T00:00:00", 1, 3, "claude-sonnet-5", "smoke", 42)
-    # A regression: candidate fpr (0.9) exceeds champion fpr (0.7) + tolerance (0.0).
+    # A regression: candidate pauc (0.6) falls below champion pauc (0.7) - tolerance (0.0).
     store.insert_promotion_attempt(
         "run1",
         1,
@@ -628,11 +628,11 @@ def test_insert_promotion_attempt_persists_fpr_regression_fields(store):
         0.01,
         10,
         True,
-        fpr=0.9,
-        champion_fpr_before=0.7,
-        fpr_regression_flagged=True,
+        pauc=0.6,
+        champion_pauc_before=0.7,
+        pauc_regression_flagged=True,
     )
-    # Neither fpr computable (e.g. no control rows / no recovery floor) -- must not raise, and
+    # Neither pauc computable (e.g. no control rows or no injected rows) -- must not raise, and
     # the flag must come back None (not falsely 0/not-flagged), distinguishing "skipped" from
     # "evaluated and passed".
     store.insert_promotion_attempt(
@@ -649,22 +649,22 @@ def test_insert_promotion_attempt_persists_fpr_regression_fields(store):
         0.01,
         10,
         False,
-        fpr=None,
-        champion_fpr_before=None,
-        fpr_regression_flagged=False,
+        pauc=None,
+        champion_pauc_before=None,
+        pauc_regression_flagged=False,
     )
 
     rows = store._conn.execute(
-        "SELECT candidate_id, fpr, champion_fpr_before, fpr_regression_flagged "
+        "SELECT candidate_id, pauc, champion_pauc_before, pauc_regression_flagged "
         "FROM promotion_attempts WHERE run_id = ? ORDER BY candidate_id",
         ("run1",),
     ).fetchall()
-    assert rows[0]["fpr"] == pytest.approx(0.9)
-    assert rows[0]["champion_fpr_before"] == pytest.approx(0.7)
-    assert rows[0]["fpr_regression_flagged"] == 1
-    assert rows[1]["fpr"] is None
-    assert rows[1]["champion_fpr_before"] is None
-    assert rows[1]["fpr_regression_flagged"] == 0
+    assert rows[0]["pauc"] == pytest.approx(0.6)
+    assert rows[0]["champion_pauc_before"] == pytest.approx(0.7)
+    assert rows[0]["pauc_regression_flagged"] == 1
+    assert rows[1]["pauc"] is None
+    assert rows[1]["champion_pauc_before"] is None
+    assert rows[1]["pauc_regression_flagged"] == 0
 
 
 def test_insert_run_persists_selection_config_hash(store):

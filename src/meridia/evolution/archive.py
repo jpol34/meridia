@@ -32,7 +32,7 @@ from pathlib import Path
 
 import numpy as np
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from meridia.evolution.fitness import ItemKey, ScoredRows, score_rows
 from meridia.evolution.store import EvolutionStore
@@ -43,6 +43,9 @@ REFERENCE_STATUS = "reference"  # displayed, never sampled as a parent (e.g. TLS
 
 
 class SelectionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # catch a stale/renamed YAML key (e.g. the old
+    # fpr_regression_tolerance -> pauc_regression_tolerance rename) instead of silently ignoring it.
+
     # Target false-positive rate for the matched-FPR fitness F(q). 0.10 is the mid-run floor --
     # the control-score sample is star-limited (see configs/funnel.yaml's stage3_control_seeds
     # comment); smaller q belongs to the holdout endpoint only.
@@ -59,30 +62,22 @@ class SelectionConfig(BaseModel):
     # realistic candidate counts at current budgets -- exists so the softmax stays meaningful if
     # the budget is ever raised.
     archive_capacity: int = 32
-    # A significant, otherwise-winning candidate whose legacy FPR (context.py::
-    # false_positive_rate) exceeds champion FPR + this value is GATED -- excluded from winning
-    # promotion this generation (loop.py's promotion loop), not just flagged/logged. Raised
-    # 0.0 -> 0.05 on 2026-08-24 (RESEARCH_LOG.md: "FPR-gating decision: deferred pending real
-    # signal, not a threshold guess") once real post-bugfix data existed to check against: the
-    # two validated post-archive-redesign pilot runs' promotion_attempts rows show FPR values
-    # clustering 0.815-0.968 against a champion baseline of ~0.963 -- the one historical
-    # fpr_regression_flagged=1 row was a +0.005 edge over champion, exactly the noise-level flip
-    # a 0.0 (any-regression) gate would have blocked on. 0.05 (5 percentage points) clears that
-    # observed noise while still catching a genuine double-digit-point regression. Revisit this
-    # default once a gate has actually fired against a real promotion event, not just the
-    # candidate/champion comparisons sampled so far (7 rows, zero promotions, across both runs).
-    # Update 2026-08-24 (run e16f168e5f5940d38a4d015b77df9e61): the trigger above has been met --
-    # the gate fired against 2 independent lineages (candidates 172, 174) plus repeat re-firings
-    # on 172's own lineage (176, 177, 180, 186 -- see ArchiveEntry.fpr_gated, added the same day,
-    # for why that lineage kept getting resampled). Every firing was a blowout (+13 to +28 points,
-    # several landing at exactly 100% FPR from a floor-collapse bug in the candidate's own
-    # scoring, not a close call), and every non-firing FPR delta in this run was an improvement --
-    # no row anywhere near the 0.05 boundary has occurred. That means there's no data supporting a
-    # DIFFERENT number, only confirmation that 0.05 correctly separates "real regression" from
-    # "noise" in every case observed so far. Left unchanged. Re-evaluate only once a
-    # promotion-eligible candidate's FPR regression actually lands close to this boundary
-    # (roughly 0.02-0.15 past champion), where the exact value would matter.
-    fpr_regression_tolerance: float = 0.05
+    # A significant, otherwise-winning candidate whose pAUC(q) (fitness.py::partial_auc) falls
+    # more than this value BELOW the champion's pAUC is GATED -- excluded from winning promotion
+    # this generation (loop.py's promotion loop), not just flagged/logged. Higher pAUC is better
+    # (opposite polarity from the legacy FPR metric this replaces -- see Phase 0.1,
+    # docs/ROADMAP.md), so the comparison direction flipped along with the rename.
+    #
+    # UNVALIDATED PLACEHOLDER: 0.05 is carried over from the old fpr_regression_tolerance's final
+    # calibrated value, but that number was tuned against a metric with the opposite polarity and
+    # a different scale/distribution (legacy FPR values clustered 0.8-0.97; pAUC's own
+    # random-classifier floor is q/2, e.g. 0.05 at q=0.10 -- meaning this tolerance currently
+    # equals pAUC's entire chance-level baseline, not "5 points" in any calibrated sense). Every
+    # challenger's pauc/champion_pauc_before is logged to promotion_attempts regardless of whether
+    # the gate fires, specifically so this value can be recalibrated from real post-Phase-0.1 data
+    # the same way the original 0.05 was (see the superseded history this replaces, preserved in
+    # git blame) -- do not treat 0.05 as validated until that recalibration happens.
+    pauc_regression_tolerance: float = 0.05
 
 
 def load_selection_config(path: Path) -> SelectionConfig:
@@ -132,15 +127,17 @@ class ArchiveEntry:
     status: str
     hypothesis: str | None = None
     source_code: str | None = None
-    # FPR-gate status at insertion time (loop.py, PR "tag FPR-gated archive entries"): only ever
-    # computed for challengers (fitness > champion at insertion) -- None for the baseline, for
-    # reference entries, and for legacy rows predating this feature. A point-in-time snapshot
-    # against whichever champion was current at insertion, same convention as
-    # promotion_attempts.fpr_regression_flagged -- it can go stale if the champion later changes,
-    # that's expected and consistent, not a bug to fix here.
-    fpr: float | None = None
-    fpr_gated_vs_champion_fpr: float | None = None
-    fpr_gated: bool | None = None
+    # pAUC-gate status at insertion time (loop.py; formerly the "FPR-gate", renamed in Phase 0.1
+    # -- see fitness.py::partial_auc): only ever computed for challengers (fitness > champion at
+    # insertion) -- None for the baseline, for reference entries, and for legacy rows predating
+    # this feature (or predating the pAUC rename -- their pre-rename fpr/fpr_gated values are left
+    # in the DB's legacy columns, unread here). A point-in-time snapshot against whichever champion
+    # was current at insertion, same convention as promotion_attempts.pauc_regression_flagged -- it
+    # can go stale if the champion later changes, that's expected and consistent, not a bug to fix
+    # here.
+    pauc: float | None = None
+    pauc_gated_vs_champion_pauc: float | None = None
+    pauc_gated: bool | None = None
     # Display-only recall on the "easy" case (fitness.py::DISPLAY_CASES) -- never part of
     # fitness/signature/selection, just surfaced in the LLM prompt (loop.py::_program_block_for)
     # so a "recall gets worse on easier signals" bug is visible to the model, not just the deploy
@@ -231,9 +228,9 @@ class Archive:
         generation: int,
         run_id: str,
         status: str = ACTIVE_STATUS,
-        fpr: float | None = None,
-        fpr_gated_vs_champion_fpr: float | None = None,
-        fpr_gated: bool | None = None,
+        pauc: float | None = None,
+        pauc_gated_vs_champion_pauc: float | None = None,
+        pauc_gated: bool | None = None,
     ) -> str:
         """Admission per the plan's rules. Returns one of:
         - "new_cluster": behaviorally novel, inserted (evicting the worst cluster if over
@@ -250,11 +247,11 @@ class Archive:
         the reference's exact behavior would be swallowed as a "member" of an unsampleable
         cluster and permanently suppressed.
 
-        `fpr`/`fpr_gated_vs_champion_fpr`/`fpr_gated`: only meaningful for a challenger (this
+        `pauc`/`pauc_gated_vs_champion_pauc`/`pauc_gated`: only meaningful for a challenger (this
         candidate's fitness > the champion's at insertion time) -- callers that haven't computed
-        an FPR-gate outcome for this candidate (e.g. `run_reference_benchmark`'s REFERENCE_STATUS
+        a pAUC-gate outcome for this candidate (e.g. `run_reference_benchmark`'s REFERENCE_STATUS
         insert, or a non-challenger replace) must leave these at their None default so an existing
-        entry's fpr_gated flag is never silently cleared -- see `update_archive_representative`'s
+        entry's pauc_gated flag is never silently cleared -- see `update_archive_representative`'s
         docstring."""
         if scored.signature is None or scored.fitness is None:
             raise ValueError("cannot archive an unscored candidate")
@@ -279,18 +276,18 @@ class Archive:
                     existing.archive_id,
                     candidate_id,
                     len(source_code),
-                    fpr=fpr,
-                    fpr_gated_vs_champion_fpr=fpr_gated_vs_champion_fpr,
-                    fpr_gated=fpr_gated,
+                    pauc=pauc,
+                    pauc_gated_vs_champion_pauc=pauc_gated_vs_champion_pauc,
+                    pauc_gated=pauc_gated,
                 )
                 existing.candidate_id = candidate_id
                 existing.source_len = len(source_code)
                 existing.hypothesis = hypothesis
                 existing.source_code = source_code
-                if fpr_gated is not None:
-                    existing.fpr = fpr
-                    existing.fpr_gated_vs_champion_fpr = fpr_gated_vs_champion_fpr
-                    existing.fpr_gated = fpr_gated
+                if pauc_gated is not None:
+                    existing.pauc = pauc
+                    existing.pauc_gated_vs_champion_pauc = pauc_gated_vs_champion_pauc
+                    existing.pauc_gated = pauc_gated
                 return "replaced_representative"
             return "cluster_member"
 
@@ -307,9 +304,9 @@ class Archive:
             status=status,
             generation=generation,
             run_id=run_id,
-            fpr=fpr,
-            fpr_gated_vs_champion_fpr=fpr_gated_vs_champion_fpr,
-            fpr_gated=fpr_gated,
+            pauc=pauc,
+            pauc_gated_vs_champion_pauc=pauc_gated_vs_champion_pauc,
+            pauc_gated=pauc_gated,
             recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
         )
         self.entries.append(
@@ -325,9 +322,9 @@ class Archive:
                 status,
                 hypothesis,
                 source_code,
-                fpr,
-                fpr_gated_vs_champion_fpr,
-                fpr_gated,
+                pauc,
+                pauc_gated_vs_champion_pauc,
+                pauc_gated,
                 recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
             )
         )
@@ -361,13 +358,14 @@ class Archive:
         known answer into prompts). Sorted by (fitness desc, signature) for a deterministic
         iteration order independent of insertion history.
 
-        Deliberately does NOT exclude or downweight `fpr_gated` entries -- verified live
-        (2026-08-24) that FPR is a genuinely separate axis from F(q): a gated candidate can still
+        Deliberately does NOT exclude or downweight `pauc_gated` entries -- verified live
+        (2026-08-24, under the legacy FPR metric this gate's semantics carried forward from) that
+        the gated metric is a genuinely separate axis from F(q): a gated candidate can still
         represent a real, valuable structural idea worth recombining, and excluding it risks
-        losing the only path to a future candidate that keeps the good idea and fixes the FPR
+        losing the only path to a future candidate that keeps the good idea and fixes the
         regression. The actual cost (wasted LLM calls re-deriving an already-known-bad trick) is
         addressed instead by surfacing the gate outcome in the prompt when such an entry IS
-        sampled (see llm/prompts.py::build_program_block's fpr_gate_note param) -- do not "fix"
+        sampled (see llm/prompts.py::build_program_block's pauc_gate_note param) -- do not "fix"
         this into silent exclusion without re-deriving why that tradeoff was rejected."""
         pool = [e for e in self.entries if e.status in (ACTIVE_STATUS, BASELINE_STATUS)]
         return sorted(pool, key=lambda e: (-e.fitness, e.signature))

@@ -61,11 +61,12 @@ row1[1].metric(
     if metrics["relative_improvement"] is not None
     else None,
 )
-row1[2].metric("Baseline FPR", format_pct(metrics["baseline_fpr"]))
-row1[3].metric("Champion FPR", format_pct(metrics["champion_fpr"]))
+row1[2].metric("Baseline pAUC", format_pct(metrics["baseline_pauc"]))
+row1[3].metric("Champion pAUC", format_pct(metrics["champion_pauc"]))
 st.caption(
-    "FPR is relative to each candidate's own weakest genuine detection score, not a raw "
-    'existence check -- "n/a" means it never recovered an injected case, not that data is missing.'
+    "pAUC(q) is the normalized partial AUC over the false-positive-rate range [0, q] -- how well "
+    "the detector separates recovered detections from control scores in the low-false-alarm "
+    'regime. "n/a" means no control rows or no injected cases exist for this row set.'
 )
 
 row2 = st.columns(4)
@@ -77,14 +78,14 @@ row2[2].metric(
 row2[3].metric("Storage footprint", format_bytes(metrics["storage_footprint_bytes"]))
 
 if (
-    metrics["champion_fpr"] is not None
-    and metrics["baseline_fpr"] is not None
-    and metrics["champion_fpr"] >= metrics["baseline_fpr"]
+    metrics["champion_pauc"] is not None
+    and metrics["baseline_pauc"] is not None
+    and metrics["champion_pauc"] <= metrics["baseline_pauc"]
 ):
     st.warning(
-        "Champion FPR has not improved over baseline -- recall_score alone doesn't penalize a "
+        "Champion pAUC(q) has not improved over baseline -- recall_score alone doesn't penalize a "
         'detector for becoming more "trigger-happy" on the no-injection control case (see '
-        "README's Limitations section). FPR is display-only here; it does not gate promotion."
+        "README's Limitations section). pAUC is display-only here; it does not gate promotion."
     )
 
 st.caption(

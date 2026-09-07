@@ -423,7 +423,7 @@ def test_end_to_end_semantic_determinism(tmp_path, monkeypatch):
     assert first == second
 
 
-def test_insert_persists_fpr_gate_fields_and_round_trips_via_get_active_archive(archive_env):
+def test_insert_persists_pauc_gate_fields_and_round_trips_via_get_active_archive(archive_env):
     store, archive, _ = archive_env
     cid = _insert_candidate(store, "g" * 100)
     archive.insert(
@@ -433,41 +433,41 @@ def test_insert_persists_fpr_gate_fields_and_round_trips_via_get_active_archive(
         "h",
         1,
         "run-1",
-        fpr=1.0,
-        fpr_gated_vs_champion_fpr=0.717,
-        fpr_gated=True,
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.717,
+        pauc_gated=True,
     )
     entry = next(e for e in archive.entries if e.candidate_id == cid)
-    assert entry.fpr == pytest.approx(1.0)
-    assert entry.fpr_gated_vs_champion_fpr == pytest.approx(0.717)
-    assert entry.fpr_gated is True
+    assert entry.pauc == pytest.approx(1.0)
+    assert entry.pauc_gated_vs_champion_pauc == pytest.approx(0.717)
+    assert entry.pauc_gated is True
 
     # Round-trip through a fresh Archive instance (forces a real get_active_archive() read).
     reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
     reloaded_entry = next(e for e in reloaded.entries if e.candidate_id == cid)
-    assert reloaded_entry.fpr == pytest.approx(1.0)
-    assert reloaded_entry.fpr_gated_vs_champion_fpr == pytest.approx(0.717)
-    assert reloaded_entry.fpr_gated is True
+    assert reloaded_entry.pauc == pytest.approx(1.0)
+    assert reloaded_entry.pauc_gated_vs_champion_pauc == pytest.approx(0.717)
+    assert reloaded_entry.pauc_gated is True
 
 
-def test_non_challenger_insert_leaves_fpr_gate_fields_none(archive_env):
-    """A candidate inserted without fpr_gated info (the common case -- most inserts aren't
-    challengers) must not accidentally set fpr_gated=False; it must stay None ("never
+def test_non_challenger_insert_leaves_pauc_gate_fields_none(archive_env):
+    """A candidate inserted without pauc_gated info (the common case -- most inserts aren't
+    challengers) must not accidentally set pauc_gated=False; it must stay None ("never
     evaluated"), distinct from a real, computed False."""
     store, archive, _ = archive_env
     cid = _insert_candidate(store, "n" * 100)
     archive.insert(cid, archive.score(_rows({0, 1})), "n" * 100, "h", 1, "run-1")
     entry = next(e for e in archive.entries if e.candidate_id == cid)
-    assert entry.fpr is None
-    assert entry.fpr_gated is None
+    assert entry.pauc is None
+    assert entry.pauc_gated is None
 
 
-def test_replaced_representative_preserves_existing_fpr_gate_flag_when_not_recomputed(
+def test_replaced_representative_preserves_existing_pauc_gate_flag_when_not_recomputed(
     archive_env,
 ):
     """A later candidate that replaces a gated representative but wasn't itself evaluated as a
-    challenger (fpr_gated left at its None default) must NOT silently clear the existing
-    fpr_gated=True flag -- this was a real gap caught during /plan-review."""
+    challenger (pauc_gated left at its None default) must NOT silently clear the existing
+    pauc_gated=True flag -- this was a real gap caught during /plan-review."""
     store, archive, _ = archive_env
     long_id = _insert_candidate(store, "y" * 200)
     archive.insert(
@@ -477,9 +477,9 @@ def test_replaced_representative_preserves_existing_fpr_gate_flag_when_not_recom
         "h",
         1,
         "run-1",
-        fpr=1.0,
-        fpr_gated_vs_champion_fpr=0.717,
-        fpr_gated=True,
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.717,
+        pauc_gated=True,
     )
 
     short_id = _insert_candidate(store, "z" * 50)
@@ -489,20 +489,87 @@ def test_replaced_representative_preserves_existing_fpr_gate_flag_when_not_recom
     assert outcome == "replaced_representative"
 
     entry = next(e for e in archive.entries if e.candidate_id == short_id)
-    assert entry.fpr_gated is True
-    assert entry.fpr == pytest.approx(1.0)
+    assert entry.pauc_gated is True
+    assert entry.pauc == pytest.approx(1.0)
 
     reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
     reloaded_entry = next(e for e in reloaded.entries if e.candidate_id == short_id)
-    assert reloaded_entry.fpr_gated is True
+    assert reloaded_entry.pauc_gated is True
 
 
-def test_fpr_gated_entries_remain_in_sampleable_pool_with_unchanged_weight(archive_env):
+def test_update_archive_representative_guard_matches_in_memory_predicate(archive_env):
+    """Phase 0.2 regression test (docs/ROADMAP.md): store.py::update_archive_representative's SQL
+    guard used to key off "all three of pauc/pauc_gated_vs_champion_pauc/pauc_gated are None"
+    while archive.py's in-memory guard keyed off "pauc_gated is None" alone -- a caller passing
+    pauc=X with pauc_gated left at None (a real, if narrow, calling shape: some code path computes
+    pauc but never resolves a gate outcome) took the SQL guard's non-None branch and wrote
+    pauc_gated=NULL to the DB while the in-memory ArchiveEntry.pauc_gated stayed untouched --
+    exactly the PR #43 regression (a previously-set pauc_gated=True flag silently cleared). Calls
+    store.update_archive_representative directly (below Archive.insert, which cannot express this
+    shape -- it forwards pauc_gated straight through to both guards identically) to exercise the
+    store-layer guard in isolation."""
+    store, archive, _ = archive_env
+    long_id = _insert_candidate(store, "y" * 200)
+    archive.insert(
+        long_id,
+        archive.score(_rows({0, 1})),
+        "y" * 200,
+        "h",
+        1,
+        "run-1",
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.717,
+        pauc_gated=True,
+    )
+    entry = next(e for e in archive.entries if e.candidate_id == long_id)
+
+    store.update_archive_representative(
+        entry.archive_id,
+        long_id,
+        entry.source_len,
+        pauc=0.6,
+        pauc_gated_vs_champion_pauc=0.5,
+        pauc_gated=None,
+    )
+
+    reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
+    reloaded_entry = next(e for e in reloaded.entries if e.candidate_id == long_id)
+    assert reloaded_entry.pauc_gated is True
+    assert reloaded_entry.pauc == pytest.approx(1.0)
+    assert reloaded_entry.pauc_gated_vs_champion_pauc == pytest.approx(0.717)
+
+
+def test_update_archive_representative_all_none_leaves_fields_untouched(archive_env):
+    store, archive, _ = archive_env
+    long_id = _insert_candidate(store, "y" * 200)
+    archive.insert(
+        long_id,
+        archive.score(_rows({0, 1})),
+        "y" * 200,
+        "h",
+        1,
+        "run-1",
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.717,
+        pauc_gated=True,
+    )
+    entry = next(e for e in archive.entries if e.candidate_id == long_id)
+
+    store.update_archive_representative(entry.archive_id, long_id, entry.source_len)
+
+    reloaded = Archive(store, "scope-a", [], SelectionConfig(), run_seed=42)
+    reloaded_entry = next(e for e in reloaded.entries if e.candidate_id == long_id)
+    assert reloaded_entry.pauc_gated is True
+    assert reloaded_entry.pauc == pytest.approx(1.0)
+    assert reloaded_entry.pauc_gated_vs_champion_pauc == pytest.approx(0.717)
+
+
+def test_pauc_gated_entries_remain_in_sampleable_pool_with_unchanged_weight(archive_env):
     """Regression guard against accidentally 'fixing' sampleable()/sample_parents() to exclude
-    or downweight FPR-gated entries -- deliberately rejected, see Archive.sampleable's
+    or downweight pAUC-gated entries -- deliberately rejected, see Archive.sampleable's
     docstring. A gated entry must (a) appear in the sampleable pool at all, and (b) actually get
     drawn by sample_parents at the frequency its raw fitness/softmax weight predicts -- i.e.
-    nothing filters or discounts it based on fpr_gated."""
+    nothing filters or discounts it based on pauc_gated."""
     store, archive, _ = archive_env
     gated_id = _insert_candidate(store, "gated" * 20)
     scored = archive.score(_rows({0, 1, 2, 3, 4, 5}))
@@ -513,12 +580,12 @@ def test_fpr_gated_entries_remain_in_sampleable_pool_with_unchanged_weight(archi
         "h",
         1,
         "run-1",
-        fpr=1.0,
-        fpr_gated_vs_champion_fpr=0.5,
-        fpr_gated=True,
+        pauc=1.0,
+        pauc_gated_vs_champion_pauc=0.5,
+        pauc_gated=True,
     )
     gated_entry = next(e for e in archive.sampleable() if e.candidate_id == gated_id)
-    assert gated_entry.fpr_gated is True
+    assert gated_entry.pauc_gated is True
 
     import numpy as np
 
@@ -544,14 +611,14 @@ def test_fpr_gated_entries_remain_in_sampleable_pool_with_unchanged_weight(archi
     assert empirical_prob_upper_bound > expected_prob * 0.5
 
 
-def test_fpr_regression_tolerance_defaults_to_point_zero_five_and_round_trips(tmp_path):
-    """Default gates a legacy-FPR regression beyond 0.05 (5 points) -- chosen against real
-    post-redesign archive data, see the field's own docstring for the full reasoning -- and
-    survives a YAML round trip like every other SelectionConfig field."""
+def test_pauc_regression_tolerance_defaults_to_point_zero_five_and_round_trips(tmp_path):
+    """Default gates a pAUC(q) regression beyond 0.05 (an unvalidated placeholder carried over
+    from the legacy FPR tolerance's value -- see the field's own docstring) and survives a YAML
+    round trip like every other SelectionConfig field."""
     from meridia.evolution.archive import load_selection_config
 
-    assert SelectionConfig().fpr_regression_tolerance == 0.05
+    assert SelectionConfig().pauc_regression_tolerance == 0.05
 
     path = tmp_path / "selection.yaml"
-    path.write_text("fpr_regression_tolerance: 0.10\n")
-    assert load_selection_config(path).fpr_regression_tolerance == 0.10
+    path.write_text("pauc_regression_tolerance: 0.10\n")
+    assert load_selection_config(path).pauc_regression_tolerance == 0.10

@@ -388,6 +388,23 @@ _MIGRATIONS = [
     # non-monotonic-recall warning) was structurally invisible to the model. NULL for all
     # pre-migration rows and for any row where thresholded_recall_by_case had no easy-case rows.
     "ALTER TABLE archive ADD COLUMN recall_easy REAL",
+    # Phase 0.1 (docs/ROADMAP.md): replaces the legacy min-statistic false-positive-rate metric
+    # (context.py::false_positive_rate, deleted) with normalized partial AUC over FPR in [0, q]
+    # (fitness.py::partial_auc) -- a real score-contrast metric instead of a near-vacuous
+    # existence check. Renamed rather than redefined in place: FPR and pAUC have OPPOSITE
+    # polarity (lower FPR is good; higher pAUC is good), so overwriting the old fpr/fpr_gated*
+    # columns' meaning in place would put values with flipped sign under an unchanged name. The
+    # legacy fpr/fpr_gated_vs_champion_fpr/fpr_gated/champion_fpr columns above are left in place
+    # as historical, never written or read again -- no backfill, no rescoring (see RESEARCH_LOG.md
+    # for why: champion-at-insertion-time isn't recoverable for the *_gated_vs_champion field, and
+    # Phase 0.3's injection diversification makes old rows incomparable to new ones regardless).
+    "ALTER TABLE archive ADD COLUMN pauc REAL",
+    "ALTER TABLE archive ADD COLUMN pauc_gated_vs_champion_pauc REAL",
+    "ALTER TABLE archive ADD COLUMN pauc_gated INTEGER",
+    "ALTER TABLE promotion_attempts ADD COLUMN pauc REAL",
+    "ALTER TABLE promotion_attempts ADD COLUMN champion_pauc_before REAL",
+    "ALTER TABLE promotion_attempts ADD COLUMN pauc_regression_flagged INTEGER",
+    "ALTER TABLE generations ADD COLUMN champion_pauc REAL",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -880,7 +897,7 @@ class EvolutionStore:
         generation: int,
         champion_candidate_id: int | None,
         champion_recall_score: float | None,
-        champion_fpr: float | None,
+        champion_pauc: float | None,
         promoted: bool,
         candidates_tried: int,
         champion_raw_rows: list[dict] | None,
@@ -889,7 +906,7 @@ class EvolutionStore:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO generations "
-                "(run_id, generation, champion_candidate_id, champion_recall_score, champion_fpr, promoted, "
+                "(run_id, generation, champion_candidate_id, champion_recall_score, champion_pauc, promoted, "
                 " candidates_tried, champion_raw_rows, champion_dev_score, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -897,7 +914,7 @@ class EvolutionStore:
                     generation,
                     champion_candidate_id,
                     champion_recall_score,
-                    champion_fpr,
+                    champion_pauc,
                     int(promoted),
                     candidates_tried,
                     json.dumps(champion_raw_rows) if champion_raw_rows is not None else None,
@@ -938,16 +955,16 @@ class EvolutionStore:
         promoted: bool,
         p_value_adjusted: float | None = None,
         test_kind: str | None = None,
-        fpr: float | None = None,
-        champion_fpr_before: float | None = None,
-        fpr_regression_flagged: bool | None = None,
+        pauc: float | None = None,
+        champion_pauc_before: float | None = None,
+        pauc_regression_flagged: bool | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO promotion_attempts "
                 "(run_id, generation, candidate_id, champion_candidate_id_before, candidate_score, champion_score_before, "
                 " margin, margin_required, margin_met, significant, p_value, n_discordant, promoted, created_at, "
-                " p_value_adjusted, test_kind, fpr, champion_fpr_before, fpr_regression_flagged) "
+                " p_value_adjusted, test_kind, pauc, champion_pauc_before, pauc_regression_flagged) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
@@ -966,9 +983,9 @@ class EvolutionStore:
                     datetime.now().isoformat(),
                     p_value_adjusted,
                     test_kind,
-                    fpr,
-                    champion_fpr_before,
-                    None if fpr_regression_flagged is None else int(fpr_regression_flagged),
+                    pauc,
+                    champion_pauc_before,
+                    None if pauc_regression_flagged is None else int(pauc_regression_flagged),
                 ),
             )
             self._append_state_event_locked(
@@ -1158,16 +1175,16 @@ class EvolutionStore:
         status: str,
         generation: int | None,
         run_id: str | None,
-        fpr: float | None = None,
-        fpr_gated_vs_champion_fpr: float | None = None,
-        fpr_gated: bool | None = None,
+        pauc: float | None = None,
+        pauc_gated_vs_champion_pauc: float | None = None,
+        pauc_gated: bool | None = None,
         recall_easy: float | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO archive (scope_key, cluster_signature, candidate_id, fitness, q, threshold, "
                 " recall_weak, recall_moderate, source_len, status, inserted_generation, run_id, created_at, "
-                " fpr, fpr_gated_vs_champion_fpr, fpr_gated, recall_easy) "
+                " pauc, pauc_gated_vs_champion_pauc, pauc_gated, recall_easy) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     scope_key,
@@ -1183,9 +1200,9 @@ class EvolutionStore:
                     generation,
                     run_id,
                     datetime.now().isoformat(),
-                    fpr,
-                    fpr_gated_vs_champion_fpr,
-                    None if fpr_gated is None else int(fpr_gated),
+                    pauc,
+                    pauc_gated_vs_champion_pauc,
+                    None if pauc_gated is None else int(pauc_gated),
                     recall_easy,
                 ),
             )
@@ -1197,33 +1214,37 @@ class EvolutionStore:
         archive_id: int,
         candidate_id: int,
         source_len: int,
-        fpr: float | None = None,
-        fpr_gated_vs_champion_fpr: float | None = None,
-        fpr_gated: bool | None = None,
+        pauc: float | None = None,
+        pauc_gated_vs_champion_pauc: float | None = None,
+        pauc_gated: bool | None = None,
     ) -> None:
         """Same behavior, shorter program -- fitness/signature are identical by construction, so
-        only the representative pointer and its length change. `fpr`/`fpr_gated_vs_champion_fpr`/
-        `fpr_gated` default to None, meaning "leave the existing entry's FPR-gate fields alone" --
-        the replacing candidate isn't necessarily a challenger (its own FPR-gate status may never
-        have been computed), and a non-challenger replace must NOT silently clear a previously-set
-        fpr_gated=True flag. Pass explicit values only when the caller actually computed them for
-        THIS candidate."""
+        only the representative pointer and its length change. The guard is keyed on
+        `pauc_gated is not None` ALONE (matching archive.py::Archive.insert's in-memory guard
+        exactly -- see that method's docstring) rather than "all three of
+        pauc/pauc_gated_vs_champion_pauc/pauc_gated are None": the two guards used to check
+        different predicates (this one checked all-three-None), which could silently null out a
+        previously-set pauc_gated=True flag in the DB while memory still held it (the PR #43
+        regression this fixes). After Phase 0.1, fitness.py::partial_auc returns 0.0 (never None)
+        for a challenger that recovers nothing, so for any real challenger call all three values
+        are non-None together -- the triple is genuinely atomic under this one flag. Pass all
+        three, or none, never a partial set."""
         with self._lock:
-            if fpr_gated is None and fpr is None and fpr_gated_vs_champion_fpr is None:
+            if pauc_gated is None:
                 self._conn.execute(
                     "UPDATE archive SET candidate_id = ?, source_len = ? WHERE id = ?",
                     (candidate_id, source_len, archive_id),
                 )
             else:
                 self._conn.execute(
-                    "UPDATE archive SET candidate_id = ?, source_len = ?, fpr = ?, "
-                    "fpr_gated_vs_champion_fpr = ?, fpr_gated = ? WHERE id = ?",
+                    "UPDATE archive SET candidate_id = ?, source_len = ?, pauc = ?, "
+                    "pauc_gated_vs_champion_pauc = ?, pauc_gated = ? WHERE id = ?",
                     (
                         candidate_id,
                         source_len,
-                        fpr,
-                        fpr_gated_vs_champion_fpr,
-                        None if fpr_gated is None else int(fpr_gated),
+                        pauc,
+                        pauc_gated_vs_champion_pauc,
+                        int(pauc_gated),
                         archive_id,
                     ),
                 )
@@ -1245,7 +1266,7 @@ class EvolutionStore:
                 "SELECT a.id AS archive_id, a.cluster_signature AS signature, a.candidate_id, "
                 "       a.fitness, a.threshold, a.recall_weak, a.recall_moderate, a.recall_easy, "
                 "       a.source_len, a.status, c.hypothesis, c.source_code, "
-                "       a.fpr, a.fpr_gated_vs_champion_fpr, a.fpr_gated "
+                "       a.pauc, a.pauc_gated_vs_champion_pauc, a.pauc_gated "
                 "FROM archive a LEFT JOIN candidates c ON c.id = a.candidate_id "
                 "WHERE a.scope_key = ? AND a.status != 'evicted' "
                 "ORDER BY a.id ASC",
@@ -1254,7 +1275,7 @@ class EvolutionStore:
             results = []
             for row in rows:
                 d = dict(row)
-                d["fpr_gated"] = None if d["fpr_gated"] is None else bool(d["fpr_gated"])
+                d["pauc_gated"] = None if d["pauc_gated"] is None else bool(d["pauc_gated"])
                 results.append(d)
             return results
 
