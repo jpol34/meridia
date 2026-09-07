@@ -149,6 +149,115 @@ def test_degenerate_inputs_return_none():
     assert paired_bootstrap_delta(no_controls, no_controls, q=0.1, seed=0) is None
 
 
+def _hand_rows(tic_id: str, recovered_weak: bool, recovered_moderate: bool) -> list[dict]:
+    rows = []
+    for seed in (1, 2):
+        rows.append(
+            {
+                "tic_id": tic_id,
+                "seed": seed,
+                "case": "weak",
+                "status": "exact" if recovered_weak else "not_recovered",
+                "top_score": 50.0 if recovered_weak else 1.0,
+            }
+        )
+        rows.append(
+            {
+                "tic_id": tic_id,
+                "seed": seed,
+                "case": "moderate",
+                "status": "exact" if recovered_moderate else "not_recovered",
+                "top_score": 50.0 if recovered_moderate else 1.0,
+            }
+        )
+        rows.append(
+            {"tic_id": tic_id, "seed": seed, "case": "control", "status": None, "top_score": 5.0}
+        )
+    return rows
+
+
+def test_mid_p_correction_less_conservative_than_uncorrected_on_tied_sample():
+    """Phase 2.4 (B4a) hand-constructed tied-sample case: 4 of 6 stars are byte-identical between
+    candidate A and B ("tied" stars); the other 2 stars A recovers and B never does ("signal"
+    stars). Because F(q) pools ALL drawn stars' rows before comparing, a resample that happens to
+    under-draw the 2 signal stars relative to their contribution lands at delta == 0.0 exactly --
+    a real, structural tie (not floating-point noise), common at this project's small star
+    counts. Every non-tied resample favors A (never B), so this construction isolates the tie
+    handling as the ONLY source of any p-value difference between the uncorrected and mid-p
+    formulas -- a clean before/after comparison on identical resample draws.
+
+    The uncorrected convention counts each tied resample toward BOTH tails; mid-p counts it as
+    half toward each. Since every non-tied resample here already sits in the A>B tail, the
+    smaller tail (`n_le`, "A <= B") is made up ENTIRELY of ties -- so mid-p exactly HALVES it
+    relative to the uncorrected count, and the resulting p-value is provably, strictly smaller
+    (never merely equal) whenever any ties occur at all."""
+    tied_stars = ("s0", "s1", "s2", "s3")
+    signal_stars = ("s4", "s5")
+    candidate_a: list[dict] = []
+    candidate_b: list[dict] = []
+    for s in tied_stars:
+        candidate_a += _hand_rows(s, True, True)
+        candidate_b += _hand_rows(s, True, True)
+    for s in signal_stars:
+        candidate_a += _hand_rows(s, True, True)
+        candidate_b += _hand_rows(s, False, False)
+
+    def _uncorrected_p(rows_a, rows_b, q, seed, n_resamples):
+        """Reimplements the PRE-B4a (uncorrected) two-sided p-value computation directly, for
+        comparison -- NOT a call into production code (which now always applies the mid-p
+        correction), so this old formula can't silently drift back into the real
+        implementation. Deliberately mirrors `paired_bootstrap_delta`'s resampling loop
+        structure/RNG usage exactly, so both formulas are evaluated over the IDENTICAL sequence
+        of resample draws."""
+        from meridia.evolution.fitness import fitness as _fitness
+
+        by_star_a: dict = {}
+        by_star_b: dict = {}
+        for row in rows_a:
+            by_star_a.setdefault(row["tic_id"], []).append(row)
+        for row in rows_b:
+            by_star_b.setdefault(row["tic_id"], []).append(row)
+        shared = sorted(set(by_star_a) & set(by_star_b))
+
+        def _delta(star_ids):
+            pooled_a = [row for tic_id in star_ids for row in by_star_a[tic_id]]
+            pooled_b = [row for tic_id in star_ids for row in by_star_b[tic_id]]
+            f_a = _fitness(pooled_a, q)
+            f_b = _fitness(pooled_b, q)
+            if f_a is None or f_b is None:
+                return None
+            return f_a - f_b
+
+        rng_local = np.random.default_rng(seed)
+        deltas = []
+        for _ in range(n_resamples):
+            drawn = rng_local.choice(shared, size=len(shared), replace=True)
+            delta = _delta(drawn)
+            deltas.append(0.0 if delta is None else delta)
+        deltas_arr = np.asarray(deltas)
+        n_le = int(np.sum(deltas_arr <= 0.0))
+        n_ge = int(np.sum(deltas_arr >= 0.0))
+        n_eq = int(np.sum(deltas_arr == 0.0))
+        p_uncorrected = min(1.0, 2.0 * (min(n_le, n_ge) + 1) / (n_resamples + 1))
+        return p_uncorrected, n_eq
+
+    seed = 5
+    n_resamples = 2000
+    p_uncorrected, n_eq = _uncorrected_p(
+        candidate_a, candidate_b, q=0.1, seed=seed, n_resamples=n_resamples
+    )
+    assert n_eq > 0  # sanity: this construction genuinely produces exact ties
+
+    result = paired_bootstrap_delta(
+        candidate_a, candidate_b, q=0.1, seed=seed, n_resamples=n_resamples
+    )
+    assert result is not None
+    assert result.delta_observed > 0  # A is unambiguously better on the full (unresampled) data
+    # Mid-p (production, current) must be strictly less conservative (a strictly smaller
+    # p-value) than the uncorrected convention on the exact same resample draws.
+    assert result.p_value < p_uncorrected
+
+
 def test_holm_reject():
     assert holm_reject([]) == []
     # m=3, alpha=0.05: thresholds 0.05/3, 0.05/2, 0.05 in ascending order.

@@ -1020,6 +1020,64 @@ def test_stage3_rows_carry_tic_id_and_seed_identity(monkeypatch, make_synthetic_
     assert control_seeds_seen == {1 + 500_000 * i for i in range(8)}
 
 
+def test_stage3_rows_carry_geometry_and_star_noise_fields(monkeypatch, make_synthetic_light_curve):
+    """Phase 2.4 (B3 prerequisite): stage3_raw_rows must carry inclination_deg/a_rs/duration_days
+    (already computed by CaseFluxResult, previously discarded before this PR -- see
+    docs/phase2_plan.md's corrected B3 gap analysis) and star_noise_ppm (genuinely new) for every
+    row -- non-control rows get real injected-geometry values, control rows get star_noise_ppm
+    but None geometry (no injection -> no orbit)."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2, stage3_injection_seeds=2),
+        300.0,
+        champion_recall_score=0.5,
+    )
+    assert result.stage3_raw_rows is not None
+
+    injected_rows = [row for row in result.stage3_raw_rows if row["case"] != "control"]
+    control_rows = [row for row in result.stage3_raw_rows if row["case"] == "control"]
+    assert injected_rows and control_rows
+
+    for row in injected_rows:
+        assert row["inclination_deg"] == pytest.approx(89.0)
+        assert row["a_rs"] == pytest.approx(10.0)
+        assert row["duration_days"] is not None and row["duration_days"] > 0
+        assert row["star_noise_ppm"] is not None and row["star_noise_ppm"] >= 0
+
+    for row in control_rows:
+        assert row["inclination_deg"] is None
+        assert row["a_rs"] is None
+        assert row["duration_days"] is None
+        # star_noise_ppm IS populated for control rows -- it's a property of the star, not of
+        # whether a transit was injected.
+        assert row["star_noise_ppm"] is not None and row["star_noise_ppm"] >= 0
+
+
+def test_estimate_star_noise_ppm_basic_properties():
+    import numpy as np
+
+    from meridia.evolution.funnel import _estimate_star_noise_ppm
+
+    rng = np.random.default_rng(0)
+    quiet_flux = 1.0 + rng.normal(0, 0.0001, size=2000)
+    noisy_flux = 1.0 + rng.normal(0, 0.001, size=2000)
+
+    quiet_ppm = _estimate_star_noise_ppm(quiet_flux)
+    noisy_ppm = _estimate_star_noise_ppm(noisy_flux)
+    assert quiet_ppm is not None and noisy_ppm is not None
+    assert noisy_ppm > quiet_ppm  # noisier flux -> larger noise estimate
+
+    assert _estimate_star_noise_ppm(np.array([])) is None
+    assert _estimate_star_noise_ppm(np.array([np.nan, np.nan])) is None
+
+
 def test_stage3_crash_error_is_seed_diagnosable(monkeypatch, make_synthetic_light_curve):
     """A crash on one (star, case, seed) item's error text must include the seed, so two crashes
     on the same star/case differing only by seed stay distinguishable without a manual re-run."""

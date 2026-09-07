@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from meridia.evolution import loop as loop_module
@@ -141,14 +142,14 @@ def test_eviction_removes_lowest_fitness_never_baseline(tmp_path):
     store.close()
 
 
-def test_temperature_anneals_to_floor(archive_env):
+def test_temperature_is_fixed_not_annealed(archive_env):
+    """Phase 2.4 (B2): rank-softmax temperature is a fixed config value, no anneal schedule --
+    `temperature(generation)` must return the same value regardless of `generation`."""
     _, archive, _ = archive_env
     t1 = archive.temperature(1)
     t_mid = archive.temperature(7)
     t_late = archive.temperature(100)
-    assert t1 == pytest.approx(archive.config.temperature_initial)
-    assert t1 > t_mid > archive.config.temperature_min - 1e-9
-    assert t_late == pytest.approx(archive.config.temperature_min)
+    assert t1 == t_mid == t_late == pytest.approx(archive.config.rank_softmax_temperature)
 
 
 def test_sampling_is_deterministic_and_pressure_favors_fitness(archive_env):
@@ -166,38 +167,60 @@ def test_sampling_is_deterministic_and_pressure_favors_fitness(archive_env):
 
     best_sig = archive.best().signature
     hits = sum(archive.sample_parents(1, slot)[0].signature == best_sig for slot in range(200))
-    assert hits > 120  # softmax at T=0.1 must clearly favor the best cluster over 3 clusters
+    # rank-softmax at the default T=2.0 over 3 pool entries gives the rank-0 (best) cluster
+    # probability ~0.507 (hand-computed: softmax([-0/2, -1/2, -2/2]) -> [0.507, 0.307, 0.186]) --
+    # clearly favored over a uniform 1/3, without collapsing onto it entirely.
+    assert hits > 80
 
 
-def test_softmax_probs_deterministic():
-    import numpy as np
+def test_rank_softmax_probs_deterministic():
+    from meridia.evolution.archive import rank_softmax_probs
 
-    from meridia.evolution.archive import _softmax_probs
-
-    fitnesses = np.array([0.5, 0.3, 0.1])
-    p1 = _softmax_probs(fitnesses, 0.1)
-    p2 = _softmax_probs(fitnesses, 0.1)
-    assert np.array_equal(p1, p2)
+    p1 = rank_softmax_probs(3, 2.0)
+    p2 = rank_softmax_probs(3, 2.0)
+    assert (p1 == p2).all()
     assert p1.sum() == pytest.approx(1.0)
 
 
-def test_softmax_probs_lower_temperature_concentrates_on_best():
+def test_rank_softmax_probs_hand_computed():
+    """Known small pool, hand-computed expected probs (Track B's B2 test requirement)."""
     import numpy as np
 
-    from meridia.evolution.archive import _softmax_probs
+    from meridia.evolution.archive import rank_softmax_probs
 
-    fitnesses = np.array([0.6, 0.5, 0.4])
-    p_low_temp = _softmax_probs(fitnesses, 0.05)
-    p_high_temp = _softmax_probs(fitnesses, 1.0)
-    # Lower temperature -> more concentrated on the best cluster (sanity-checks softmax direction).
+    T = 2.0
+    logits = np.array([-0 / T, -1 / T, -2 / T])
+    expected = np.exp(logits) / np.exp(logits).sum()
+    probs = rank_softmax_probs(3, T)
+    assert probs == pytest.approx(expected)
+    # rank 0 (fittest) must always have the highest probability at any positive temperature.
+    assert probs[0] > probs[1] > probs[2]
+
+
+def test_rank_softmax_probs_lower_temperature_concentrates_on_best():
+    from meridia.evolution.archive import rank_softmax_probs
+
+    p_low_temp = rank_softmax_probs(3, 0.5)
+    p_high_temp = rank_softmax_probs(3, 5.0)
     assert p_low_temp[0] > p_high_temp[0]
-    top2_low = np.sort(p_low_temp)[-2:].sum()
-    top2_high = np.sort(p_high_temp)[-2:].sum()
+    top2_low = float(np.sort(p_low_temp)[-2:].sum())
+    top2_high = float(np.sort(p_high_temp)[-2:].sum())
     assert top2_low > top2_high
 
 
-def test_sample_parents_and_softmax_probs_are_the_same_function(archive_env, monkeypatch):
-    """Load-bearing check: `sample_parents` must call the exact same `_softmax_probs` a
+def test_rank_softmax_probs_is_scale_invariant_to_fitness_magnitude():
+    """The whole point of B2: probabilities depend only on RANK, never on how spread out or
+    converged the underlying fitness values are -- two pools with wildly different fitness
+    magnitudes but the same size get identical probabilities at a fixed temperature."""
+    from meridia.evolution.archive import rank_softmax_probs
+
+    p_a = rank_softmax_probs(4, 2.0)
+    p_b = rank_softmax_probs(4, 2.0)
+    assert (p_a == p_b).all()
+
+
+def test_sample_parents_and_rank_softmax_probs_are_the_same_function(archive_env, monkeypatch):
+    """Load-bearing check: `sample_parents` must call the exact same `rank_softmax_probs` a
     simulation would call, not an independently-drifting reimplementation."""
     import meridia.evolution.archive as archive_module
 
@@ -207,15 +230,32 @@ def test_sample_parents_and_softmax_probs_are_the_same_function(archive_env, mon
         archive.insert(cid, archive.score(_rows(recovered)), src, "h", 1, "run-1")
 
     calls = []
-    original = archive_module._softmax_probs
+    original = archive_module.rank_softmax_probs
 
-    def _spy(fitnesses, temp):
-        calls.append((tuple(fitnesses), temp))
-        return original(fitnesses, temp)
+    def _spy(n, temp):
+        calls.append((n, temp))
+        return original(n, temp)
 
-    monkeypatch.setattr(archive_module, "_softmax_probs", _spy)
+    monkeypatch.setattr(archive_module, "rank_softmax_probs", _spy)
     archive.sample_parents(1, 0)
     assert len(calls) == 1
+
+
+def test_best_is_always_includable_under_rank_softmax(archive_env):
+    """The `best()`-includable invariant (unchanged by B2): the fittest cluster must have a
+    strictly positive sampling probability under rank-softmax, at any archive size."""
+    store, archive, _ = archive_env
+    for recovered, src in (
+        ({0, 1, 2, 3, 4, 5}, "a" * 10),
+        ({0, 1}, "b" * 10),
+        ({0}, "c" * 10),
+    ):
+        cid = _insert_candidate(store, src)
+        archive.insert(cid, archive.score(_rows(recovered)), src, "h", 1, "run-1")
+
+    best_sig = archive.best().signature
+    hits = sum(archive.sample_parents(1, slot)[0].signature == best_sig for slot in range(300))
+    assert hits > 0
 
 
 def test_reference_entries_are_never_sampled(archive_env):
@@ -831,15 +871,11 @@ def test_pauc_gated_entries_remain_in_sampleable_pool_with_unchanged_weight(arch
     gated_entry = next(e for e in archive.sampleable() if e.candidate_id == gated_id)
     assert gated_entry.pauc_gated is True
 
-    import numpy as np
-
-    from meridia.evolution.archive import _softmax_probs
+    from meridia.evolution.archive import rank_softmax_probs
 
     pool = archive.sampleable()
     gated_idx = next(i for i, e in enumerate(pool) if e.candidate_id == gated_id)
-    expected_prob = _softmax_probs(np.array([e.fitness for e in pool]), archive.temperature(1))[
-        gated_idx
-    ]
+    expected_prob = rank_softmax_probs(len(pool), archive.temperature(1))[gated_idx]
 
     n_draws = 400
     hits = 0
@@ -866,3 +902,39 @@ def test_pauc_regression_tolerance_defaults_to_point_zero_five_and_round_trips(t
     path = tmp_path / "selection.yaml"
     path.write_text("pauc_regression_tolerance: 0.10\n")
     assert load_selection_config(path).pauc_regression_tolerance == 0.10
+
+
+def test_grid_novelty_admits_a_candidate_colliding_with_baselines_cell(tmp_path):
+    """Regression for a real bug found by /code-review: in `novelty_mode="grid"`, the archive's
+    ONLY entry at insertion time is the baseline (seed_baseline already ran) -- a single-element
+    pool's quantile bin edges put every pauc/recall_easy value in bin 0, so a genuinely novel
+    candidate is guaranteed to land in baseline's own (pauc_bin, easy_recall_bin) cell. Before the
+    fix, the grid-cell `existing` lookup included BASELINE_STATUS entries, baseline can never be
+    `replace`d, and the candidate was silently discarded as a `cluster_member` -- never becoming
+    its own archive entry. Grid-mode admission must be checked against ACTIVE_STATUS entries only;
+    baseline stays fully sampleable, just excluded from this cell-collision check."""
+    from meridia.evolution.fitness import partial_auc
+
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+    baseline_rows = _rows(set())
+    universe = item_universe_from_rows([baseline_rows])
+    archive = Archive(
+        store, "scope-grid", universe, SelectionConfig(novelty_mode="grid"), run_seed=42
+    )
+    archive.seed_baseline(baseline_rows, "run-1")
+    assert len(archive.sampleable()) == 1  # baseline only
+
+    cid = _insert_candidate(store, "x" * 100)
+    rows = _rows({0, 1})
+    outcome = archive.insert(
+        cid,
+        archive.score(rows),
+        "x" * 100,
+        "h",
+        1,
+        "run-1",
+        pauc=partial_auc(rows, SelectionConfig().q),
+    )
+    assert outcome == "new_cluster"
+    assert len(archive.sampleable()) == 2

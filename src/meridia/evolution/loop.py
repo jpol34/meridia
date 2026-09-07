@@ -30,6 +30,7 @@ from meridia.evolution.archive import (
 )
 from meridia.evolution.budgets import Budgets, BudgetTracker
 from meridia.evolution.carry_over import carry_over_archive
+from meridia.evolution.champion_reeval import reevaluate_champion
 from meridia.evolution.context import (
     format_recall_delta,
     monotonicity_warning,
@@ -50,6 +51,7 @@ from meridia.evolution.funnel import (
     recall_score_from_recall_by_case,
     run_funnel,
 )
+from meridia.evolution.racing import resolve_near_tie
 from meridia.evolution.statistics import (
     PairedBootstrapResult,
     holm_reject,
@@ -672,6 +674,7 @@ def _evaluate_one_candidate(
             inclination_deg=event.inclination_deg,
             a_rs=event.a_rs,
             duration_days=event.duration_days,
+            star_noise_ppm=event.star_noise_ppm,
         )
 
     # Stage2's cheap-triage gate compares against the FIXED BLS baseline dev score, not the
@@ -862,6 +865,7 @@ def _resume_one_candidate(
             inclination_deg=event.inclination_deg,
             a_rs=event.a_rs,
             duration_days=event.duration_days,
+            star_noise_ppm=event.star_noise_ppm,
         )
 
     sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
@@ -913,7 +917,7 @@ def _baseline_control_rows(
     rows: list[dict] = []
     for entry in manifest.stars_in_split(split):
         try:
-            time_arr, flux_arr, flux_err, _params = star_cache.get_or_prepare(
+            time_arr, flux_arr, flux_err, _params, _noise = star_cache.get_or_prepare(
                 entry, cache_dir, seed
             )
         except Exception:  # noqa: BLE001 -- infra failure, isolate like the funnel does
@@ -1869,6 +1873,64 @@ def _run_evolution_locked(
                         f"tolerance ({selection.pauc_regression_tolerance:.1%}) -- gated, not promoting"
                     )
 
+            # Phase 2.4 (B4c): racing/Hoeffding extra-seed spend, opt-in (default off -- see
+            # SelectionConfig.racing_near_tie_enabled). Applied only to the winning candidate
+            # Holm already accepted -- this can only VETO a marginal promotion (near-tie that
+            # never resolves within the budget cap), never promote something Holm rejected.
+            # Never allowed to crash the run: a racing failure falls back to trusting the
+            # already-computed Holm decision unchanged.
+            if winner is not None and selection.racing_near_tie_enabled:
+                r, f, b, p, _adj, _pauc, _gated = winner
+                try:
+                    racing_result = resolve_near_tie(
+                        champion_source,
+                        r.source_code or "",
+                        champion_val_rows,
+                        r.stage3_raw_rows or [],
+                        manifest,
+                        cache_dir,
+                        base_seed=_hash64(seed, "racing", gen, r.candidate_id) % 1_000_000,
+                        funnel_config=funnel_config,
+                        q=selection.q,
+                        star_cache=star_cache,
+                        max_candidate_runtime_seconds=budgets.max_candidate_runtime_seconds,
+                        max_concurrent_evaluations=max(1, budgets.max_concurrent_candidates),
+                        baseline_dev_score=baseline_dev_score,
+                        standard_eval_seed_count=funnel_config.stage3_injection_seeds,
+                        max_extra_seed_fraction=selection.racing_max_extra_seed_fraction,
+                        se_multiple=selection.racing_near_tie_se_multiple,
+                        bootstrap_seed=_hash64(seed, "promo", gen, r.candidate_id),
+                        # `b` is the Holm-test bootstrap already computed above for this exact
+                        # (rows, q, bootstrap_seed, n_resamples=4000) -- avoids redoing an
+                        # identical 4000-resample computation inside resolve_near_tie.
+                        initial_bootstrap=b,
+                    )
+                    if racing_result.outcome != "not_near_tie":
+                        _log(
+                            f"  candidate {r.candidate_id}: racing near-tie -- "
+                            f"{racing_result.outcome} after {racing_result.extra_rounds_spent} "
+                            "extra round(s)"
+                        )
+                    if racing_result.round_errors:
+                        # Distinguishes an infra failure (sandbox crash/timeout) eating the round
+                        # budget from a genuine, data-backed near-tie -- both currently still
+                        # reject conservatively (see must_reject_conservatively's docstring), but
+                        # this makes the actual cause visible in the log instead of collapsing
+                        # both into the same "still a near-tie" message.
+                        _log(
+                            f"  candidate {r.candidate_id}: racing rounds hit "
+                            f"{len(racing_result.round_errors)} funnel error(s): "
+                            f"{'; '.join(racing_result.round_errors)}"
+                        )
+                    if racing_result.must_reject_conservatively:
+                        _log(
+                            f"  candidate {r.candidate_id}: still a near-tie after the racing "
+                            "budget cap -- rejecting conservatively, not promoting"
+                        )
+                        winner = None
+                except Exception as exc:  # noqa: BLE001 -- must not crash the run over a refinement step
+                    _log(f"  racing near-tie resolution failed (non-fatal): {exc}")
+
             if winner is not None:
                 r, f, b, p, _adj, _pauc, _gated = winner
                 champion_fitness = f
@@ -1883,6 +1945,48 @@ def _run_evolution_locked(
                     f"  PROMOTED candidate {r.candidate_id}: F {champion_fitness_before:.3f} -> {f:.3f} "
                     f"(dF={b.delta_observed:.4f}, p={p:.4f}, Holm family={len(p_values)})"
                 )
+
+                # Phase 2.4 (B4b): optimizer's-curse re-evaluation, opt-in (default off -- see
+                # SelectionConfig.champion_reeval_enabled). Never allowed to fail the run: this is
+                # purely a de-biasing measurement on top of an already-decided promotion, not part
+                # of the promotion decision itself.
+                if selection.champion_reeval_enabled:
+                    champ_entry = next(
+                        (e for e in archive.entries if e.candidate_id == r.candidate_id), None
+                    )
+                    if champ_entry is not None:
+                        fresh_seed = (
+                            _hash64(seed, "champion_reeval", gen, r.candidate_id) % 1_000_000
+                            + 10_000_000
+                        )
+                        try:
+                            reeval_result = reevaluate_champion(
+                                store,
+                                champ_entry.archive_id,
+                                champ_entry.source_code or r.source_code or "",
+                                manifest,
+                                cache_dir,
+                                fresh_seed,
+                                funnel_config,
+                                selection.q,
+                                run_id,
+                                gen,
+                                star_cache,
+                                budgets.max_candidate_runtime_seconds,
+                                max(1, budgets.max_concurrent_candidates),
+                                baseline_dev_score,
+                            )
+                            _log(
+                                f"  champion re-eval (fresh seed {fresh_seed}): "
+                                f"{reeval_result.outcome}"
+                                + (
+                                    f" F={reeval_result.fitness:.3f}"
+                                    if reeval_result.fitness is not None
+                                    else ""
+                                )
+                            )
+                        except Exception as exc:  # noqa: BLE001 -- measurement-only, must not crash the run
+                            _log(f"  champion re-eval failed (non-fatal): {exc}")
 
         history.append(
             GenerationRecord(gen, champion_candidate_id, champion_score, promoted, candidates_tried)

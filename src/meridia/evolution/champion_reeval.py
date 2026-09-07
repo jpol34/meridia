@@ -1,0 +1,156 @@
+"""De-biased champion re-evaluation (Phase 2.4 / B4b).
+
+Why this exists: a promoted champion's stored `fitness` is the MAX of several noisy per-seed
+estimates that beat the previous champion -- biased upward by construction
+(regression-to-the-mean applies to any max-of-noisy-samples selection procedure, and promotion
+IS such a selection). Trusting that promotion-time score indefinitely means every future
+challenger is compared against an optimistic number it never had a fair chance to beat. This
+module re-scores the champion's stored `source_code` against FRESH injection seeds -- seeds that
+had no chance to be selected FOR by the promotion decision -- and persists the de-biased result
+so it survives process restarts.
+
+Built on `carry_over.py`'s pattern (calls `run_funnel` directly against a stored `source_code`
+under a different seed) rather than `replay.py`/`_resume_one_candidate` (`loop.py`'s crash-resume
+path): that path continues an INTERRUPTED candidate at the SAME stage3 seeds
+(`funnel.py`'s `seed + 1000*i`), which is exactly the WRONG precedent here -- see
+docs/phase2_plan.md's B4b "Revised per plan-critic" note.
+
+Item-universe mismatch (explicitly handled, not left implicit): `Archive.scope_key` bakes `seed`
+into item-universe identity (archive.py) -- a champion re-evaluated on a fresh seed produces rows
+over a DIFFERENT item universe than the run's own stage3 rows (different injection realizations
+for the same stars, same tic_ids). This module deliberately never calls
+`fitness.score_rows`/computes a behavioral signature for the re-eval rows -- there is no valid
+signature to compute against this scope's universe, and none is needed:
+`statistics.py::fitness`/`paired_bootstrap_delta` operate directly on raw rows and pair by
+`tic_id` ONLY, never by `(tic_id, seed)` -- so a re-eval row set is mechanically safe to pair
+against a same-seed challenger's rows.
+
+That mechanical safety is verified, not just asserted from the pairing key alone (the plan's
+"Sharpened per second review pass" finding): `fitness()` pools rows across seeds and computes
+recall as a raw fraction specifically because one seed's injection realization (depth/phase) has
+real per-star difficulty variance -- comparing a fresh-seed re-eval against a challenger's
+original-seed rows compares two candidates under different, non-identically-distributed
+injection realizations for the same star, a genuine statistical confound if the realizations
+differ systematically in difficulty. `tests/test_champion_reeval.py`'s required test scores two
+BEHAVIORALLY IDENTICAL candidates under DISJOINT seed sets and asserts the resulting bootstrap CI
+covers 0 -- i.e. the seed-set mismatch alone must never manufacture a spurious delta, not merely
+that the pairing key resolves without erroring."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import pandas as pd
+
+from meridia.data.dataset_manifest import DatasetManifest
+from meridia.evolution.fitness import fitness as compute_fitness
+from meridia.evolution.fitness import partial_auc
+from meridia.evolution.funnel import (
+    FunnelConfig,
+    _PreparedStarCache,
+    recall_score_from_recall_by_case,
+    run_funnel,
+)
+from meridia.evolution.store import EvolutionStore
+
+_OUTCOMES = (
+    "reevaluated",
+    "gate_rejected",  # run_funnel didn't reach/survive stage3 on the fresh seed
+    "error",  # run_funnel reported an error (crash/timeout)
+    "no_signature",  # stage3 ran but no control rows to threshold F(q) against
+)
+
+
+@dataclass
+class ChampionReevalResult:
+    outcome: str  # see _OUTCOMES above
+    candidate_id: int | None = None
+    fitness: float | None = None
+    pauc: float | None = None
+    stage3_raw_rows: list[dict] | None = None
+
+
+def reevaluate_champion(
+    store: EvolutionStore,
+    archive_id: int,
+    source_code: str,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    fresh_seed: int,
+    funnel_config: FunnelConfig,
+    q: float,
+    run_id: str,
+    generation: int,
+    star_cache: _PreparedStarCache,
+    max_candidate_runtime_seconds: float,
+    max_concurrent_evaluations: int,
+    baseline_dev_score: float | None = None,
+) -> ChampionReevalResult:
+    """Re-score `source_code` (the champion's stored representative code) under `fresh_seed` --
+    a seed distinct from the seeds that won this champion its promotion -- and persist the
+    de-biased fitness onto `archive_id`'s row (`archive.reeval_fitness`/`reeval_pauc`/
+    `reeval_candidate_id`/`reeval_at`) so it survives process restarts and stays visible to
+    future promotion decisions/dashboards, not just logged once and forgotten.
+
+    A synthetic candidate row is created for the re-eval (same `store.insert_candidate`/
+    `insert_metrics` path every real candidate uses) so its `stage3_raw_rows` are queryable and
+    pairable via `candidate_metrics` exactly like any other candidate's -- `paired_bootstrap_delta`
+    needs those raw rows, not just the summary fitness float, to compare a re-eval against a
+    future challenger."""
+    funnel_result = run_funnel(
+        source_code,
+        manifest,
+        cache_dir,
+        fresh_seed,
+        funnel_config,
+        max_candidate_runtime_seconds,
+        baseline_dev_score,
+        star_cache=star_cache,
+        max_concurrent_evaluations=max_concurrent_evaluations,
+    )
+    # `error` checked FIRST: funnel.py's stage1/stage2 crash and runtime-exceeded early-exit
+    # paths set `error` while leaving `stage3_raw_rows=None` -- checking rows-is-None first would
+    # mislabel a genuine sandbox crash/timeout on the fresh re-eval seed as the benign
+    # "gate_rejected" outcome (didn't clear stage2's gate) and silently discard the error message.
+    if funnel_result.error:
+        return ChampionReevalResult(outcome="error")
+    if funnel_result.stage3_raw_rows is None:
+        return ChampionReevalResult(outcome="gate_rejected")
+
+    reeval_fitness = compute_fitness(funnel_result.stage3_raw_rows, q)
+    if reeval_fitness is None:
+        return ChampionReevalResult(outcome="no_signature")
+    reeval_pauc = partial_auc(funnel_result.stage3_raw_rows, q)
+
+    candidate_id = store.insert_candidate(
+        generation=generation,
+        parent_id=None,
+        hypothesis="champion re-evaluation (fresh seed, Phase 2.4 / B4b)",
+        source_code=source_code,
+        status="stage3",
+        run_id=run_id,
+    )
+    stage3_records = funnel_result.recall_by_case.get("stage3")
+    stage_score = (
+        recall_score_from_recall_by_case(pd.DataFrame(stage3_records)) if stage3_records else None
+    )
+    store.insert_metrics(
+        candidate_id,
+        "stage3",
+        stage3_records,
+        stage_score,
+        funnel_result.stage_runtimes.get("stage3", 0.0),
+        len(funnel_result.stage3_raw_rows),
+        stage3_raw_rows=funnel_result.stage3_raw_rows,
+    )
+    store.update_stage3_fitness(candidate_id, reeval_fitness, q, None, None, pauc=reeval_pauc)
+    store.update_archive_reeval(archive_id, reeval_fitness, candidate_id, reeval_pauc=reeval_pauc)
+
+    return ChampionReevalResult(
+        outcome="reevaluated",
+        candidate_id=candidate_id,
+        fitness=reeval_fitness,
+        pauc=reeval_pauc,
+        stage3_raw_rows=funnel_result.stage3_raw_rows,
+    )

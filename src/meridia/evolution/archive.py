@@ -1,11 +1,13 @@
-"""Behavioral-signature archive and softmax parent sampling -- the selection core.
+"""Behavioral-signature archive and rank-softmax parent sampling -- the selection core.
 
-FunSearch-style, one island: candidates are clustered by EXACT equality of their behavioral
-signature (fitness.py::behavioral_signature -- the bit-vector of thresholded recovery outcomes),
-each cluster keeps one representative (shortest source, then lowest candidate id), and parents
-for the next generation's prompts are drawn from cluster representatives with probability
-softmax(F_c / T), temperature annealed over generations. Behaviorally new candidates are always
-admitted (novelty pressure is structural, not a bolt-on); admission never requires a
+FunSearch-style, one island: candidates are clustered by either EXACT equality of their
+behavioral signature (fitness.py::behavioral_signature -- the bit-vector of thresholded recovery
+outcomes, the default) or a coarse MAP-Elites-style descriptor grid (Phase 2.4 / B1's opt-in
+`novelty_mode="grid"` -- see `SelectionConfig.novelty_mode`), each cluster keeps one
+representative, and parents for the next generation's prompts are drawn from cluster
+representatives with probability softmax(-rank / T) over fitness RANK at a FIXED temperature
+(Phase 2.4 / B2 -- see `rank_softmax_probs`; no anneal schedule). Behaviorally new candidates are
+always admitted (novelty pressure is structural, not a bolt-on); admission never requires a
 significance test -- that's reserved for the decoupled verified-champion track (loop.py's
 Tier-2 promotion via statistics.py::paired_bootstrap_delta + holm_reject).
 
@@ -29,12 +31,13 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import yaml
 from pydantic import BaseModel, ConfigDict
 
-from meridia.evolution.fitness import ItemKey, ScoredRows, partial_auc, score_rows
+from meridia.evolution.fitness import ItemKey, ScoredRows, hamming_distance, partial_auc, score_rows
 from meridia.evolution.store import EvolutionStore
 
 BASELINE_STATUS = "baseline"
@@ -50,18 +53,82 @@ class SelectionConfig(BaseModel):
     # the control-score sample is star-limited (see configs/funnel.yaml's stage3_control_seeds
     # comment); smaller q belongs to the holdout endpoint only.
     q: float = 0.10
-    # Softmax temperature over cluster fitness: T anneals linearly from temperature_initial to
-    # temperature_min across anneal_generations, then stays at the floor. F is in [0, 1], so
-    # T=0.1 means a 0.05 fitness edge multiplies sampling odds by ~e^0.5 = 1.65 -- real pressure
-    # without collapsing onto the single best cluster. This is the "selectively pressure toward
-    # better iterations" dial.
-    temperature_initial: float = 0.10
-    temperature_min: float = 0.02
-    anneal_generations: int = 12
+    # Phase 2.4 (B2): fixed-temperature softmax over cluster fitness RANK (not raw fitness),
+    # replacing the old temperature_initial/temperature_min/anneal_generations linear anneal.
+    # The anneal schedule was verified inert at this project's actual ~4-generation run length
+    # (it assumed ~12 generations to reach the floor -- see the superseded schedule, preserved in
+    # git blame) and, being over raw fitness magnitude, was NOT scale-invariant: F(q)'s spread
+    # shrinks as the archive converges, silently drifting the effective selection pressure even
+    # at a fixed nominal temperature. Ranking first and taking softmax(-rank / T) fixes both: T
+    # means the same thing regardless of how spread out or converged the fitness values are, and
+    # there is no schedule to retune per run length. rank=0 is the fittest cluster (see
+    # `Archive.sampleable`'s (-fitness, signature) sort, which fixes both the rank order AND the
+    # tie-break deterministically). T=2.0 means one rank step multiplies sampling odds by
+    # ~e^0.5 = 1.65 -- chosen to land in the same ballpark of "real pressure without collapsing
+    # onto the single best cluster" the old T=0.1-over-fitness dial targeted, at this project's
+    # realistic archive sizes (~9-16 entries). Recalibrate from live `analyze-run` concentration
+    # metrics the same way the old temperature_initial/temperature_min pair was
+    # (configs/selection.yaml's own history), not from first principles alone.
+    rank_softmax_temperature: float = 2.0
+    # Phase 2.4 (B1): admission-to-archive novelty test. "signature_exact" (default, unchanged
+    # behavior) is the original FunSearch-style rule -- a candidate is novel iff no existing
+    # entry shares its exact behavioral-signature bit-vector (fitness.py::behavioral_signature).
+    # ROADMAP calls this "nearly vacuous, almost every candidate reads as novel until capacity
+    # eviction" at this project's small item universes. "grid" replaces it with a coarse
+    # MAP-Elites-style descriptor grid (see `Archive._grid_cell`) -- a candidate is novel iff no
+    # existing entry occupies its exact (approach_axis, pauc_bin, easy_recall_bin) cell, which is
+    # a much coarser, more robust novelty test, at the cost of merging together candidates that
+    # differ item-by-item but land in the same coarse bucket.
+    #
+    # Defaults to "signature_exact" -- NOT flipped on by default -- because the plan's own
+    # "Remaining open question" (docs/phase2_plan.md's B1 section) is unresolved without a live
+    # A/B: `selection_simulation.py`'s historical-archive replay (see
+    # `simulate_novelty_admission`) at this project's actual scale (~9-16 entries, capacity 32)
+    # found the grid, even at the SMALL bin counts below (see that function's docstring for the
+    # exact replay numbers), materially sparser than signature-exact admission -- consistent with
+    # the plan's own sparsity worry, not a false alarm. Ship the code, gate it behind this dial so
+    # a live measurement gate (not a first-principles guess) decides whether to flip the default,
+    # per this project's established Phase 0-1 gate protocol.
+    novelty_mode: Literal["signature_exact", "grid"] = "signature_exact"
+    # approach_axis is Phase 3's <approach> self-declaration (not built yet as of this PR -- see
+    # `Archive._approach_axis`'s docstring) -- until it lands, every candidate falls into a single
+    # "unspecified" bucket, so the grid's effective dimensionality is just
+    # novelty_grid_pauc_bins x novelty_grid_easy_recall_bins. Bin counts are deliberately small
+    # (not the plan's illustrative 4x3 over a hypothetical 8-value approach axis, which would be
+    # 96 cells with no approach axis at all yet) -- see the module-level replay finding above.
+    novelty_grid_pauc_bins: int = 4
+    novelty_grid_easy_recall_bins: int = 3
+    # k for the k-NN Hamming-distance capacity-eviction tiebreaker (grid mode only): among
+    # eviction candidates tied on fitness, the one whose raw behavioral signature is CLOSEST
+    # (smallest mean Hamming distance) to its k nearest neighbors in the current archive is the
+    # most redundant one and is evicted first -- informative eviction behavior without making
+    # Hamming distance an admission test (see novelty_mode's docstring; this is deliberately NOT
+    # an alternative "signature within distance D is not novel" rule).
+    novelty_grid_knn_k: int = 3
     # Cluster capacity; eviction removes the lowest-F cluster (never baseline). Far above
     # realistic candidate counts at current budgets -- exists so the softmax stays meaningful if
     # the budget is ever raised.
     archive_capacity: int = 32
+
+    # Phase 2.4 (B4b): after each promotion, re-evaluate the new champion's representative source
+    # on a fresh (never-selected-for) injection seed and store the de-biased score -- see
+    # evolution/champion_reeval.py. Defaults to False (off/safe-no-op, same convention as every
+    # other new dial in this file) -- it costs one extra full stage3 funnel pass per promotion,
+    # which the loop's existing budget tracking does not account for, so this should only be
+    # turned on once that cost is deliberately budgeted for.
+    champion_reeval_enabled: bool = False
+
+    # Phase 2.4 (B4c): racing/Hoeffding extra-seed spending on promotion near-ties. When a
+    # winning challenger's |delta_F| against the champion is within this many bootstrap standard
+    # errors of zero, spend additional evaluation seeds before deciding promote/reject rather than
+    # trusting a single fixed-budget bootstrap draw. Defaults to False (off/safe-no-op) -- extra
+    # seed spend is a real cost the caller must opt into.
+    racing_near_tie_enabled: bool = False
+    racing_near_tie_se_multiple: float = 2.0
+    # Hard cap on extra evaluation spend, as a fraction of the standard per-candidate eval-seed
+    # count (`FunnelConfig.stage3_injection_seeds`) -- e.g. 0.5 = up to +50% more seeds. Prevents
+    # a genuinely-tied pair from spiraling racing cost unboundedly.
+    racing_max_extra_seed_fraction: float = 0.5
     # A significant, otherwise-winning candidate whose pAUC(q) (fitness.py::partial_auc) falls
     # more than this value BELOW the champion's pAUC is GATED -- excluded from winning promotion
     # this generation (loop.py's promotion loop), not just flagged/logged. Higher pAUC is better
@@ -84,25 +151,28 @@ def load_selection_config(path: Path) -> SelectionConfig:
     return SelectionConfig.model_validate(yaml.safe_load(Path(path).read_text()))
 
 
-def anneal_temperature(config: SelectionConfig, generation: int) -> float:
-    """Softmax temperature at `generation`, linearly annealed from `temperature_initial` to
-    `temperature_min` over `anneal_generations`, then held at the floor. Extracted so both the
-    live sampler and any offline temperature-schedule simulation call the exact same
-    implementation, not two independently-drifting reimplementations."""
-    n = max(1, config.anneal_generations)
-    frac = min(1.0, max(0, generation - 1) / n)
-    return max(
-        config.temperature_min,
-        config.temperature_initial * (1.0 - frac) + config.temperature_min * frac,
-    )
+def rank_softmax_probs(n: int, temperature: float) -> np.ndarray:
+    """softmax(-rank / T) over `n` ranked pool entries, rank 0 = fittest. Pure function of `n`
+    and `temperature` ONLY -- by construction it does not take fitness values at all, which is
+    the point (Phase 2.4 / B2): sampling pressure depends only on relative ORDER, not on the
+    magnitude or spread of the underlying fitness values, so it stays meaningful whether the
+    archive's F(q) values are tightly bunched near convergence or widely spread early in a run.
 
+    Extracted as the single shared implementation so both the live sampler
+    (`Archive.sample_parents`) and `selection_simulation.py`'s offline replay call the exact same
+    function, not two independently-drifting reimplementations -- see
+    `tests/test_evolution_archive.py`'s and `tests/test_selection_simulation.py`'s load-bearing
+    checks for this.
 
-def _softmax_probs(fitnesses: np.ndarray, temp: float) -> np.ndarray:
-    """softmax(F / T) over cluster fitnesses -- extracted so both the live sampler and any
-    offline temperature-schedule simulation call the exact same implementation, not two
-    independently-drifting reimplementations. `- logits.max()` is the standard numerically-stable
-    softmax shift; it does not change the resulting probabilities."""
-    logits = fitnesses / temp
+    Callers MUST pass `n` for a pool already sorted by the canonical tie-break order
+    (`Archive.sampleable`'s `(-fitness, signature)`) -- rank is positional, so a differently
+    ordered pool silently produces a different (wrong) probability assignment to each entry.
+    `- logits.max()` is the standard numerically-stable softmax shift; it does not change the
+    resulting probabilities."""
+    if n <= 0:
+        return np.array([], dtype=float)
+    ranks = np.arange(n, dtype=float)
+    logits = -ranks / temperature
     weights = np.exp(logits - logits.max())
     return weights / weights.sum()
 
@@ -144,6 +214,15 @@ class ArchiveEntry:
     # log's monotonicity_warning. Defaults to None so existing positional/keyword construction
     # sites (including tests predating this field) don't need updating.
     recall_easy: float | None = None
+    # Phase 2.4 (B4b): the most recent fresh-seed de-biased re-evaluation of THIS entry's
+    # representative source, if any (see evolution/champion_reeval.py). Deliberately never fed
+    # back into `fitness`/eviction/admission/sampling -- it exists purely for display and for
+    # future promotion-attempt comparisons to consult explicitly, so it can never silently
+    # override the promotion-time score already recorded in `promotion_attempts`/RESEARCH_LOG.
+    reeval_fitness: float | None = None
+    reeval_pauc: float | None = None
+    reeval_candidate_id: int | None = None
+    reeval_at: str | None = None
 
     @property
     def is_baseline(self) -> bool:
@@ -279,22 +358,63 @@ class Archive:
         if scored.signature is None or scored.fitness is None:
             raise ValueError("cannot archive an unscored candidate")
 
+        recall_easy = (scored.recall_by_case or {}).get("easy", {}).get("recall")
+        use_grid = self.config.novelty_mode == "grid" and pauc is not None
         existing = None
         if status != REFERENCE_STATUS:
-            existing = next(
-                (
-                    e
-                    for e in self.entries
-                    if e.signature == scored.signature
-                    and e.status in (ACTIVE_STATUS, BASELINE_STATUS)
-                ),
-                None,
-            )
+            if use_grid:
+                cell = self._grid_cell(pauc, recall_easy)
+                # Deliberately ACTIVE_STATUS only, unlike the signature_exact branch below.
+                # Baseline's coarse (pauc_bin, easy_recall_bin) cell is common ground for many
+                # genuinely distinct candidates -- colliding with it is nowhere near the rare,
+                # behaviorally-meaningful event an EXACT signature match against baseline is. If
+                # baseline stayed eligible here, any novel candidate landing in baseline's cell
+                # would hit the "existing.status != ACTIVE_STATUS -> replace=False" branch below
+                # and be silently discarded as a `cluster_member` instead of archived -- collapsing
+                # grid mode's admission rate far below what it's meant to measure (see the
+                # selection_simulation.py sparsity replay this was found against). Baseline still
+                # participates fully in `sampleable()`/parent sampling; it's excluded only from
+                # this cell-collision check.
+                existing = next(
+                    (
+                        e
+                        for e in self.entries
+                        if e.status == ACTIVE_STATUS and self._entry_cell(e) == cell
+                    ),
+                    None,
+                )
+            else:
+                # signature_exact (default) -- OR grid mode's fallback when `pauc` wasn't
+                # supplied (see `use_grid` above): a real cell can't be computed without it, and
+                # falling back to the original exact-signature test is strictly safer than
+                # either skipping admission or inventing a cell from partial information.
+                existing = next(
+                    (
+                        e
+                        for e in self.entries
+                        if e.signature == scored.signature
+                        and e.status in (ACTIVE_STATUS, BASELINE_STATUS)
+                    ),
+                    None,
+                )
         if existing is not None:
             # Baseline's source_len=0 sentinel can never be undercut -- by design: the baseline
             # cluster's representative stays the baseline itself, not candidate code. Reference
             # entries likewise keep their own representative.
-            if existing.status == ACTIVE_STATUS and 0 < len(source_code) < existing.source_len:
+            if use_grid and existing.status == ACTIVE_STATUS:
+                # Grid mode: a cell can hold candidates with genuinely different signatures/
+                # fitness (that's the whole point -- the grid merges different item-level
+                # behavior into one coarse bucket), so "keep the fitter one" (the plan's
+                # generalization of today's "shorter source wins" rule) must also refresh
+                # fitness/threshold/recall/signature on replacement, not just the representative
+                # pointer + source_len the signature_exact path updates (those are guaranteed
+                # identical there by construction -- not true here).
+                replace = scored.fitness > existing.fitness
+            elif existing.status == ACTIVE_STATUS:
+                replace = 0 < len(source_code) < existing.source_len
+            else:
+                replace = False
+            if replace:
                 self.store.update_archive_representative(
                     existing.archive_id,
                     candidate_id,
@@ -302,6 +422,20 @@ class Archive:
                     pauc=pauc,
                     pauc_gated_vs_champion_pauc=pauc_gated_vs_champion_pauc,
                     pauc_gated=pauc_gated,
+                    signature=scored.signature if use_grid else None,
+                    fitness=scored.fitness if use_grid else None,
+                    threshold=scored.threshold if use_grid else None,
+                    recall_weak=(
+                        (scored.recall_by_case or {}).get("weak", {}).get("recall")
+                        if use_grid
+                        else None
+                    ),
+                    recall_moderate=(
+                        (scored.recall_by_case or {}).get("moderate", {}).get("recall")
+                        if use_grid
+                        else None
+                    ),
+                    recall_easy=recall_easy if use_grid else None,
                 )
                 existing.candidate_id = candidate_id
                 existing.source_len = len(source_code)
@@ -312,6 +446,17 @@ class Archive:
                 if pauc_gated is not None:
                     existing.pauc_gated_vs_champion_pauc = pauc_gated_vs_champion_pauc
                     existing.pauc_gated = pauc_gated
+                if use_grid:
+                    existing.signature = scored.signature
+                    existing.fitness = scored.fitness
+                    existing.threshold = scored.threshold
+                    existing.recall_weak = (
+                        (scored.recall_by_case or {}).get("weak", {}).get("recall")
+                    )
+                    existing.recall_moderate = (
+                        (scored.recall_by_case or {}).get("moderate", {}).get("recall")
+                    )
+                    existing.recall_easy = recall_easy
                 return "replaced_representative"
             return "cluster_member"
 
@@ -361,20 +506,118 @@ class Archive:
             len(active) + sum(1 for e in self.entries if e.status == BASELINE_STATUS)
             > self.config.archive_capacity
         ):
-            # Lowest fitness first; ties -> longer source, then higher candidate id (older/larger
-            # loses). Baseline and reference entries are never candidates for eviction.
-            victim = min(
-                active,
-                key=lambda e: (e.fitness, -e.source_len, -(e.candidate_id or 0)),
-            )
+            # Lowest fitness first. Tie-break: in grid mode (B1), the k-NN Hamming-distance
+            # redundancy score (`_knn_redundancy` -- smaller = more redundant with its nearest
+            # neighbors in signature space, evicted first) is inserted BEFORE the old
+            # (-source_len, -candidate_id) tie-break, per the plan's "k-NN Hamming distance ...
+            # used only as a same-cell capacity-eviction tiebreaker" -- informative eviction
+            # (redundant behavior goes first) without making Hamming distance an admission test.
+            # signature_exact mode (default) is byte-identical to the pre-Phase-2.4 rule: longer
+            # source loses, then higher candidate id (older/larger loses). Baseline and reference
+            # entries are never candidates for eviction.
+            if self.config.novelty_mode == "grid":
+                victim = min(
+                    active,
+                    key=lambda e: (
+                        e.fitness,
+                        self._knn_redundancy(e, active),
+                        -e.source_len,
+                        -(e.candidate_id or 0),
+                    ),
+                )
+            else:
+                victim = min(
+                    active,
+                    key=lambda e: (e.fitness, -e.source_len, -(e.candidate_id or 0)),
+                )
             self.store.evict_archive_entry(victim.archive_id)
             self.entries.remove(victim)
             active.remove(victim)
 
+    # ---------------------------------------------------------------- novelty grid (B1)
+
+    def _approach_axis(self) -> str:
+        """Phase 3's `<approach>` self-declaration (the plan's intended source for this axis)
+        does not exist anywhere in this codebase as of this PR (grepped for `approach_axis`/
+        `<approach>` across `src/` -- zero hits; Phase 3 hasn't landed). Every candidate falls
+        into a single 'unspecified' bucket until it does -- documented explicitly per the task's
+        instruction not to block B1 on Phase 3. Kept as its own method (not inlined) so wiring in
+        the real declaration later is a one-line change here, not a `novelty_mode` rewrite."""
+        return "unspecified"
+
+    @staticmethod
+    def _quantile_bin_edges(values: list[float | None], n_bins: int) -> list[float]:
+        """`n_bins - 1` interior quantile edges over the archive's OWN live `values` at admission
+        time (not a fixed grid over the metric's structural [0, 1] range) -- bins stay populated
+        as the score distribution shifts over a run, rather than most candidates landing in
+        whichever single bin covers wherever this run's scores actually happen to sit. Falls back
+        to evenly spaced edges over [0, 1] when there are fewer than 2 finite values to derive
+        quantiles from (e.g. before any non-baseline candidate has been scored) -- a degenerate
+        input to `np.quantile` is not a meaningfully different case, just an explicitly defined
+        one."""
+        finite = sorted(v for v in values if v is not None)
+        if n_bins <= 1:
+            return []
+        if len(finite) < 2:
+            return [i / n_bins for i in range(1, n_bins)]
+        qs = [i / n_bins for i in range(1, n_bins)]
+        return [float(x) for x in np.quantile(np.asarray(finite, dtype=float), qs)]
+
+    @staticmethod
+    def _bin_index(value: float | None, edges: list[float]) -> int:
+        if value is None:
+            return 0
+        idx = 0
+        for edge in edges:
+            if value > edge:
+                idx += 1
+            else:
+                break
+        return idx
+
+    def _grid_cell(self, pauc: float | None, recall_easy: float | None) -> tuple[str, int, int]:
+        """`(approach_axis, pauc_bin, easy_recall_bin)` -- the MAP-Elites-style descriptor cell a
+        candidate occupies (Phase 2.4 / B1). Bin edges are recomputed from the CURRENT sampleable
+        pool every call rather than cached -- this is a pure function of already-persisted store
+        state (no RNG, no clock), consistent with this module's determinism contract, and it
+        means the grid tightens/loosens automatically as the archive's own score spread evolves."""
+        pool = [e for e in self.entries if e.status in (ACTIVE_STATUS, BASELINE_STATUS)]
+        pauc_edges = self._quantile_bin_edges(
+            [e.pauc for e in pool], self.config.novelty_grid_pauc_bins
+        )
+        recall_edges = self._quantile_bin_edges(
+            [e.recall_easy for e in pool], self.config.novelty_grid_easy_recall_bins
+        )
+        return (
+            self._approach_axis(),
+            self._bin_index(pauc, pauc_edges),
+            self._bin_index(recall_easy, recall_edges),
+        )
+
+    def _entry_cell(self, entry: ArchiveEntry) -> tuple[str, int, int]:
+        return self._grid_cell(entry.pauc, entry.recall_easy)
+
+    def _knn_redundancy(self, entry: ArchiveEntry, pool: list[ArchiveEntry]) -> float:
+        """Mean Hamming distance (fitness.py::hamming_distance, over the raw behavioral-signature
+        bit-vector) from `entry` to its `novelty_grid_knn_k` nearest neighbors in `pool` --
+        SMALLER means `entry` is more redundant with what the archive already keeps elsewhere,
+        which is exactly what should be evicted first once fitness ties. Returns +inf (never the
+        eviction victim on this axis) when there are no other entries to compare against, so a
+        lone candidate is never penalized for having no neighbors."""
+        others = [e for e in pool if e is not entry]
+        if not others:
+            return float("inf")
+        k = max(1, min(self.config.novelty_grid_knn_k, len(others)))
+        distances = sorted(hamming_distance(entry.signature, o.signature) for o in others)
+        return sum(distances[:k]) / k
+
     # ---------------------------------------------------------------- sampling
 
     def temperature(self, generation: int) -> float:
-        return anneal_temperature(self.config, generation)
+        """Fixed rank-softmax temperature (Phase 2.4 / B2 -- no anneal schedule; `generation` is
+        accepted only for call-site/log-line compatibility with the pre-B2 signature and is not
+        used). See `SelectionConfig.rank_softmax_temperature`."""
+        return self.config.rank_softmax_temperature
 
     def sampleable(self) -> list[ArchiveEntry]:
         """Cluster representatives eligible as parents: active + baseline, never reference
@@ -398,9 +641,11 @@ class Archive:
         self, generation: int, slot: int
     ) -> tuple[ArchiveEntry, ArchiveEntry | None, float, str]:
         """Draw (parent, inspiration) without replacement from cluster representatives with
-        probability softmax(F/T). Returns (parent, inspiration_or_None, temperature, rng_key).
-        With a single cluster in the archive the inspiration is None. Deterministic given
-        (run_seed, generation, slot) and archive state."""
+        probability rank-softmax(-rank/T) (Phase 2.4 / B2 -- see `rank_softmax_probs`). Returns
+        (parent, inspiration_or_None, temperature, rng_key). With a single cluster in the archive
+        the inspiration is None. Deterministic given (run_seed, generation, slot) and archive
+        state: `sampleable()`'s (-fitness, signature) sort fixes both the rank order and the
+        tie-break, so two calls against identical archive state draw identically."""
         pool = self.sampleable()
         if not pool:
             raise ValueError("archive is empty -- seed_baseline must run before sampling")
@@ -409,8 +654,7 @@ class Archive:
         rng_key = f"parents:{self.run_seed}:{generation}:{slot}"
         rng = np.random.default_rng(_hash64(self.run_seed, "parents", generation, slot))
 
-        fitnesses = np.array([e.fitness for e in pool])
-        probs = _softmax_probs(fitnesses, temp)
+        probs = rank_softmax_probs(len(pool), temp)
 
         if len(pool) == 1:
             return pool[0], None, temp, rng_key
