@@ -2042,3 +2042,70 @@ regression guard, not statistical proof — the reversal is about not letting an
 guardrail override that signal, not about claiming stronger evidence than the gate actually
 produced. If a future re-gate (a different seed, more generations, or a narrower flag subset)
 disagrees, that finding should update this decision in turn.
+
+## 2026-09-07 — Phase 2 Track A + Track B: code landed (PR #74, #75), no live gate yet
+
+**Scope.** `docs/ROADMAP.md`'s Phase 2 (2.1-2.5), following the same plan -> adversarial
+review -> build -> validate pipeline Phase 0/1 used. Split into two tracks per the plan's own
+sequencing note (`docs/phase2_plan.md`, this session's rewrite of the working plan document):
+Track A (2.1-2.3, per-sibling direction assignment + digest subsampling) had an
+already-once-reviewed design from `~/.claude/plans/llm-mutation-loop-improvements.md`, re-validated
+against current code by one `/plan-review` pass. Track B (2.4-2.5, the selection-math overhaul and
+promotion-gate rigor) was new since that plan and got its own dedicated review — two rounds,
+the second confirming the first round's fixes actually held and pinning two remaining open
+decisions (grid-primary novelty with k-NN as an eviction tiebreak only; a statistically sharper
+required test for B4b's seed-mismatch confound).
+
+**Build.** Both tracks built in isolated worktrees, each independently code-reviewed
+(`/code-review high`, with adversarial verification forks) before merging:
+
+- Track A (PR #74): `llm/directions.py` (new), `Archive.digest_sample`, contrarian mode,
+  `parent_samples.direction`/`digest_sample_ids`, new `PromptingConfig` dials (all off by
+  default), `run_health.py`'s missing intra-generation-diversity metrics (a gap the first
+  plan-critic pass caught before any code existed to hide it in), and
+  `render_prompt_snapshot.py` wiring so the pre-gate tool actually exercises the new prompt
+  content. Code-review (before merge) found 3 issues, all fixed: the measurement script silently
+  not exercising the new flags, a stale docstring cross-reference, a redundant RNG draw in
+  `digest_sample` (now accepts a pre-drawn `parent` to avoid it). 661 tests passing at merge.
+- Track B (PR #75): `SelectionConfig.novelty_mode` ("grid", B1), `rank_softmax_temperature`
+  replacing the anneal schedule (B2), the B3 isotonic-curve SNR-plumbing prerequisite (threaded
+  `inclination_deg`/`a_rs`/`duration_days` into `stage3_raw_rows`, added new `star_noise_ppm`;
+  the isotonic curve itself deferred — flagged as needing its own validation loop), mid-p tie
+  correction in `paired_bootstrap_delta` (B4a), `champion_reeval.py` (B4b, optimizer's-curse
+  re-evaluation), `racing.py` (B4c, bounded extra-seed spend on near-ties). Code-review (before
+  merge, with adversarial verification) found 4 real bugs, all fixed: `carry_over.py` never
+  passed `pauc` to `Archive.insert` (silently defeating grid-mode novelty at every scope/run
+  boundary); grid-mode admission's cell-collision check included the baseline entry, and since
+  baseline can never be replaced, a genuinely novel candidate landing in baseline's (usually the
+  ONLY other occupant of the pool at insertion time) coarse cell was silently discarded instead
+  of archived; `champion_reeval.py` checked `stage3_raw_rows is None` before `.error`,
+  mislabeling a genuine sandbox crash on the fresh re-eval seed as the benign `gate_rejected`
+  outcome; `racing.py`'s extra rounds never surfaced `run_funnel` errors, making an infra failure
+  indistinguishable in the log from a genuine near-tie. Plus 2 efficiency fixes (reuse the
+  already-computed Holm-test bootstrap in the racing call instead of redoing an identical
+  4000-resample computation; run the racing round's champion/challenger funnel evaluations
+  concurrently instead of sequentially). 652 tests passing at merge.
+- **B1 finding worth flagging on its own**: `selection_simulation.py::simulate_novelty_admission`'s
+  synthetic replay found the grid novelty rule (12 cells, no `<approach>` axis since Phase 3
+  hasn't landed) admits FEWER clusters than today's exact-signature rule at this project's actual
+  scale (11 vs 32 admitted on n=32 synthetic candidates) — the opposite direction from the
+  plan's "too sparse to matter" worry, same underlying risk (a fixed, coarse ceiling on
+  diversity). `novelty_mode` stays defaulted to `"signature_exact"` pending a live gate.
+
+Merging Track B required a real merge (not just a rebase) against Track A, already merged first —
+one genuine conflict, in `store.py`'s migration list (both tracks appended `ALTER TABLE`
+statements after the same anchor line); resolved by concatenation, no semantic conflict. 681 tests
+passing on `main` post-merge (661 + 652 minus double-counted shared baseline tests, i.e. every
+test from both tracks plus the interaction surface).
+
+**Status: code merged, defaults unchanged, no live gate run yet.** Every new lever from both
+tracks (`direction_assignment_enabled`, `digest_sample_k`, `novelty_mode="grid"`,
+`champion_reeval_enabled`, `racing_near_tie_enabled`) is off by default — `main`'s live behavior
+is byte-identical to before this work merged. Per the plan and Phase 1's precedent, flipping any
+of these on is a separate, later step gated on real measurement: Track A's diversity primary
+metric needs a live clean-arm A/B (same protocol as Phase 1's, `docs/phase1_measurement_gate.md`);
+Track B's B1/B2 likewise want a live diversity/promotion-quality read once Track A's own gate
+result is in (stacking two ungated changes in the same live run would confound attribution,
+per this project's own "don't stack unmeasured changes" rule); B4a/B4b/B4c are independently
+measurable via synthetic/historical replay rather than requiring a live run at all, since their
+correctness doesn't depend on real LLM sampling variance the way diversity does.
