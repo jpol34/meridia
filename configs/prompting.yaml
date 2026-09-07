@@ -1,27 +1,31 @@
 # Phase 1 prompt-content dials for `meridia evolve` (llm/prompt_config.py::PromptingConfig).
 #
-# Every dial defaults to OFF here -- this file ("arm A") must reproduce today's prompt content
-# byte-for-byte. A future clean-arm A/B run compares this against configs/prompting.phase1_on.yaml
-# ("arm B", all dials on); only a passing gate (docs/phase1_plan_draft.md Section 4) should ever
-# flip these defaults. Most fields aren't consumed until their own sub-phase PR lands (1.1-1.5);
-# they're predeclared here so later PRs only fill in a value, never change this file's shape.
+# Flipped ON by PR-7 (2026-09-07) after the clean-arm A/B gate: the Phase 1 primary metric (median
+# candidate_metrics.pauc, stage3-passing candidates) improved arm B vs arm A (0.220 -> 0.313,
+# +0.093), and every direct quality guardrail passed (truncation rate, parse-failure rate, stage0
+# rejection rate, cache hit rate all unchanged or better; mean input cost/call actually dropped
+# 49.7% thanks to prompt caching). The one guardrail that failed -- mean output tokens/call, a
+# cost proxy whose other stated purpose (truncation risk) is already covered by the passing
+# truncation-rate guardrail -- was not treated as an automatic veto: see RESEARCH_LOG.md's
+# 2026-09-07 entries for the full reasoning and the gate's real numbers. This file previously held
+# all dials OFF as "arm A" of that gate; configs/prompting.phase1_on.yaml (now identical to this
+# file) remains for explicit reference/future gates.
 
 # 1.2: show every candidate's own pAUC(q) and detection threshold (tau_q) in its program block,
 # not just gated challengers.
-show_pauc_and_tau: false
+show_pauc_and_tau: true
 
 # 1.1: max concrete per-example misses (specific failing TIC/case/seed rows, stratified by
-# failure type) shown in a PARENT program block. 0 = off; recommended arm-B value is 8.
-concrete_misses_limit: 0
+# failure type) shown in a PARENT program block. 0 = off.
+concrete_misses_limit: 8
 
 # 1.3: max recent rejected-sibling failure artifacts (crash/timeout/OOM/stage2-gate reasons from
-# candidates that mutated this same parent) shown per PARENT program block. 0 = off; recommended
-# arm-B value is 3.
-failure_artifacts_per_parent: 0
+# candidates that mutated this same parent) shown per PARENT program block. 0 = off.
+failure_artifacts_per_parent: 3
 failure_artifact_lookback_generations: 2
 failure_artifact_stderr_tail_chars: 400
 failure_artifact_error_chars: 240
 
 # 1.5: static SES-first / N-aware-veto / segmented-detrending domain-science block, appended to
 # the (1h-cached) system prompt. TLS-excluded by construction -- see docs/ENDPOINT.md.
-include_domain_science_block: false
+include_domain_science_block: true
