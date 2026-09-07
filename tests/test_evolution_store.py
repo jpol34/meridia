@@ -875,6 +875,35 @@ def test_get_next_available_slot_follows_max_recorded_slot(store):
     assert store.get_next_available_slot("run2", 3) == 0
 
 
+def test_insert_parent_sample_persists_direction_and_digest_sample_ids(store):
+    """Phase 2.1/2.2 migration round-trip (docs/ROADMAP.md Track A): `direction` (plain text) and
+    `digest_sample_ids` (JSON-encoded, may include `null` entries for the baseline) are new,
+    optional `parent_samples` columns -- verify both the "supplied" and "omitted" (back-compat)
+    shapes round-trip via a FRESH read of the DB row, not just via the in-process call succeeding
+    silently."""
+    store.insert_parent_sample(
+        "run1",
+        3,
+        0,
+        7,
+        9,
+        0.5,
+        "key0",
+        direction="AXIS: whitening -- focus on noise normalization.",
+        digest_sample_ids=[7, 9, None],
+    )
+    store.insert_parent_sample("run1", 3, 1, None, None, 0.5, "key1")  # back-compat: both omitted
+
+    rows = store._conn.execute(
+        "SELECT slot, direction, digest_sample_ids FROM parent_samples "
+        "WHERE run_id = 'run1' AND generation = 3 ORDER BY slot"
+    ).fetchall()
+    assert rows[0]["direction"] == "AXIS: whitening -- focus on noise normalization."
+    assert json.loads(rows[0]["digest_sample_ids"]) == [7, 9, None]
+    assert rows[1]["direction"] is None
+    assert rows[1]["digest_sample_ids"] is None
+
+
 def test_get_recent_rejected_candidates_scopes_by_run_id_and_generation_window(store):
     c_in_window = store.insert_candidate(
         3, None, "hyp", "code", "rejected_at_stage1", run_id="run1"

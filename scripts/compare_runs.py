@@ -44,6 +44,8 @@ from meridia.evolution.run_health import (
 )
 from meridia.evolution.run_health import (
     distinct_signatures_admitted,
+    intra_generation_signature_distinctness,
+    intra_generation_source_distinctness,
     mean_input_cost_per_call,
     mean_output_tokens_per_call,
     mean_pauc_stage3_passing,
@@ -71,6 +73,17 @@ class RunMetrics:
     mean_pauc_stage3_passing: float | None
     distinct_signatures_admitted: int
     stage3_reach_rate: float | None
+    # Track A (docs/ROADMAP.md Phase 2.1-2.3): the Phase 2 primary metric -- see
+    # run_health.py::intra_generation_source_distinctness's docstring. Reported as secondaries
+    # here (not wired into `evaluate_guardrails`/`overall_verdict`, which remain Phase 1's
+    # pAUC-based go/no-go -- Track A's own live A/B gate is a separate, not-yet-run measurement
+    # pass per docs/phase2_plan.md, and changing Phase 1's already-locked-in gate formula is out
+    # of this metric-plumbing PR's scope).
+    # Defaulted to None (unlike every other field on this frozen dataclass) so existing
+    # `RunMetrics(...)` construction sites -- including this module's own tests, predating these
+    # two fields -- don't need updating just to keep constructing a valid instance.
+    intra_generation_source_distinctness: float | None = None
+    intra_generation_signature_distinctness: float | None = None
 
 
 def compute_run_metrics(
@@ -93,6 +106,10 @@ def compute_run_metrics(
             mean_pauc_stage3_passing=mean_pauc_stage3_passing(conn, run_id),
             distinct_signatures_admitted=distinct_signatures_admitted(conn, run_id),
             stage3_reach_rate=stage3_reach_rate(conn, run_id),
+            intra_generation_source_distinctness=intra_generation_source_distinctness(conn, run_id),
+            intra_generation_signature_distinctness=intra_generation_signature_distinctness(
+                conn, run_id
+            ),
         )
     finally:
         conn.close()
@@ -285,6 +302,16 @@ def format_report(
     lines.append(
         f"  mean stage3 pauc: A={_fmt(a.mean_pauc_stage3_passing)} "
         f"B={_fmt(b.mean_pauc_stage3_passing)}"
+    )
+    lines.append(
+        "  intra-generation source distinctness: "
+        f"A={_fmt(a.intra_generation_source_distinctness)} "
+        f"B={_fmt(b.intra_generation_source_distinctness)}"
+    )
+    lines.append(
+        "  intra-generation signature distinctness: "
+        f"A={_fmt(a.intra_generation_signature_distinctness)} "
+        f"B={_fmt(b.intra_generation_signature_distinctness)}"
     )
     lines.append("")
     lines.append(f"VERDICT: {'GO' if verdict.go else 'NO-GO'} -- {verdict.reason}")
