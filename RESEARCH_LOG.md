@@ -1853,3 +1853,114 @@ stress test (8 threads x 25 iterations) hits zero errors with an exact final ent
 verified (scratch script, not committed) that the atomicity test correctly FAILS against the old
 `write_text`-based `save()` — not vacuous — and that concurrent reads against the old
 implementation do reproduce real `JSONDecodeError`s. 491/491 tests passing, lint clean.
+
+## 2026-09-07 — Phase 1 clean-arm A/B gate: NO-GO on the domain-content prompt flags
+
+**Scope:** Live Railway A/B gate for Phase 1's prompt-content additions (concrete misses,
+pAUC/tau visibility, failure-artifact feedback, TESS domain-science block), per
+`docs/phase1_measurement_gate.md`'s corrected clean-arm protocol. Two sequential `evolve` runs on
+`evolve-job`, identical `EVOLVE_SEED=42`/`EVOLVE_GENERATIONS=4`/`EVOLVE_POPULATION=4`/
+`EVOLVE_MODEL=claude-sonnet-5`/`DATASET_MANIFEST=datasets/smoke.json`, each under its own
+never-before-used `STATE_ASSET` (`evolve-state-phase1-arm-a.tar.gz`, `evolve-state-phase1-arm-b.tar.gz`)
+so each arm starts genuinely cold. Arm A: `configs/prompting.yaml` (all Phase 1 flags off, the
+existing default). Arm B: `configs/prompting.phase1_on.yaml` (all flags on) via
+`--prompting-config`.
+
+**Operational issues found and fixed en route (not part of the experimental result, but real bugs
+this gate surfaced):**
+
+- `scripts/run_evolve_job.sh`'s cold-start detection only recognized `gh release download`
+  failing with `"release not found"` (missing release tag) — the actual failure text for a missing
+  **asset** on an existing release is `"no assets match the file pattern"`, which fell through to
+  the "unexpected failure" branch and `exit 1`'d immediately, before ever reaching `meridia
+  evolve`. Fixed in #70 (widened the grep). This is exactly the failure mode a truly-cold
+  `STATE_ASSET` hits every time, so it silently made the clean-arm protocol's own precondition
+  (start from a never-uploaded asset name) fatal.
+- A genuinely cold `STATE_ASSET` also has no `datasets/` directory: `datasets/smoke.json` was
+  never baked into the Docker image (only `configs`/`scripts`/`src` are `COPY`'d), and had only
+  ever existed inside the long-lived default `evolve-state.tar.gz`'s accumulated history. Fixed
+  operationally (not a code change) by uploading a minimal seed tarball — `datasets/smoke.json`
+  only, no `experiments/evolve.db` — as the initial content of each arm's `STATE_ASSET` name
+  before triggering. This does not compromise the cold-start validity checks below (no archive/DB
+  state in the seed).
+- Arm B's Anthropic API calls hit `APITimeoutError` (after exhausting the SDK's own
+  `max_retries=6`) twice — once mid-generation-2, once mid-generation-4 (its final generation) —
+  each time crashing the whole `evolve` process and requiring a manual `meridia evolve --resume`
+  to recover the remaining generations. Both resumes were verified non-contaminated before
+  trusting the result: `--resume` continues the SAME `run_id` via `get_champion_state_as_of`
+  (deliberately distinct from the cross-run `get_resumable_champion` carry-over the clean-arm
+  protocol forbids), and each resumed invocation's "Resuming champion from a prior invocation"
+  line was checked to cite the exact champion `candidate_id`/`F` already known from that run's own
+  prior, successfully-completed generations — not some other run's state. Arm A had zero crashes.
+  Filed and merged #71: a single candidate slot's exhausted-retry LLM failure no longer crashes
+  the whole run (caught per-future in the `ThreadPoolExecutor` result collection, treated as a
+  no-candidate slot instead of propagating) — this class of failure shouldn't require a manual
+  resume going forward.
+
+**Validity checks (both arms, per `docs/phase1_measurement_gate.md`):** both arms logged
+`Archive: 1 cluster(s); baseline F(q=0.1)=0.096 (tau=7433)` at their own generation-1 start
+(identical baseline, as expected — prompting config doesn't affect the BLS baseline), and
+`"Resuming champion from a prior invocation"` never appeared for a cross-run reason on either arm
+(arm B's two occurrences were same-run `--resume` continuations, verified above). Both runs
+completed all 4 generations and uploaded final state. Cost: arm A $2.80/16 LLM calls; arm B cost
+not separately itemized in this log (see `llm_calls` table for `run_id fd297b0b71bb4f5f96be1c9414249ca4`
+if needed) but comparable order of magnitude.
+
+**Results (`scripts/compare_runs.py`, run A `b344d0dbb1f24a19b6b31b69cfa3e2c8` vs run B
+`fd297b0b71bb4f5f96be1c9414249ca4`):**
+
+```
+Guardrails:
+  [PASS] mean input cost/call (<=+15% vs A) -- A=$0.02631 B=$0.01323 (-49.7%)
+  [FAIL] mean output tokens/call (not worse) -- A=9872.6 B=15376.8
+  [PASS] truncation rate (not worse) -- A=0.0% B=0.0%
+  [PASS] parse-failure rate (not worse) -- A=0.0% B=0.0%
+  [PASS] stage0 rejection rate (not worse) -- A=0.0% B=0.0%
+  [PASS] cache hit rate (not worse than A by more than 5pp, simplified) -- A=99.9% B=100.0%
+
+Primary metric (median candidate_metrics.pauc, stage3-passing candidates):
+  A=0.220 B=0.313 delta=+0.093
+
+Secondaries:
+  distinct signatures admitted: A=16 B=8
+  stage3 reach rate: A=1.000 B=0.875
+  mean stage3 pauc: A=0.223 B=0.300
+
+VERDICT: NO-GO -- guardrail breach: mean output tokens/call (not worse)
+```
+
+Arm B's primary metric is clearly better (median pAUC +0.093, mean stage3 pAUC +0.077) and its
+mean input cost/call is dramatically lower (prompt caching absorbing the larger, mostly-static
+domain-science system-prompt block far more effectively than raw per-call input cost would
+suggest). But mean **output** tokens/call is ~56% higher (9872.6 → 15376.8) — the LLM writes
+substantially longer responses under the domain-science/concrete-misses/failure-artifact content,
+and per the plan's resolved rule ("no guardrail breach AND no primary-metric regression", not
+"primary metric must rise"), a guardrail breach alone is disqualifying regardless of primary-metric
+improvement.
+
+**Champions produced (illustrative, not part of the formal verdict):**
+
+- Arm A (flags off) promoted exactly one champion, generation 1: `BLSSdeDetrendDetector` —
+  iterative Savitzky-Golay detrending, a finer log-spaced BLS period/duration grid, and an
+  SDE-style (peak height normalized by the periodogram's own median/std) score with harmonic
+  dedup. F 0.096→0.409 (p=0.0005), recall_score 0.478, held champion through all 4 generations.
+- Arm B (flags on) promoted three champions across the run (F 0.096→0.193→0.319, final
+  recall_score 0.4375): the last, `RotationAwareSesDetector` (generation 3), adds a
+  Lomb-Scargle-based stellar-rotation-period detector with a soft veto on candidate periods near
+  the rotation period or its harmonics, a half-split (first-half vs second-half) significance
+  consistency check, and a widened hybrid (phase + period jitter) null for score calibration —
+  explicitly reasoning about a parent's alias-testing weakness against periodic stellar
+  systematics, a failure mode the domain-science block's own N-aware-veto content discusses.
+
+**Honesty clause (per the plan, restated):** `EVOLVE_SEED=42` only aligns generation-1 parent
+sampling; the two arms diverge from generation 2 onward since the LLM samples at temperature 1.0.
+This is a single clean-arm pair (n=1), a regression guard and directional signal, not proof, in
+either direction — the primary-metric improvement is suggestive but not statistically established
+by this gate alone, and neither is the output-token regression's true magnitude across arms/seeds.
+
+**Decision:** NO-GO. `configs/prompting.yaml`'s defaults are staying off (no PR-7, per the plan's
+"only if go" gate). Phase 1's prompt-content code (PR-1 through PR-6) remains merged and available
+behind `--prompting-config`, exercised on demand rather than by default. A future re-gate could
+retry after trimming the highest-token-cost flags (`concrete_misses_limit`,
+`failure_artifacts_per_parent` — the pre-gate token report in PR-6 already flagged these as the
+likely output-token drivers) rather than shipping all Phase 1.1–1.5 flags as one bundle.
