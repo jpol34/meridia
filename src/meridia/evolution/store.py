@@ -413,6 +413,13 @@ _MIGRATIONS = [
     # check treats a NULL stored hash as "unknown, allow" rather than a hard mismatch, since
     # raising for every in-flight pre-migration run would break resume the day this merges.
     "ALTER TABLE runs ADD COLUMN prompting_config_hash TEXT",
+    # Phase 1.2 (docs/phase1_plan_draft.md section 1.2): the candidate's own pAUC(q)
+    # (fitness.py::partial_auc), computed unconditionally for every archived candidate (not just
+    # challengers, unlike archive.pauc's challenger-only history) -- see loop.py's archive-
+    # insertion loop and update_stage3_fitness's `pauc` param below. Makes "median pauc over
+    # stage3-passing candidates" (the Phase 1 primary metric) a one-line SQL query instead of a
+    # rows re-parse. NULL for every candidate scored before this column existed.
+    "ALTER TABLE candidate_metrics ADD COLUMN pauc REAL",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -1229,35 +1236,54 @@ class EvolutionStore:
         pauc_gated: bool | None = None,
     ) -> None:
         """Same behavior, shorter program -- fitness/signature are identical by construction, so
-        only the representative pointer and its length change. The guard is keyed on
-        `pauc_gated is not None` ALONE (matching archive.py::Archive.insert's in-memory guard
-        exactly -- see that method's docstring) rather than "all three of
-        pauc/pauc_gated_vs_champion_pauc/pauc_gated are None": the two guards used to check
-        different predicates (this one checked all-three-None), which could silently null out a
-        previously-set pauc_gated=True flag in the DB while memory still held it (the PR #43
-        regression this fixes). After Phase 0.1, fitness.py::partial_auc returns 0.0 (never None)
-        for a challenger that recovers nothing, so for any real challenger call all three values
-        are non-None together -- the triple is genuinely atomic under this one flag. Pass all
-        three, or none, never a partial set."""
+        only the representative pointer and its length change. Builds a genuinely partial SET
+        clause from what's supplied, independently along two axes (Phase 1.2 refinement of Phase
+        0.2's already-correct guard -- see below):
+
+        - `candidate_id`/`source_len` are always written.
+        - `pauc` (the new representative's own pAUC(q), unconditional per Phase 1.2 -- every
+          archived candidate has one now, not just challengers) is written whenever it is not
+          None, REGARDLESS of whether the gate triple is present.
+        - `pauc_gated_vs_champion_pauc`/`pauc_gated` (the gate triple) are written ONLY together,
+          keyed on `pauc_gated is not None` -- this is Phase 0.2's original guard, UNCHANGED:
+          matching `Archive.insert`'s in-memory guard exactly (see that method's docstring)
+          rather than "all three of pauc/pauc_gated_vs_champion_pauc/pauc_gated are None" (the
+          old, wrong guard, which could silently null out a previously-set pauc_gated=True flag
+          in the DB while memory still held it -- the PR #43 regression Phase 0.2 fixed). After
+          Phase 0.1, fitness.py::partial_auc returns 0.0 (never None) for a challenger that
+          recovers nothing, so for any real challenger call `pauc_gated_vs_champion_pauc` and
+          `pauc_gated` are non-None together -- that pair is genuinely atomic under one flag, but
+          `pauc` itself is no longer tied to it: a non-challenger replace supplies `pauc` alone
+          and must NOT touch (and must not clear) an existing `pauc_gated=True` flag."""
+        set_clauses = ["candidate_id = ?", "source_len = ?"]
+        params: list = [candidate_id, source_len]
+        if pauc is not None:
+            set_clauses.append("pauc = ?")
+            params.append(pauc)
+        if pauc_gated is not None:
+            set_clauses.append("pauc_gated_vs_champion_pauc = ?")
+            set_clauses.append("pauc_gated = ?")
+            params.append(pauc_gated_vs_champion_pauc)
+            params.append(int(pauc_gated))
+        params.append(archive_id)
         with self._lock:
-            if pauc_gated is None:
-                self._conn.execute(
-                    "UPDATE archive SET candidate_id = ?, source_len = ? WHERE id = ?",
-                    (candidate_id, source_len, archive_id),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE archive SET candidate_id = ?, source_len = ?, pauc = ?, "
-                    "pauc_gated_vs_champion_pauc = ?, pauc_gated = ? WHERE id = ?",
-                    (
-                        candidate_id,
-                        source_len,
-                        pauc,
-                        pauc_gated_vs_champion_pauc,
-                        int(pauc_gated),
-                        archive_id,
-                    ),
-                )
+            self._conn.execute(
+                f"UPDATE archive SET {', '.join(set_clauses)} WHERE id = ?",
+                params,
+            )
+            self._conn.commit()
+
+    def update_archive_pauc(self, archive_id: int, pauc: float) -> None:
+        """Phase 1.2 backfill: set `pauc` on an existing archive row (typically the baseline
+        cluster) whose `pauc` is currently NULL -- a resumed/legacy scope whose baseline entry
+        was inserted before `seed_baseline` started computing pauc. Unconditional write (no
+        guard on the gate triple, which this never touches): `seed_baseline` is the only caller,
+        and only when it finds `pauc is None` on the existing baseline entry."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE archive SET pauc = ? WHERE id = ?",
+                (pauc, archive_id),
+            )
             self._conn.commit()
 
     def evict_archive_entry(self, archive_id: int) -> None:
@@ -1324,15 +1350,30 @@ class EvolutionStore:
         fitness_q: float,
         fitness_threshold: float | None,
         signature: str | None,
+        pauc: float | None = None,
     ) -> None:
         """Attach the threshold-matched fitness to a candidate's stage3 metrics row (written by
-        the worker before scoring happens in the slot-ordered reduction, hence an update)."""
+        the worker before scoring happens in the slot-ordered reduction, hence an update).
+
+        `pauc` (Phase 1.2): the candidate's own pAUC(q) (fitness.py::partial_auc), computed
+        unconditionally for every archived candidate -- unlike archive.pauc (challenger-only,
+        gate-triple semantics), this is a plain per-candidate metric column with no gating
+        involved. Defaults to None so a caller that hasn't computed it yet (there shouldn't be
+        one after Phase 1.2, but existing call sites/tests predating this param stay valid)
+        leaves the column untouched rather than nulling out a previously-written value."""
         with self._lock:
-            self._conn.execute(
-                "UPDATE candidate_metrics SET fitness = ?, fitness_q = ?, fitness_threshold = ?, signature = ? "
-                "WHERE candidate_id = ? AND stage = 'stage3'",
-                (fitness, fitness_q, fitness_threshold, signature, candidate_id),
-            )
+            if pauc is None:
+                self._conn.execute(
+                    "UPDATE candidate_metrics SET fitness = ?, fitness_q = ?, fitness_threshold = ?, "
+                    "signature = ? WHERE candidate_id = ? AND stage = 'stage3'",
+                    (fitness, fitness_q, fitness_threshold, signature, candidate_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE candidate_metrics SET fitness = ?, fitness_q = ?, fitness_threshold = ?, "
+                    "signature = ?, pauc = ? WHERE candidate_id = ? AND stage = 'stage3'",
+                    (fitness, fitness_q, fitness_threshold, signature, pauc, candidate_id),
+                )
             self._conn.commit()
 
     def get_stage3_candidates(self) -> list[dict]:
