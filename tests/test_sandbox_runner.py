@@ -570,3 +570,110 @@ def test_tmp_dir_root_places_scratch_dir_under_the_given_directory(small_curve, 
     assert result.error is None
     assert len(captured_dirs) == 1
     assert str(tmp_path) in captured_dirs[0]
+
+
+_RNG_SOURCE = """
+import random
+import numpy as np
+from meridia.detectors.base import Candidate, DetectionResult
+
+class RngUser:
+    name = "rng_user"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        keys = {"weak", "moderate", "easy", "control"}
+        joined = ",".join(sorted(keys))  # sorted -> not itself a hash-order probe
+        unsorted_joined = ",".join(keys)  # PYTHONHASHSEED-sensitive iteration order
+        score = float(np.random.rand()) + random.random()
+        candidate = Candidate(
+            period_days=3.5, epoch_btjd=float(time[0]), duration_days=0.1,
+            depth_ppm=1000.0, score=score, rank=1,
+        )
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[candidate], runtime_seconds=0.0,
+            metadata={"joined": joined, "unsorted_joined": unsorted_joined},
+        )
+
+DETECTOR = RngUser()
+"""
+
+_NAN_SCORE_SOURCE = """
+from meridia.detectors.base import Candidate, DetectionResult
+
+class NanScorer:
+    name = "nan_scorer"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        candidate = Candidate.model_construct(
+            period_days=3.5, epoch_btjd=float(time[0]), duration_days=0.1,
+            depth_ppm=1000.0, score=float("{value}"), rank=1,
+        )
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[candidate], runtime_seconds=0.0, metadata={{}},
+        )
+
+DETECTOR = NanScorer()
+"""
+
+
+def test_rng_and_hash_seeding_are_deterministic_across_runs(small_curve):
+    """worker.py seeds both `random`/`numpy.random` and pins PYTHONHASHSEED per item -- two
+    independent sandbox runs of the SAME candidate against the SAME input must be bit-identical,
+    including a candidate's own RNG draws and its dict/set iteration order."""
+    time, flux, flux_err = small_curve
+    result_a = run_candidate_in_sandbox(_RNG_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+    result_b = run_candidate_in_sandbox(_RNG_SOURCE, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result_a.error is None
+    assert result_b.error is None
+    assert (
+        result_a.detection_result.candidates[0].score
+        == result_b.detection_result.candidates[0].score
+    )
+    assert (
+        result_a.detection_result.metadata["unsorted_joined"]
+        == result_b.detection_result.metadata["unsorted_joined"]
+    )
+
+
+def test_candidate_emitting_nan_score_via_model_construct_yields_error_not_hang(small_curve):
+    """A candidate that bypasses Candidate's own validation (model_construct) to emit a NaN score
+    only fails validation on the PARENT side, after round-tripping through JSON -- must come back
+    as an error SandboxResult, not hang or raise out of run_candidate_in_sandbox."""
+    time, flux, flux_err = small_curve
+    source = _NAN_SCORE_SOURCE.format(value="nan")
+    result = run_candidate_in_sandbox(source, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.detection_result is None
+    assert result.error is not None
+    assert result.timed_out is False
+
+
+def test_candidate_emitting_inf_score_via_model_construct_yields_error_not_hang(small_curve):
+    time, flux, flux_err = small_curve
+    source = _NAN_SCORE_SOURCE.format(value="inf")
+    result = run_candidate_in_sandbox(source, time, flux, flux_err, timeout_seconds=30.0)
+
+    assert result.detection_result is None
+    assert result.error is not None
+    assert result.timed_out is False
+
+
+def test_candidate_constructed_with_nan_score_in_process_raises_immediately():
+    from pydantic import ValidationError
+
+    from meridia.detectors.base import Candidate
+
+    with pytest.raises(ValidationError):
+        Candidate(
+            period_days=3.5,
+            epoch_btjd=0.0,
+            duration_days=0.1,
+            depth_ppm=1000.0,
+            score=float("nan"),
+            rank=1,
+        )

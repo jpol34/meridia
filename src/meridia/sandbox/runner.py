@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import psutil
+from pydantic import ValidationError
 
 from meridia.detectors.base import DetectionResult
 from meridia.sandbox._pid_registry import (
@@ -212,7 +213,27 @@ def run_candidate_in_sandbox(
                 stderr_truncated=stderr_truncated,
             )
 
-        detection_result = DetectionResult.model_validate(payload["detection_result"])
+        try:
+            detection_result = DetectionResult.model_validate(payload["detection_result"])
+        except ValidationError as exc:
+            # A candidate that bypasses Candidate's own validation (e.g. via `model_construct`)
+            # can hand back a NaN/inf score that only fails validation HERE, on the parent side,
+            # after round-tripping through JSON (json.dumps emits a literal NaN token by default,
+            # and json.loads accepts it back). Must not let this escape as an unhandled exception
+            # -- there is no caller-side try/except around this function, so an uncaught raise
+            # here would propagate into whatever thread called it with nothing to resolve a
+            # pending future, hanging that item forever instead of failing it.
+            return SandboxResult(
+                None,
+                f"invalid detection result: {exc}",
+                False,
+                False,
+                elapsed,
+                stdout=stdout,
+                stderr=stderr,
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
+            )
         return SandboxResult(
             detection_result,
             None,

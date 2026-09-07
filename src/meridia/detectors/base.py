@@ -13,7 +13,15 @@ class Candidate(BaseModel):
     epoch_btjd: float
     duration_days: float
     depth_ppm: float | None = None
-    score: float
+    # allow_inf_nan=False: a NaN/inf score must not reach np.quantile in fitness.py's threshold
+    # computation (NaN poisons it silently; ±inf would corrupt tau_q). Rejected at construction
+    # -- the single boundary every path (sandbox worker, in-process baseline, tests) goes
+    # through -- so a bad score surfaces as a candidate-crash status, not a corrupted fitness
+    # number. Sandbox callers that parse a worker's response back into a DetectionResult
+    # (sandbox/pool.py, sandbox/runner.py) must catch the resulting ValidationError and convert
+    # it to an error SandboxResult -- see those modules -- rather than let it escape into a
+    # thread with no handler, which would leave that item's future unresolved forever.
+    score: float = Field(allow_inf_nan=False)
     rank: int = Field(ge=1)
 
 

@@ -106,6 +106,14 @@ _SINGLE_THREADED_BLAS_ENV = {
     "VECLIB_MAXIMUM_THREADS": "1",
 }
 
+# Pinning str/bytes hash randomization (2026-09, determinism hardening): worker.py seeds
+# `random`/`numpy.random` per item, but that alone does not make dict/set iteration order
+# deterministic across worker processes -- CPython randomizes str/bytes hashing per-process by
+# default (PYTHONHASHSEED unset = a fresh random seed each process start). A candidate iterating
+# a `set`/`dict` keyed by strings would still observe different iteration order, and therefore
+# potentially different output, across otherwise-identical worker processes without this.
+_DETERMINISTIC_HASH_SEED_ENV = {"PYTHONHASHSEED": "0"}
+
 
 def minimal_env() -> dict:
     """Explicit minimal environment: no inherited secrets (ANTHROPIC_API_KEY etc.), just what's
@@ -131,6 +139,7 @@ def minimal_env() -> dict:
         if value:
             env[key] = value
     env.update(_SINGLE_THREADED_BLAS_ENV)
+    env.update(_DETERMINISTIC_HASH_SEED_ENV)
     return env
 
 

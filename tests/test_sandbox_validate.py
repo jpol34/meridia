@@ -103,3 +103,68 @@ def test_bare_class_attribute_is_allowed():
 def test_rejects_syntax_error():
     violations = validate_candidate_source("def broken(:\n")
     assert violations and "syntax error" in violations[0]
+
+
+def test_future_annotations_import_allowed():
+    """Regression test: `from __future__ import annotations` was rejected before this change
+    (`__future__` doesn't start with `_` but also wasn't in the original small enumerated
+    allowlist) -- an entirely ordinary, harmless idiom."""
+    violations = validate_candidate_source("from __future__ import annotations\nDETECTOR = None\n")
+    assert violations == []
+
+
+def test_widened_stdlib_allowlist_accepts_safe_modules():
+    for module in (
+        "random",
+        "heapq",
+        "bisect",
+        "statistics",
+        "re",
+        "json",
+        "copy",
+        "enum",
+        "abc",
+        "operator",
+        "warnings",
+    ):
+        violations = validate_candidate_source(f"import {module}\nDETECTOR = None\n")
+        assert violations == [], f"{module} should be allowed, got {violations}"
+
+
+def test_widened_stdlib_denylist_rejects_dangerous_modules():
+    for module in (
+        "_socket",
+        "posix",
+        "nt",
+        "_winapi",
+        "_posixsubprocess",
+        "asyncio",
+        "ctypes",
+        "signal",
+        "gc",
+        "inspect",
+        "timeit",
+        "doctest",
+        "pdb",
+        "code",
+        "os",
+        "sys",
+        "bz2",
+        "antigravity",
+        "netrc",
+    ):
+        violations = validate_candidate_source(f"import {module}\nDETECTOR = None\n")
+        assert violations, f"{module} should be rejected"
+
+
+def test_bare_name_reference_check_stays_scoped_to_small_set():
+    """The bare-Name-reference check must only fire for the small, explicit
+    FORBIDDEN_NAME_REFERENCES set, NOT the ~100-name STDLIB_DENYLIST -- otherwise a candidate with
+    an entirely ordinary local variable/parameter named `signal`, `select`, or `code` (all
+    plausible in a transit-detection codebase) would be incorrectly rejected even though it never
+    imports any of those modules."""
+    for varname in ("signal", "select", "code", "resource", "types", "queue"):
+        violations = validate_candidate_source(f"{varname} = 1\nDETECTOR = None\n")
+        assert violations == [], (
+            f"bare reference to {varname!r} should be allowed, got {violations}"
+        )

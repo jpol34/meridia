@@ -31,10 +31,12 @@ from __future__ import annotations
 
 import ast
 import builtins
+import hashlib
 import importlib
 import io
 import json
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -195,6 +197,24 @@ def _pre_import_candidate_modules(source: str) -> None:
             pass
 
 
+def _seed_rng_for_item(time, flux) -> None:
+    """Deterministic per-item seed derived from the input arrays themselves (injected flux is a
+    pure function of (tic_id, case, seed), so this is stable across repeated runs of the same
+    item) -- seeds BOTH stdlib `random` and `numpy.random` before `exec`, so module-level
+    candidate randomness (executed at import time, not just inside `detect()`) is pinned too.
+    Residual, documented rather than fixed: a candidate using `np.random.default_rng()` with no
+    seed argument draws real OS entropy and cannot be pinned this way; a prompt hint about
+    seeding is future (Phase 1) work, not a gap in this function."""
+    import numpy as np
+
+    digest = hashlib.sha256(
+        np.ascontiguousarray(time).tobytes() + np.ascontiguousarray(flux).tobytes()
+    ).digest()
+    seed = int.from_bytes(digest[:4], "big")
+    random.seed(seed)
+    np.random.seed(seed)
+
+
 def _run_detection(candidate_source: str, time, flux, flux_err) -> dict:
     """Exec the candidate source into a FRESH `restricted_globals` dict and call
     `DETECTOR.detect(...)` once. Deliberately rebuilt every call (not cached/reused) -- in
@@ -203,6 +223,7 @@ def _run_detection(candidate_source: str, time, flux, flux_err) -> dict:
     shortcut: numpy's global RNG state, any partial monkeypatching a permissive-enough candidate
     manages to apply, and other process-global mutation must not leak between evaluations of the
     same candidate."""
+    _seed_rng_for_item(time, flux)
     restricted_globals = {"__builtins__": _restricted_builtins()}
     try:
         exec(compile(candidate_source, "<candidate>", "exec"), restricted_globals)
