@@ -1680,7 +1680,28 @@ def _run_evolution_locked(
             # Submission order, never as_completed: the reduction below (archive insertion,
             # promotion) must be a deterministic function of the results, not of thread completion
             # timing.
-            results = [f.result() for f in futures]
+            #
+            # Per-future try/except (not a bare list comprehension): a candidate's LLM call can
+            # still raise after exhausting the SDK's own retries (anthropic_provider.py's
+            # max_retries=6 -- observed live: a sustained Anthropic API timeout that outlasted
+            # every retry). Before this, that single slot's exception propagated out of `.result()`
+            # and crashed the entire `evolve` process mid-generation, discarding every other
+            # slot's already-computed result and requiring a manual `--resume` to recover. One
+            # slot's exhausted-retry failure shouldn't sacrifice the rest of the generation --
+            # treat it as a no-candidate result (matches the existing candidate_id=None,
+            # stop_reason=None shape nothing downstream needs to special-case) and keep going.
+            results: list[_CandidateEvalResult] = []
+            for i, f in enumerate(futures):
+                try:
+                    results.append(f.result())
+                except Exception as exc:
+                    _log(
+                        f"  [gen={gen}] future {i} raised {type(exc).__name__}: {exc} -- "
+                        "treating as no-candidate for this slot rather than aborting the run"
+                    )
+                    results.append(
+                        _CandidateEvalResult(None, False, None, None, None, None, None, None)
+                    )
 
         candidates_tried = sum(1 for r in results if r.candidate_id is not None)
         gen_stop_reasons = [r.stop_reason for r in results if r.stop_reason]
