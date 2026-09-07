@@ -1441,6 +1441,45 @@ class EvolutionStore:
                     result[row["candidate_id"]] = json.loads(row["stage3_raw_rows"])
         return result
 
+    def get_recent_rejected_candidates(
+        self, run_id: str, before_generation: int, lookback_generations: int
+    ) -> list[dict]:
+        """Phase 1.3 (docs/phase1_plan_draft.md section 1.3, docs/phase1_plan_review.md B):
+        rejected candidates from the previous `lookback_generations` generations of `run_id` --
+        the raw material for `evolution/failure_artifacts.py::artifacts_from_rows`. Scoped to
+        `[before_generation - lookback_generations, before_generation)` so a generation-N caller
+        never sees its own not-yet-decided generation.
+
+        For each qualifying candidate, joins its TERMINAL `candidate_metrics` row (highest `id`,
+        i.e. the last stage it reached before rejection -- a candidate can have one row per stage
+        it passed through) rather than every row, since only the terminal row carries the actual
+        rejection reason. `status LIKE 'rejected_at_%'` naturally excludes `pending`,
+        `llm_invalid_output`, `skipped_duplicate`, and any passing/terminal-stage status (e.g.
+        `stage3`) -- none of those are a rejection. Baseline-parented candidates (`parent_id IS
+        NULL`) are included like any other row -- the caller groups by `parent_id`, and `None` is
+        a valid group key there too.
+
+        Returns dicts with keys `id, generation, parent_id, hypothesis, status, stage, error,
+        stderr, recall_score`, ordered newest-first (`generation DESC, id DESC`)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT c.id, c.generation, c.parent_id, c.hypothesis, c.status, "
+                "  (SELECT m.stage FROM candidate_metrics m WHERE m.candidate_id = c.id "
+                "   ORDER BY m.id DESC LIMIT 1) AS stage, "
+                "  (SELECT m.error FROM candidate_metrics m WHERE m.candidate_id = c.id "
+                "   ORDER BY m.id DESC LIMIT 1) AS error, "
+                "  (SELECT m.stderr FROM candidate_metrics m WHERE m.candidate_id = c.id "
+                "   ORDER BY m.id DESC LIMIT 1) AS stderr, "
+                "  (SELECT m.recall_score FROM candidate_metrics m WHERE m.candidate_id = c.id "
+                "   ORDER BY m.id DESC LIMIT 1) AS recall_score "
+                "FROM candidates c "
+                "WHERE c.run_id = ? AND c.generation >= ? AND c.generation < ? "
+                "  AND c.status LIKE 'rejected_at_%' "
+                "ORDER BY c.generation DESC, c.id DESC",
+                (run_id, before_generation - lookback_generations, before_generation),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def get_baseline_row_sets(self) -> list[dict]:
         """All cached baseline validation row sets with their scope hashes -- replay seeds each
         scope's counterfactual archive with the BLS baseline's own rows, exactly as the live loop

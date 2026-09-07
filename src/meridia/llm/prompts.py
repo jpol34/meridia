@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from meridia.evolution.fitness import ConcreteMiss
 
+from meridia.evolution.failure_artifacts import FailureArtifact, render_failure_artifacts
+
 SYSTEM_PROMPT = """\
 You are an algorithm researcher improving a transit-detection pipeline for TESS light curves.
 
@@ -214,6 +216,7 @@ def build_program_block(
     q: float | None = None,
     control_score_summary: dict | None = None,
     concrete_misses: list[ConcreteMiss] | None = None,
+    failure_artifacts: list[FailureArtifact] | None = None,
 ) -> str:
     """One archive program as prompt context: its idea, its thresholded per-case performance,
     the specific items it fails that the best archive member recovers, and its code.
@@ -245,7 +248,14 @@ def build_program_block(
     ever pass this for the PARENT block, never the inspiration block, so the miss table isn't
     double-billed in token cost. Depths are rendered as "nominal depth" -- see
     `ConcreteMiss.nominal_depth_ppm`'s docstring for why "depth" alone would be misleading for a
-    grazing-transit injection."""
+    grazing-transit injection.
+
+    Phase 1.3 (docs/phase1_plan_draft.md section 1.3): `failure_artifacts` (a list of
+    `evolution/failure_artifacts.py::FailureArtifact`) renders a "recent failed attempts" block
+    via `render_failure_artifacts` -- one line (plus optional error/stderr-tail continuation
+    lines) per artifact. `None`/`[]` (the default) renders nothing. Per D8 (show-once), the
+    caller (`evolution/loop.py::_program_block_for`) passes this only when rendering the PARENT
+    block, never the inspiration block."""
     lines = [f"### {label}"]
     if pauc_gate_note:
         lines.append(f"NOTE: {pauc_gate_note}")
@@ -326,6 +336,9 @@ def build_program_block(
                 )
             else:  # "crashed"
                 lines.append(f"- {case_text}: CRASHED in the sandbox, nominal depth {depth_text}")
+    failure_artifacts_block = render_failure_artifacts(failure_artifacts)
+    if failure_artifacts_block:
+        lines.append(failure_artifacts_block)
     lines.append(f"```python\n{source_text.strip()}\n```")
     return "\n".join(lines)
 
