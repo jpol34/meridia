@@ -75,7 +75,7 @@ if gh release download "${STATE_RELEASE_TAG}" -R "${STATE_REPO}" -p "${STATE_ASS
     # stale WAL replayed against this DB is real corruption, not a theoretical risk.
     rm -f "${CACHE_DIR}/experiments/evolve.db-wal" "${CACHE_DIR}/experiments/evolve.db-shm"
 else
-    if grep -qi "release not found\|no release found\|404" /tmp/gh_download.log; then
+    if grep -qi "release not found\|no release found\|404\|no assets match" /tmp/gh_download.log; then
         echo "[run_evolve_job] no prior state release found -- starting cold"
     else
         echo "[run_evolve_job] gh release download failed unexpectedly:" >&2

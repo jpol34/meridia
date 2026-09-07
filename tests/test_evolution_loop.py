@@ -494,6 +494,68 @@ def test_on_progress_failure_does_not_abort_the_run(monkeypatch, store):
     assert provider.calls == 3
 
 
+class _OneSlotRaisesLLMProvider:
+    """Raises on exactly one call (modeling a live incident: an Anthropic API call that exhausted
+    the SDK's own max_retries=6 and finally raised anthropic.APITimeoutError), succeeds on every
+    other call. Not model-specific -- any exception escaping generate() must be handled the same
+    way by the caller."""
+
+    model = "fake-model"
+
+    def __init__(self, fail_on_call: int):
+        self.calls = 0
+        self.fail_on_call = fail_on_call
+        self._lock = threading.Lock()
+
+    def generate(self, system, messages):
+        with self._lock:
+            self.calls += 1
+            n = self.calls
+        if n == self.fail_on_call:
+            raise TimeoutError("simulated exhausted-retry API timeout")
+        text = _CANNED_RESPONSE_TEXT.replace("class Dummy:", f"# call {n}\nclass Dummy:")
+        return LLMResponse(text=text, input_tokens=10, output_tokens=10, model=self.model)
+
+
+def test_one_slots_llm_call_failure_does_not_abort_the_run(monkeypatch, store):
+    """A real incident on Railway (Phase 1 arm-B A/B gate, 2026-09-07): a single candidate slot's
+    Anthropic API call raised APITimeoutError after exhausting the SDK's own 6 retries, and that
+    exception propagated out of the ThreadPoolExecutor future's `.result()`, crashing the entire
+    `evolve` process mid-generation and discarding every other slot's already-computed result --
+    requiring a manual `--resume` to recover. One slot's exhausted-retry failure must not sacrifice
+    the rest of the generation or the run: it's treated as a no-candidate result for that slot
+    only, and the run continues."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+
+    provider = _OneSlotRaisesLLMProvider(fail_on_call=2)
+    budgets = Budgets(
+        max_llm_calls_per_generation=100, max_external_spend_usd=1000.0, max_concurrent_candidates=4
+    )
+    funnel_config = FunnelConfig(min_champion_margin=0.0625)
+
+    summary = run_evolution(
+        generations=2,
+        population=4,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+
+    # The run must complete both requested generations, not abort after the first.
+    assert summary.generations_run == 2
+    assert summary.stop_reason is None
+    # Generation 1 had one slot fail (candidate_id=None, silently dropped) -- 3 of 4 succeeded.
+    assert summary.champion_history[1].candidates_tried == 3
+    # Generation 2 is unaffected (fail_on_call=2 only ever fires once).
+    assert summary.champion_history[2].candidates_tried == 4
+
+
 def test_scope_key_changes_with_stage3_injection_seeds():
     """`_hash_funnel_config`'s own docstring says stage3_injection_seeds `must` be included --
     it's load-bearing for archive/baseline-cache correctness (results under different seed counts
