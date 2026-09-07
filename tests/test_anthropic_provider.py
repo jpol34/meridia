@@ -166,6 +166,33 @@ def test_generate_captures_1h_cache_breakdown(monkeypatch):
     assert response.cache_creation_1h_input_tokens == 150
 
 
+def test_timeout_floor_matches_small_default_output_budget(monkeypatch):
+    """The constructor's own `max_output_tokens=4000` default must keep the original 180s floor
+    -- a caller that never overrides it (or explicitly wants a small completion budget) still
+    gets the "don't hang silently for 25+ minutes" guarantee this timeout exists for."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr("meridia.llm.anthropic_provider.anthropic.Anthropic", _FakeAnthropicClient)
+
+    provider = AnthropicProvider(model="claude-sonnet-5")
+
+    assert provider._client.init_kwargs["timeout"] == 180.0
+
+
+def test_timeout_scales_up_for_larger_configured_output_budget(monkeypatch):
+    """Regression for a real production bug (2026-09-07): `configs/budgets.railway.yaml` sets
+    `llm_max_output_tokens: 20000`, 5x the constructor's small default, but the per-attempt HTTP
+    timeout used to stay flat at 180s regardless -- a value calibrated for the small default,
+    never revisited when the larger production config shipped. A call approaching the larger
+    budget needs real headroom to actually finish (not just to get flagged as "hung"); this
+    asserts the timeout now tracks the configured `max_output_tokens` instead of ignoring it."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr("meridia.llm.anthropic_provider.anthropic.Anthropic", _FakeAnthropicClient)
+
+    provider = AnthropicProvider(model="claude-sonnet-5", max_output_tokens=20000)
+
+    assert provider._client.init_kwargs["timeout"] == 900.0
+
+
 def test_generate_handles_missing_cache_creation_breakdown(monkeypatch):
     """Older/mocked responses may have cache_creation_input_tokens but no `cache_creation`
     breakdown object at all -- the getattr chain must not raise."""

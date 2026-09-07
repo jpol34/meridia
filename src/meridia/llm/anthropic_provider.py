@@ -31,13 +31,26 @@ class AnthropicProvider:
         # 429/5xx with exponential backoff internally; raising this reuses that vetted logic
         # instead of hand-rolling a second retry loop on top of it.
         #
-        # Explicit per-attempt timeout: the SDK default (600s) combined with max_retries=6 let a
-        # single generate() call block silently for 25+ minutes with zero log output (an `evolve`
-        # run stalled this way with no visible cause -- generate() logs nothing until it returns,
-        # so a hung/slow-retrying call is indistinguishable from a live one in the logs). 180s is
-        # generous for a max_output_tokens=4000 completion; a call that exceeds it now raises
-        # (still retried up to max_retries times) instead of hanging indefinitely.
-        self._client = anthropic.Anthropic(api_key=api_key, max_retries=6, timeout=180.0)
+        # Explicit per-attempt timeout, DERIVED from `max_output_tokens` rather than a flat
+        # constant: a hardcoded `timeout=180.0` here was found (2026-09-07, live on Railway,
+        # `[llm] gen=1 slot=1 attempt=0 FAILED after 1280.5s` -- ~6 retries x 180s + backoff, the
+        # exact APITimeoutError-after-max_retries pattern RESEARCH_LOG's Phase 1 gate also hit) to
+        # have been calibrated for this constructor's `max_output_tokens=4000` DEFAULT and never
+        # revisited when `configs/budgets.railway.yaml` bumped the production value to
+        # `llm_max_output_tokens: 20000` -- 5x larger, with no corresponding timeout change. A
+        # call generating anywhere near that cap plausibly needs more than 180s even without
+        # anything actually being wrong (observed successful calls in the same run already ran
+        # 1000s+ under the old flat timeout, showing real headroom exists once the response starts
+        # streaming back -- it's specifically a SLOW OR STALLED start, or a stretch with no bytes
+        # arriving, that a too-tight timeout kills prematurely on a large-output config). Scaled
+        # linearly from that original 180s-at-4000-tokens calibration point (so a caller still on
+        # the small default gets exactly the original 180s -- no behavior change there), floored
+        # at 180s for anything smaller. At the actual production value (20000), this comes out to
+        # 900s (15 min), comfortably above every successful call duration observed in the run that
+        # surfaced this. A call that still exceeds this now raises (retried up to max_retries
+        # times) instead of hanging indefinitely.
+        timeout_seconds = max(180.0, 180.0 * max_output_tokens / 4000.0)
+        self._client = anthropic.Anthropic(api_key=api_key, max_retries=6, timeout=timeout_seconds)
 
     def generate(self, system: str, messages: list[dict]) -> LLMResponse:
         """Deliberately omits `temperature`: the Messages API defaults it to 1.0 (its maximum)
