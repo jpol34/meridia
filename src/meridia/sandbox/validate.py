@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 
 # Stage 0 static check. This is NECESSARY BUT NOT SUFFICIENT on its own: an allowed import
 # (e.g. `pandas`) can expose `os`/`subprocess` as a plain attribute of its own internals (e.g.
@@ -9,31 +10,164 @@ import ast
 # sandbox/worker.py, which monkeypatches the real os/subprocess/socket/shutil/io callables
 # before candidate code runs -- so however a candidate *reaches* one of those module objects,
 # the dangerous function on it is already disabled. This check exists to reject obviously bad
-# candidates cheaply, before ever spawning a subprocess.
+# candidates cheaply, before ever spawning a subprocess. It is not, and does not become, a real
+# sandbox boundary on its own: e.g. `typing.sys`, `warnings.sys`, `dataclasses.sys`, and
+# `collections._sys` are all reachable through modules this file allows and hand back
+# `sys.modules["_socket"]`/`sys.modules["_io"].open`/raw unpatched `socket.SocketType`/
+# `io.FileIO`/`os.write` etc. today, independent of anything below -- closing that class of gap
+# is future (real OS-level isolation) work, not something the import allowlist can fix.
 
-ALLOWED_IMPORT_ROOTS = {
+THIRD_PARTY_ALLOWED = {
     "numpy",
     "scipy",
     "astropy",
     "pandas",
-    "math",
-    "itertools",
-    "dataclasses",
-    "typing",
-    "meridia",
-    "time",  # for measuring/reporting DetectionResult.runtime_seconds, as the baseline does
-    # sklearn/collections/functools were missing from the original allowlist for no security
-    # reason (they're pure-compute libraries, same risk profile as scipy/numpy) -- the project
-    # spec explicitly lists scikit-learn as a dependency and asks the LLM to explore "ensemble
-    # strategies" and "materially different approaches", which this omission structurally
-    # prevented. Added after an explicit critical review found every early candidate converging
-    # on "detrend + BLS" variants, plausibly in part because nothing else was reachable.
+    # sklearn was missing from the original allowlist for no security reason (a pure-compute
+    # library, same risk profile as scipy/numpy) -- the project spec explicitly lists
+    # scikit-learn as a dependency and asks the LLM to explore "ensemble strategies" and
+    # "materially different approaches", which this omission structurally prevented. Added
+    # after an explicit critical review found every early candidate converging on "detrend +
+    # BLS" variants, plausibly in part because nothing else was reachable.
     "sklearn",
-    "collections",
-    "functools",
+    "meridia",
 }
 
-FORBIDDEN_IMPORT_ROOTS = {
+# Stdlib modules denied even though `sys.stdlib_module_names - {names starting with "_"}` would
+# otherwise allow them (see ALLOWED_IMPORT_ROOTS below) -- each either has an obvious dangerous
+# use (process/network/filesystem-mutation primitives, arbitrary-code execution via `exec`/
+# `compile`/interactive debuggers) or was found, by directly importing every stdlib module and
+# checking, to capture a real dangerous callable (e.g. a real `open`) at IMPORT TIME, before
+# sandbox/worker.py's runtime neutering ever runs -- `_pre_import_candidate_modules` pre-imports
+# whatever a candidate references, deliberately BEFORE neutering (see that function's docstring),
+# so an import-time capture is a real, working bypass, not a theoretical one:
+#   - `bz2`/`tokenize`: `bz2._builtin_open is builtins.open` at import time (verified) --
+#     `bz2.open(path, "wb")` is a working file write even after `builtins.open` is neutered.
+#   - `antigravity`: calls `webbrowser.open()` at import time (spawns a real browser process).
+# The rest are process/network/filesystem/introspection/execution modules with no legitimate
+# transit-detection use case: subsets of the process-control, code-execution-tooling, and
+# filesystem-mutation families, plus a few (`netrc`, `getpass`) that read local secrets/config.
+STDLIB_DENYLIST = {
+    "os",
+    "sys",
+    "subprocess",
+    "socket",
+    "shutil",
+    "pathlib",
+    "ctypes",
+    "urllib",
+    "pickle",
+    "marshal",
+    "importlib",
+    "ftplib",
+    "http",
+    "io",
+    "builtins",
+    "multiprocessing",
+    "threading",
+    "asyncio",
+    "concurrent",
+    "_thread",
+    "signal",
+    "select",
+    "selectors",
+    "ssl",
+    "socketserver",
+    "xmlrpc",
+    "smtplib",
+    "poplib",
+    "imaplib",
+    "webbrowser",
+    "tempfile",
+    "glob",
+    "fileinput",
+    "filecmp",
+    "shelve",
+    "dbm",
+    "sqlite3",
+    "zipfile",
+    "tarfile",
+    "zipimport",
+    "zipapp",
+    "pkgutil",
+    "runpy",
+    "modulefinder",
+    "code",
+    "codeop",
+    "compileall",
+    "py_compile",
+    "doctest",
+    "timeit",
+    "cProfile",
+    "profile",
+    "pdb",
+    "bdb",
+    "trace",
+    "unittest",
+    "pydoc",
+    "pty",
+    "tty",
+    "termios",
+    "fcntl",
+    "resource",
+    "mmap",
+    "msvcrt",
+    "winreg",
+    "winsound",
+    "nt",
+    "posix",
+    "pwd",
+    "grp",
+    "gc",
+    "inspect",
+    "types",
+    "atexit",
+    "faulthandler",
+    "tracemalloc",
+    "sysconfig",
+    "site",
+    "ensurepip",
+    "venv",
+    "curses",
+    "readline",
+    "rlcompleter",
+    "tkinter",
+    "turtle",
+    "idlelib",
+    "bz2",
+    "tokenize",
+    "antigravity",
+    "this",
+    "turtledemo",
+    "mailbox",
+    "netrc",
+    "getpass",
+    "platform",
+    "syslog",
+    "wsgiref",
+    "uuid",
+}
+
+# Every stdlib module name starting with "_" is denied unconditionally, `__future__` excepted
+# (which doesn't start with "_" but was, before this change, missing from the small enumerated
+# allowlist -- a real, currently-live false rejection of an entirely ordinary
+# `from __future__ import annotations`). `_neuter_dangerous_callables` (worker.py) patches
+# Python-level module ATTRIBUTES only (`socket.socket`, `os.system`, ...); the C-level modules
+# underneath (`_socket`, `_winapi`, `_posixsubprocess`, ...) are untouched, so allowing any
+# leading-underscore stdlib module would hand back a working unpatched primitive.
+_STDLIB_ALLOWED = {
+    name
+    for name in sys.stdlib_module_names
+    if not name.startswith("_") and name not in STDLIB_DENYLIST
+}
+ALLOWED_IMPORT_ROOTS = THIRD_PARTY_ALLOWED | _STDLIB_ALLOWED | {"__future__"}
+
+# The small, explicit set used ONLY for the bare-Name-reference check below (`x = signal` with no
+# import) -- deliberately NOT the large STDLIB_DENYLIST above. A transit-detection candidate very
+# plausibly has a local variable or parameter named `signal`, `select`, `code`, `resource`,
+# `types`, or `queue`; rejecting a bare identifier reference for every one of ~100 denied stdlib
+# names would produce constant false-positive Stage 0 rejections on completely benign code that
+# never imports any of them.
+FORBIDDEN_NAME_REFERENCES = {
     "os",
     "sys",
     "subprocess",
@@ -103,12 +237,12 @@ def validate_candidate_source(source: str) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = _import_root(alias.name)
-                if root in FORBIDDEN_IMPORT_ROOTS or root not in ALLOWED_IMPORT_ROOTS:
+                if root not in ALLOWED_IMPORT_ROOTS:
                     violations.append(f"forbidden import: {alias.name}")
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             root = _import_root(module)
-            if root in FORBIDDEN_IMPORT_ROOTS or root not in ALLOWED_IMPORT_ROOTS:
+            if root not in ALLOWED_IMPORT_ROOTS:
                 violations.append(f"forbidden import: {module}")
         elif isinstance(node, ast.Call):
             func = node.func
@@ -129,7 +263,7 @@ def validate_candidate_source(source: str) -> list[str]:
             if node.attr in FORBIDDEN_DUNDER_ATTRS:
                 violations.append(f"forbidden attribute access: .{node.attr}")
         elif isinstance(node, ast.Name):
-            if node.id in FORBIDDEN_IMPORT_ROOTS:
+            if node.id in FORBIDDEN_NAME_REFERENCES:
                 violations.append(f"forbidden name reference: {node.id}")
 
     return violations

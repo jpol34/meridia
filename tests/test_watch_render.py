@@ -334,7 +334,7 @@ def test_generations_table_truncates_at_limit():
             "candidates_tried": 1,
             "promoted": False,
             "champion_recall_score": None,
-            "champion_fpr": None,
+            "champion_pauc": None,
         }
         # generation 0 is the baseline row and gets filtered out by `_generations_table`, so
         # add 1 to land on exactly 3 omitted body rows past the limit.
@@ -367,7 +367,7 @@ def test_generations_table_shows_provisional_best_for_running_generation():
                 "candidates_tried": 4,
                 "promoted": True,
                 "champion_recall_score": 0.5,
-                "champion_fpr": 0.1,
+                "champion_pauc": 0.1,
             }
         ]
     )
@@ -409,7 +409,7 @@ def test_generations_table_fallback_shows_best_finished_candidate_when_no_promot
                 "candidates_tried": 4,
                 "promoted": False,
                 "champion_recall_score": 0.5,
-                "champion_fpr": 0.1,
+                "champion_pauc": 0.1,
             }
         ]
     )
@@ -442,7 +442,7 @@ def test_generations_table_colors_margin_row_by_sign():
                 "candidates_tried": 1,
                 "promoted": False,
                 "champion_recall_score": 0.5,
-                "champion_fpr": 0.1,
+                "champion_pauc": 0.1,
             }
             for g in (1, 2)
         ]
@@ -485,14 +485,14 @@ def test_generations_table_colors_fallback_row_vs_baseline_recall():
                 "candidates_tried": 0,
                 "promoted": False,
                 "champion_recall_score": 0.5,
-                "champion_fpr": 0.1,
+                "champion_pauc": 0.1,
             },
             {
                 "generation": 1,
                 "candidates_tried": 1,
                 "promoted": False,
                 "champion_recall_score": None,
-                "champion_fpr": None,
+                "champion_pauc": None,
             },
         ]
     )
@@ -523,7 +523,7 @@ def test_generations_table_running_row_colored_vs_baseline_recall():
                 "candidates_tried": 0,
                 "promoted": False,
                 "champion_recall_score": 0.5,
-                "champion_fpr": 0.1,
+                "champion_pauc": 0.1,
             }
         ]
     )
@@ -553,7 +553,7 @@ def test_generations_table_running_generation_with_no_finished_candidates_yet():
             "candidates_tried",
             "promoted",
             "champion_recall_score",
-            "champion_fpr",
+            "champion_pauc",
         ]
     )
     promo_df = pd.DataFrame(

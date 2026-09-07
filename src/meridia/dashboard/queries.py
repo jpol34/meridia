@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from meridia.evolution.context import false_positive_rate
+from meridia.evolution.archive import SelectionConfig
+from meridia.evolution.fitness import partial_auc
 from meridia.evolution.statistics import bootstrap_recall_ci
 
 # All queries in this module are READ-ONLY against a separate connection from EvolutionStore's
@@ -40,7 +41,7 @@ def _forward_fill_champion_raw_rows(rows: list[sqlite3.Row]) -> list[dict | None
     """champion_raw_rows is only written (Phase 1) when the champion actually changes
     (promoted=True) or at generation 0 -- forward-fill from the most recent non-null row for the
     same champion_candidate_id so every generation has its effective champion's raw rows
-    available for FPR/CI computation, without storing a duplicate blob on every row."""
+    available for pAUC/CI computation, without storing a duplicate blob on every row."""
     result = []
     last_by_champion: dict[object, list[dict]] = {}
     for row in rows:
@@ -55,9 +56,9 @@ def _forward_fill_champion_raw_rows(rows: list[sqlite3.Row]) -> list[dict | None
 
 
 def load_generation_history(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
-    """One row per generation (across the most recent run by default), with champion_fpr and a
+    """One row per generation (across the most recent run by default), with champion_pauc and a
     bootstrap CI for champion_recall_score computed from the forward-filled raw rows. Columns:
-    run_id, generation, champion_candidate_id, champion_recall_score, champion_fpr, promoted,
+    run_id, generation, champion_candidate_id, champion_recall_score, champion_pauc, promoted,
     candidates_tried, ci_lower, ci_upper."""
     conn = _connect(db_path)
     try:
@@ -73,7 +74,7 @@ def load_generation_history(db_path: Path, run_id: str | None = None) -> pd.Data
                     "generation",
                     "champion_candidate_id",
                     "champion_recall_score",
-                    "champion_fpr",
+                    "champion_pauc",
                     "promoted",
                     "candidates_tried",
                     "ci_lower",
@@ -100,7 +101,7 @@ def load_generation_history(db_path: Path, run_id: str | None = None) -> pd.Data
                 "generation": row["generation"],
                 "champion_candidate_id": row["champion_candidate_id"],
                 "champion_recall_score": row["champion_recall_score"],
-                "champion_fpr": row["champion_fpr"],
+                "champion_pauc": row["champion_pauc"],
                 "promoted": bool(row["promoted"]),
                 "candidates_tried": row["candidates_tried"],
                 "ci_lower": ci[0] if ci else None,
@@ -162,8 +163,8 @@ def load_candidates(db_path: Path, run_id: str | None = None) -> pd.DataFrame:
 
 
 def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
-    """hypothesis, source, every stage's metrics (including FPR derived from stage3_raw_rows), and
-    this candidate's LLM call cost/tokens -- everything the Candidate detail page needs.
+    """hypothesis, source, every stage's metrics (including pAUC(q) derived from stage3_raw_rows),
+    and this candidate's LLM call cost/tokens -- everything the Candidate detail page needs.
 
     Known limitation, not introduced here: `llm_calls.candidate_id` is only ever populated as
     `None` by `loop.py::_evaluate_one_candidate` (the LLM call happens before the candidate row
@@ -190,9 +191,14 @@ def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
     finally:
         conn.close()
 
+    default_q = SelectionConfig().q
     metrics = []
     for m in metric_rows:
         stage3_raw_rows = json.loads(m["stage3_raw_rows"]) if m["stage3_raw_rows"] else None
+        # fitness_q is the q this candidate was actually scored under (persisted by
+        # update_stage3_fitness); fall back to SelectionConfig's default for legacy rows that
+        # predate that column (always NULL, never absent -- the column exists on every row).
+        q = m["fitness_q"] if m["fitness_q"] is not None else default_q
         metrics.append(
             {
                 "stage": m["stage"],
@@ -203,7 +209,7 @@ def load_candidate_detail(db_path: Path, candidate_id: int) -> dict | None:
                 "error": m["error"],
                 "stdout": m["stdout"],
                 "stderr": m["stderr"],
-                "fpr": false_positive_rate(stage3_raw_rows) if stage3_raw_rows else None,
+                "pauc": partial_auc(stage3_raw_rows, q) if stage3_raw_rows else None,
             }
         )
 
@@ -626,7 +632,7 @@ def _cache_dir_size_bytes(cache_dir: Path) -> int:
 
 
 def load_overview_metrics(db_path: Path, cache_dir: Path) -> dict:
-    """Everything the Overview page's metric tiles need: baseline vs. current champion score/FPR,
+    """Everything the Overview page's metric tiles need: baseline vs. current champion score/pAUC,
     relative improvement, experiment counts, cumulative spend/runtime, storage footprint."""
     gen_history = load_generation_history(db_path)
     candidates = load_candidates(db_path)
@@ -665,11 +671,11 @@ def load_overview_metrics(db_path: Path, cache_dir: Path) -> dict:
         if champion_row is not None
         else None,
         "relative_improvement": relative_improvement,
-        "baseline_fpr": float(baseline_row["champion_fpr"])
-        if baseline_row is not None and baseline_row["champion_fpr"] is not None
+        "baseline_pauc": float(baseline_row["champion_pauc"])
+        if baseline_row is not None and baseline_row["champion_pauc"] is not None
         else None,
-        "champion_fpr": float(champion_row["champion_fpr"])
-        if champion_row is not None and champion_row["champion_fpr"] is not None
+        "champion_pauc": float(champion_row["champion_pauc"])
+        if champion_row is not None and champion_row["champion_pauc"] is not None
         else None,
         "experiment_count": int(len(candidates)),
         "cumulative_llm_spend_usd": float(run_summary["total_cost_usd"])

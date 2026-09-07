@@ -433,11 +433,11 @@ def _header_panel(
         if not baseline_rows.empty:
             baseline = baseline_rows.iloc[0]
             recall = baseline["champion_recall_score"]
-            fpr = baseline["champion_fpr"]
+            pauc = baseline["champion_pauc"]
             body += (
                 f"\n[dim]baseline[/dim]  recall_score="
                 f"{f'{recall:.3f}' if recall is not None else 'n/a'}  "
-                f"fpr={f'{fpr:.3f}' if fpr is not None else 'n/a'}"
+                f"pauc={f'{pauc:.3f}' if pauc is not None else 'n/a'}"
             )
         promoted_rows = (
             promo_df[promo_df["promoted"].astype(bool)]
@@ -451,15 +451,15 @@ def _header_panel(
             line = "\n[dim]last promotion:[/dim]"
             if _present(f_before) and _present(f_after):
                 line += f"  F {f_before:.3f}->{f_after:.3f}"
-            cand_fpr = last.get("fpr")
-            champ_fpr = last.get("champion_fpr_before")
-            # `fpr_regression_flagged` is stored as int 1/0/NULL; a missing value comes back as
+            cand_pauc = last.get("pauc")
+            champ_pauc = last.get("champion_pauc_before")
+            # `pauc_regression_flagged` is stored as int 1/0/NULL; a missing value comes back as
             # NaN (not None) once mixed into a numeric pandas column, and bool(nan) is True -- an
             # explicit `== 1` avoids treating "not evaluated" as "flagged".
-            flagged = last.get("fpr_regression_flagged") == 1
-            if _present(cand_fpr) and _present(champ_fpr):
-                delta_pp = (cand_fpr - champ_fpr) * 100
-                line += f"  Δfpr {delta_pp:+.1f}pp"
+            flagged = last.get("pauc_regression_flagged") == 1
+            if _present(cand_pauc) and _present(champ_pauc):
+                delta_pp = (cand_pauc - champ_pauc) * 100
+                line += f"  Δpauc {delta_pp:+.1f}pp"
             if flagged:
                 line = f"[{COLOR_WARNING}]{line}  [FLAGGED][/{COLOR_WARNING}]"
             body += line

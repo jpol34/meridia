@@ -10,6 +10,7 @@ reason F(q) exists.
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from meridia.evaluation.baseline_benchmark import recall_by_case
 from meridia.evolution.fitness import (
@@ -18,6 +19,7 @@ from meridia.evolution.fitness import (
     hamming_distance,
     item_universe_from_rows,
     matched_fpr_threshold,
+    partial_auc,
     score_rows,
     thresholded_recall_by_case,
 )
@@ -139,6 +141,77 @@ def test_threshold_uses_higher_interpolation_and_null_is_neg_inf():
         )
         is None
     )
+
+
+def test_partial_auc_perfect_separation_is_one():
+    rows = [{"case": "control", "top_score": 1.0}] * 4 + [
+        {"case": "weak", "status": "exact", "top_score": 10.0}
+    ] * 4
+    assert partial_auc(rows, 0.5) == 1.0
+
+
+def test_partial_auc_never_recovered_is_zero_not_none():
+    """Deliberately different from legacy false_positive_rate, which returned None here -- a
+    candidate that never recovers anything has a real, comparable, worst-possible pAUC."""
+    rows = [{"case": "control", "top_score": 1.0}] * 4 + [
+        {"case": "weak", "status": "not_recovered", "top_score": 5.0}
+    ] * 4
+    assert partial_auc(rows, 0.5) == 0.0
+
+
+def test_partial_auc_none_when_no_control_rows():
+    rows = [{"case": "weak", "status": "exact", "top_score": 5.0}]
+    assert partial_auc(rows, 0.1) is None
+
+
+def test_partial_auc_none_when_no_injected_rows():
+    rows = [{"case": "control", "top_score": 1.0}]
+    assert partial_auc(rows, 0.1) is None
+
+
+def test_partial_auc_controls_all_none_with_recovered_positives_is_one():
+    rows = [{"case": "control", "top_score": None}] * 4 + [
+        {"case": "weak", "status": "exact", "top_score": 5.0}
+    ] * 4
+    assert partial_auc(rows, 0.1) == 1.0
+
+
+def test_partial_auc_invariant_to_monotone_score_transform():
+    rows = [
+        {"case": "control", "top_score": 1.0},
+        {"case": "control", "top_score": 3.0},
+        {"case": "control", "top_score": 6.0},
+        {"case": "control", "top_score": 9.0},
+        {"case": "weak", "status": "exact", "top_score": 4.0},
+        {"case": "weak", "status": "exact", "top_score": 8.0},
+        {"case": "moderate", "status": "not_recovered", "top_score": 2.0},
+        {"case": "moderate", "status": "exact", "top_score": 20.0},
+    ]
+    transformed = [
+        {**row, "top_score": row["top_score"] * 2.0 + 5.0} if row["top_score"] is not None else row
+        for row in rows
+    ]
+    assert partial_auc(rows, 0.5) == partial_auc(transformed, 0.5)
+
+
+def test_partial_auc_hand_computed_three_and_three():
+    """3 controls [1, 5, 9], 3 positives: recovered at 10 and 6, one missed (-> -inf). q=1.0
+    (full ROC) so the curve is checkable by hand: thresholds descending are 10, 9, 6, 5, 1, -inf.
+    FPR/TPR at each (neg=[1,5,9], pos=[10,-inf,6]): t=10: FPR=0, TPR=1/3; t=9: FPR=1/3, TPR=1/3;
+    t=6: FPR=1/3, TPR=2/3; t=5: FPR=2/3, TPR=2/3; t=1: FPR=1, TPR=2/3; t=-inf: FPR=1, TPR=1.
+    With the prepended (0, 0) origin, the piecewise-constant-then-jump curve visits
+    (0,0)->(0,1/3)->(1/3,1/3)->(1/3,2/3)->(2/3,2/3)->(1,2/3)->(1,1). Trapezoid area: the two
+    nonzero-width segments at height 1/3 (width 1/3) and height 2/3 (width 2/3) give
+    1/3*1/3 + 2/3*2/3 = 1/9 + 4/9 = 5/9. Normalized by q=1.0 -> 5/9."""
+    rows = [
+        {"case": "control", "top_score": 1.0},
+        {"case": "control", "top_score": 5.0},
+        {"case": "control", "top_score": 9.0},
+        {"case": "weak", "status": "exact", "top_score": 10.0},
+        {"case": "weak", "status": "not_recovered", "top_score": 2.0},
+        {"case": "moderate", "status": "exact", "top_score": 6.0},
+    ]
+    assert partial_auc(rows, 1.0) == pytest.approx(5.0 / 9.0)
 
 
 def test_recovery_requires_both_status_and_score():

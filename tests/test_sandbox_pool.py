@@ -41,6 +41,29 @@ class CrashingDetector:
 DETECTOR = CrashingDetector()
 """
 
+_NAN_SCORE_CANDIDATE_SOURCE = """
+from meridia.detectors.base import Candidate, DetectionResult
+
+class NanScorer:
+    name = "nan_scorer"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        # model_construct bypasses Candidate's own field validation, so this NaN score only
+        # fails validation on the PARENT side (sandbox/pool.py::_dispatch_to_worker), after
+        # round-tripping through the persistent-worker JSON protocol.
+        candidate = Candidate.model_construct(
+            period_days=3.5, epoch_btjd=0.0, duration_days=0.1,
+            depth_ppm=100.0, score=float("nan"), rank=1,
+        )
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[candidate], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = NanScorer()
+"""
+
 _HANGING_CANDIDATE_SOURCE = """
 import time
 from meridia.detectors.base import Candidate, DetectionResult
@@ -135,6 +158,28 @@ def test_pool_candidate_crash_reports_error_and_pool_keeps_serving():
         assert "boom" in sandbox_result.error
 
         # Pool must still be usable after a candidate-side crash (not a pool-level failure).
+        future2 = pool.submit((1, 1, 1), _prepare_ok, timeout_seconds=20.0)
+        result2 = future2.result(timeout=30.0)
+        assert result2 is not None
+        assert result2[4].error is not None
+
+
+def test_pool_nan_score_via_model_construct_yields_error_not_hang():
+    """Regression test: `DetectionResult.model_validate(...)` in `_dispatch_to_worker` (parsing
+    the persistent worker's JSON response back into a DetectionResult) must not be allowed to
+    raise unhandled -- that call runs inside a dispatcher thread with no surrounding try/except,
+    so an uncaught ValidationError would leave `pending.future` unresolved forever, hanging
+    whatever called `future.result()` on it, instead of failing just this one item."""
+    with CandidateWorkerPool(_NAN_SCORE_CANDIDATE_SOURCE, n_workers=1) as pool:
+        future = pool.submit((0, 0, 0), _prepare_ok, timeout_seconds=20.0)
+        result = future.result(timeout=30.0)
+
+        assert result is not None
+        _entry, _case, _sd, _true_period, sandbox_result = result
+        assert sandbox_result.detection_result is None
+        assert sandbox_result.error is not None
+
+        # Pool must still be usable afterward.
         future2 = pool.submit((1, 1, 1), _prepare_ok, timeout_seconds=20.0)
         result2 = future2.result(timeout=30.0)
         assert result2 is not None

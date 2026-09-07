@@ -3,7 +3,7 @@ from __future__ import annotations
 from meridia.llm.prompts import build_program_block
 
 
-def test_build_program_block_includes_fpr_gate_note_when_provided():
+def test_build_program_block_includes_pauc_gate_note_when_provided():
     block = build_program_block(
         "PARENT program",
         "DETECTOR = None",
@@ -11,7 +11,7 @@ def test_build_program_block_includes_fpr_gate_note_when_provided():
         0.459,
         None,
         None,
-        fpr_gate_note="this idea was blocked from becoming champion for X reason.",
+        pauc_gate_note="this idea was blocked from becoming champion for X reason.",
     )
     assert "NOTE: this idea was blocked from becoming champion for X reason." in block
 

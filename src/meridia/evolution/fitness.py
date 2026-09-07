@@ -9,16 +9,19 @@ Why F(q) exists: the legacy `recall_score` counts a row recovered whenever the t
 candidate's period matches ground truth, with NO score threshold -- so a detector that always
 returns its best guess "detects" everything it can, and nothing in selection rewards score
 contrast between real signals and signal-free curves (the axis on which TLS-style improvements
-actually live). Historical note: the pre-fix legacy `false_positive_rate` (context.py) measured
-~100% for every candidate regardless of detector quality, an existence-check definition bug fixed
-before this module was created -- today's legacy FPR is a real, meaningful, per-candidate-varying
-number (see context.py::false_positive_rate's docstring), it just isn't gated on. F(q) exists for
-a different reason than "legacy FPR is broken": it thresholds each candidate's detections at the
-(1-q) quantile of its OWN control-case score distribution -- the Hippke & Heller (2019)
-matched-FPR protocol -- so recall is only claimed at a controlled false-alarm rate RELATIVE TO
-THAT CANDIDATE, resisting the specific gaming vector of a candidate that inflates recall by
-scoring everything highly, which legacy FPR's recovery-floor definition does not resist the same
-way.
+actually live). F(q) thresholds each candidate's detections at the (1-q) quantile of its OWN
+control-case score distribution -- the Hippke & Heller (2019) matched-FPR protocol -- so recall
+is only claimed at a controlled false-alarm rate RELATIVE TO THAT CANDIDATE, resisting the
+specific gaming vector of a candidate that inflates recall by scoring everything highly.
+
+Historical note: this module previously coexisted with a `false_positive_rate` metric
+(context.py, since removed) defined as "fraction of controls scoring at or above the single
+weakest recovered true positive" -- a min-statistic with almost no discriminating power (reads
+~99.5% for nearly any method without a hard significance gate). It was used for both display and,
+since PR #43, as the actual promotion gate. `partial_auc` (below) replaces it as the gate metric:
+normalized partial AUC over FPR in [0, q], integrated from the same control/injection score
+distributions -- higher is better (opposite polarity from the old FPR), and it uses the full ROC
+curve rather than a single order statistic. See RESEARCH_LOG.md for the full rationale.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-# Statuses that count as a recovery, matching context.py::paired_significance_test's set.
+# Statuses that count as a recovery, matching context.py::_RECOVERED_STATUSES.
 _RECOVERED_STATUSES = ("exact", "harmonic")
 # The cases fitness (and signatures) are computed over -- same pair recall_score uses.
 FITNESS_CASES = ("weak", "moderate")
@@ -51,6 +54,85 @@ def control_scores(rows: list[dict]) -> list[float]:
         for row in rows
         if row["case"] == CONTROL_CASE
     ]
+
+
+def partial_auc(stage3_raw_rows: list[dict], q: float) -> float | None:
+    """Normalized partial AUC over FPR in [0, q] -- the score-contrast metric that replaces the
+    legacy `context.py::false_positive_rate` (removed in Phase 0.1 of docs/ROADMAP.md). Legacy FPR
+    was a min-statistic (fraction of controls at/above the single weakest recovered true-positive
+    score) with almost no discriminating power -- every method read ~99%+ regardless of quality.
+    pAUC(q) instead measures how well a candidate separates recovered-injection scores from
+    control scores specifically in the low-false-alarm regime [0, q], the same regime F(q)
+    thresholds at (same `q` -- SelectionConfig.q).
+
+    Negatives = control-case rows (reuses `control_scores`: a null top_score maps to -inf, a
+    correct non-detection). Positives = every non-control row, scored `top_score` if genuinely
+    recovered (status in _RECOVERED_STATUSES and top_score not None) else -inf -- a wrong-period
+    detection or a miss is exactly as bad as no detection at all for this metric, at every
+    threshold. "easy" rows count as positives here (unlike F(q)/FITNESS_CASES, which is
+    weak+moderate only) so pAUC stays a genuinely different, independent axis from F(q) rather
+    than a redundant re-derivation of it.
+
+    Computed directly in numpy rather than via sklearn.metrics.roc_curve, which rejects -inf
+    inputs: thresholds are the unique observed scores across both classes in descending order;
+    at each threshold, FPR(t) = mean(negatives >= t), TPR(t) = mean(positives >= t); (0, 0) is
+    prepended (the operating point above every threshold, where nothing is flagged); the ROC
+    curve is trapezoid-integrated over FPR in [0, q] with linear interpolation of TPR at the
+    FPR = q boundary, then divided by q to normalize to [0, 1] (1.0 = perfect separation up to
+    the operating point; a random classifier's ROC is the diagonal TPR=FPR, whose area under
+    [0, q] is q^2/2, normalized by q -> q/2 -- the chance-level floor).
+
+    Returns None only when there are no control rows or no non-control (injected) rows at all --
+    the metric is structurally undefined, not just badly-scored. Returns 0.0 (not None) when
+    controls exist but genuinely nothing was ever recovered -- deliberately different from legacy
+    FPR's behavior (which returned None here, making the promotion gate unable to fire on exactly
+    the worst-scoring candidates): a candidate that recovers nothing has demonstrably zero
+    signal-detection capability, which is a real, comparable, worst-possible pAUC, not an
+    undefined one."""
+    negatives = control_scores(stage3_raw_rows)
+    if not negatives:
+        return None
+
+    non_control_rows = [row for row in stage3_raw_rows if row.get("case") != CONTROL_CASE]
+    if not non_control_rows:
+        return None
+
+    positives = [
+        float(row["top_score"])
+        if row.get("status") in _RECOVERED_STATUSES and row.get("top_score") is not None
+        else -math.inf
+        for row in non_control_rows
+    ]
+
+    neg = np.asarray(negatives, dtype=float)
+    pos = np.asarray(positives, dtype=float)
+
+    thresholds = np.unique(np.concatenate([neg, pos]))[::-1]  # descending, includes -inf if present
+    fpr = np.array([np.mean(neg >= t) for t in thresholds])
+    tpr = np.array([np.mean(pos >= t) for t in thresholds])
+    # Prepend the (0, 0) origin -- the operating point above the highest threshold, where nothing
+    # (neither class) is flagged.
+    fpr = np.concatenate([[0.0], fpr])
+    tpr = np.concatenate([[0.0], tpr])
+
+    # Trapezoid-integrate TPR(FPR) over FPR in [0, q], linearly interpolating TPR at the FPR = q
+    # boundary if it falls strictly between two observed points.
+    mask = fpr <= q
+    fpr_in = fpr[mask]
+    tpr_in = tpr[mask]
+    if fpr_in[-1] < q:
+        idx = int(
+            mask.sum()
+        )  # first point with fpr > q, guaranteed to exist since fpr's max is 1.0
+        f0, f1 = fpr[idx - 1], fpr[idx]
+        t0, t1 = tpr[idx - 1], tpr[idx]
+        frac = (q - f0) / (f1 - f0) if f1 > f0 else 0.0
+        tpr_at_q = t0 + frac * (t1 - t0)
+        fpr_in = np.concatenate([fpr_in, [q]])
+        tpr_in = np.concatenate([tpr_in, [tpr_at_q]])
+
+    area = float(np.trapezoid(tpr_in, fpr_in))
+    return area / q
 
 
 def matched_fpr_threshold(rows: list[dict], q: float) -> float | None:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import threading
 from collections.abc import Callable
 from concurrent.futures import as_completed
@@ -21,7 +20,11 @@ from meridia.evaluation.benchmark import DEFAULT_CASES, BenchmarkCase
 from meridia.evaluation.controls import control_realization_seeds, scramble_control_flux
 from meridia.evaluation.recovery import RecoveryStatus, classify_recovery
 from meridia.injection.inject import inject_transit
-from meridia.injection.sampling import _transit_duration_days, sample_base_params
+from meridia.injection.sampling import (
+    _transit_duration_days,
+    impact_parameter_from_inclination,
+    sample_base_params,
+)
 from meridia.preprocessing.clean import clean_light_curve
 from meridia.sandbox.pool import CandidateWorkerPool, _InlineSandboxPool
 from meridia.sandbox.runner import (
@@ -199,9 +202,15 @@ class _PreparedStarCache:
             else:
                 params = replace(base_params, rp_rs=case.rp_rs)
                 case_flux = inject_transit(time_arr, flux_arr, params)
-                b = params.a_rs * math.cos(math.radians(params.inclination_deg))
+                # b doesn't depend on rp_rs, but isn't carried explicitly on InjectionParams --
+                # recomputed here from the orbital elements sample_base_params already fixed,
+                # via the SAME (eccentric-aware) formula it used to go the other way, so the two
+                # sides can't silently disagree on the effective transit geometry.
+                b = impact_parameter_from_inclination(
+                    params.a_rs, params.inclination_deg, params.ecc, params.w_deg
+                )
                 duration_days = _transit_duration_days(
-                    params.period_days, params.a_rs, b, params.rp_rs
+                    params.period_days, params.a_rs, b, params.rp_rs, params.ecc, params.w_deg
                 )
                 result = CaseFluxResult(
                     time=time_arr,
@@ -276,7 +285,7 @@ class CandidateFunnelResult:
     runtime_exceeded: bool
     static_violations: list[str]
     # Raw (pre-aggregation) stage3 rows -- carries tic_id/seed/case/status per evaluation, needed
-    # by evolution/context.py::paired_significance_test to pair a candidate's stage3 results
+    # by evolution/statistics.py::paired_bootstrap_delta to pair a candidate's stage3 results
     # against the champion's on identical (tic_id, seed, case) items. None unless stage3 actually
     # ran (even if it then rejected -- a crash-tolerant reject still has real rows to compare).
     stage3_raw_rows: list[dict] | None = None

@@ -271,9 +271,31 @@ class CandidateWorkerPool:
         response = json.loads(line)
         elapsed = response.get("elapsed_seconds", time_module.monotonic() - start)
         if response["status"] == "ok":
+            from pydantic import ValidationError
+
             from meridia.detectors.base import DetectionResult
 
-            detection_result = DetectionResult.model_validate(response["detection_result"])
+            try:
+                detection_result = DetectionResult.model_validate(response["detection_result"])
+            except ValidationError as exc:
+                # A candidate that bypasses Candidate's own validation (e.g. via
+                # `model_construct`) can hand back a NaN/inf score that only fails validation
+                # HERE, on the parent side, after round-tripping through JSON (json.dumps emits
+                # a literal NaN token by default, json.loads accepts it back). This call runs
+                # inside a dispatcher thread with no surrounding try/except -- an uncaught raise
+                # here would kill the thread and leave `pending.future` unresolved forever,
+                # hanging whatever called `future.result()` on it. Fail the item instead.
+                return SandboxResult(
+                    None,
+                    f"invalid detection result: {exc}",
+                    False,
+                    False,
+                    elapsed,
+                    stdout=response.get("stdout", ""),
+                    stderr=response.get("stderr", ""),
+                    stdout_truncated=bool(response.get("stdout_truncated")),
+                    stderr_truncated=bool(response.get("stderr_truncated")),
+                )
             return SandboxResult(
                 detection_result,
                 None,

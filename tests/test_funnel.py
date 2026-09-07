@@ -994,7 +994,7 @@ def test_stage3_injection_seeds_dial_controls_eval_count(monkeypatch, make_synth
 
 def test_stage3_rows_carry_tic_id_and_seed_identity(monkeypatch, make_synthetic_light_curve):
     """Stage3 rows (and stage3_raw_rows) must carry tic_id/seed per row so
-    context.py::paired_significance_test can pair candidate results against the champion's by
+    statistics.py::paired_bootstrap_delta can pair candidate results against the champion's by
     (tic_id, seed, case) identity."""
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)

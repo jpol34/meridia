@@ -92,8 +92,9 @@ with tab_diff:
 
 with tab_metrics:
     st.caption(
-        'FPR is relative to this stage\'s own weakest genuine detection score -- "n/a" means no '
-        "injected case was ever recovered at this stage, not that data is missing."
+        "pAUC(q) is the normalized partial AUC over false-positive rate [0, q] at this stage -- "
+        '"n/a" means no control rows or no injected cases exist for this stage, not that data is '
+        "missing."
     )
     for m in detail["metrics"]:
         st.markdown(
@@ -104,7 +105,7 @@ with tab_metrics:
         cols = st.columns(4)
         cols[0].metric("Runtime", format_seconds(m["runtime_seconds"]))
         cols[1].metric("Evaluations", m["n_evaluations"])
-        cols[2].metric("FPR", format_pct(m["fpr"]))
+        cols[2].metric("pAUC", format_pct(m["pauc"]))
         cols[3].metric("Error", "yes" if m["error"] else "no")
         if m["error"]:
             st.caption(m["error"])

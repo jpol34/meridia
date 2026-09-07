@@ -581,7 +581,7 @@ def test_later_stage_crash_reason_is_persisted_even_when_earlier_stage_succeeded
 def test_stage3_raw_rows_persisted_even_when_stage3_crashes(monkeypatch, store):
     """Regression test: a stage3 crash/timeout can still carry real (partial) stage3_raw_rows --
     e.g. a crash-tolerant rejection after some evaluations already ran. stage3_raw_rows must be
-    persisted from THIS path too, not just the "stage completed normally" path, or FPR data would
+    persisted from THIS path too, not just the "stage completed normally" path, or pAUC data would
     be silently missing for every stage3-rejected candidate (this is exactly what a live
     verification run surfaced: both candidates were rejected_at_stage3 and control_rows came back
     NULL before this fix)."""
@@ -1293,9 +1293,9 @@ def _stage3_result_with_control_score(
     score: float, control_top_score: float
 ) -> CandidateFunnelResult:
     """Like `_passing_funnel_result`, but with a caller-controlled (rather than always-low)
-    control-row top_score -- needed to make a candidate's OWN legacy FPR (context.py::
-    false_positive_rate, computed against its own recovery floor) come out high or low on
-    purpose, independent of its F(q)."""
+    control-row top_score -- needed to make a candidate's OWN pAUC(q) (fitness.py::partial_auc,
+    computed against its own control/positive score separation) come out high or low on purpose,
+    independent of its F(q)."""
     result = _passing_funnel_result(score)
     rows = [
         {**row, "top_score": control_top_score} if row["case"] == "control" else row
@@ -1316,15 +1316,25 @@ def _stage3_result_with_control_score(
 def _stage3_result_with_fractional_fpr(
     score: float, n_control_flagged: int, n_control_total: int = 32
 ) -> CandidateFunnelResult:
-    """Like `_stage3_result_with_control_score`, but supports a FRACTIONAL legacy FPR (not just
-    all-or-nothing) by flagging only `n_control_flagged` of `n_control_total` control rows as
-    scoring above the candidate's own recovery floor (50.0, from `_passing_funnel_result`'s
-    recovered rows) -- the rest score well below both that floor and F(q)'s own (1-q) quantile
-    threshold, so F(q)/significance is unaffected by a small flagged fraction as long as it stays
-    under archive `q` (0.10)."""
+    """Like `_stage3_result_with_control_score`, but supports a FRACTIONAL contamination level
+    (not just all-or-nothing) by flagging only `n_control_flagged` of `n_control_total` control
+    rows as scoring above the candidate's own recovered items (50.0, from
+    `_passing_funnel_result`'s recovered rows) -- the rest score well below both that and F(q)'s
+    own (1-q) quantile threshold. `n_control_total` sets the granularity of the resulting pAUC(q)
+    value: pAUC(q) for a fully-recovering candidate contaminated at `n_control_flagged/n_control_
+    total` (when that fraction is below q) works out to `1 - (n_control_flagged/n_control_total)/q`
+    (see fitness.py::partial_auc) -- a large `n_control_total` is used where a test needs a small,
+    precisely-controlled pAUC delta rather than the coarse all-or-nothing swing
+    `_stage3_result_with_control_score` gives."""
     result = _passing_funnel_result(score)
     non_control_rows = [row for row in result.stage3_raw_rows if row["case"] != "control"]
     per_star = n_control_total // 2
+    # Flags interleaved evenly across both stars (flat_index = i*2 + star_idx alternates v0/v1)
+    # rather than front-loaded onto v0 alone -- the paired star-level bootstrap
+    # (statistics.py::paired_bootstrap_delta) resamples whole stars, so concentrating every
+    # contaminated control on one star means a same-star-twice resample is either fully clean or
+    # fully contaminated, swinging delta_observed wildly between resamples and swamping an
+    # otherwise-real, stable effect with pure star-assignment noise.
     control_rows = [
         {
             "tic_id": tic,
@@ -1334,7 +1344,7 @@ def _stage3_result_with_fractional_fpr(
             "true_period_days": None,
             "recovered_period_days": None,
             "status": None,
-            "top_score": 55.0 if (star_idx * per_star + i) < n_control_flagged else 1.0 + 0.01 * i,
+            "top_score": 55.0 if (i * 2 + star_idx) < n_control_flagged else 1.0 + 0.01 * i,
         }
         for star_idx, tic in enumerate(("v0", "v1"))
         for i in range(per_star)
@@ -1351,16 +1361,17 @@ def _stage3_result_with_fractional_fpr(
     )
 
 
-def test_fpr_regression_beyond_tolerance_is_not_promoted(monkeypatch, store):
-    """A candidate with a strictly better F(q) than the champion but a legacy FPR regression well
-    beyond `fpr_regression_tolerance` (default 0.05) must NOT be promoted -- gating now excludes
+def test_pauc_regression_beyond_tolerance_is_not_promoted(monkeypatch, store):
+    """A candidate with a strictly better F(q) than the champion but a pAUC(q) regression well
+    beyond `pauc_regression_tolerance` (default 0.05) must NOT be promoted -- gating now excludes
     it from winner selection entirely, not just flags it for review."""
     _patch_baseline(monkeypatch)
 
     results = iter(
         [
             _stage3_result_with_control_score(0.5, control_top_score=1.0),  # gen1: clean champion
-            _stage3_result_with_control_score(0.99, control_top_score=50.0),  # gen2: fpr 0.0->1.0
+            # gen2: controls at the same score as the recovered items -> pauc(q=0.1) 0.5 -> 0.05
+            _stage3_result_with_control_score(0.99, control_top_score=50.0),
         ]
     )
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
@@ -1379,18 +1390,18 @@ def test_fpr_regression_beyond_tolerance_is_not_promoted(monkeypatch, store):
     )
 
     gen2_row = store._conn.execute(
-        "SELECT promoted, fpr, champion_fpr_before, fpr_regression_flagged "
+        "SELECT promoted, pauc, champion_pauc_before, pauc_regression_flagged "
         "FROM promotion_attempts WHERE generation = 2"
     ).fetchone()
     assert gen2_row is not None
     assert gen2_row["promoted"] == 0  # gated -- the flag now blocks
-    assert gen2_row["fpr"] == pytest.approx(1.0)
-    assert gen2_row["champion_fpr_before"] == pytest.approx(0.0)
-    assert gen2_row["fpr_regression_flagged"] == 1
+    assert gen2_row["pauc"] == pytest.approx(0.05)
+    assert gen2_row["champion_pauc_before"] == pytest.approx(0.5)
+    assert gen2_row["pauc_regression_flagged"] == 1
 
 
-def test_fpr_gated_candidate_is_tagged_in_archive_not_just_promotion_attempts(monkeypatch, store):
-    """A candidate gated on FPR regression (see test_fpr_regression_beyond_tolerance_is_not_
+def test_pauc_gated_candidate_is_tagged_in_archive_not_just_promotion_attempts(monkeypatch, store):
+    """A candidate gated on pAUC regression (see test_pauc_regression_beyond_tolerance_is_not_
     promoted above) must ALSO be tagged in its own archive entry -- not just recorded in
     promotion_attempts -- so future parent/inspiration sampling can see the gate outcome."""
     _patch_baseline(monkeypatch)
@@ -1398,7 +1409,9 @@ def test_fpr_gated_candidate_is_tagged_in_archive_not_just_promotion_attempts(mo
     results = iter(
         [
             _stage3_result_with_control_score(0.5, control_top_score=1.0),  # gen1: clean champion
-            _stage3_result_with_control_score(0.99, control_top_score=50.0),  # gen2: fpr 0.0->1.0
+            _stage3_result_with_control_score(
+                0.99, control_top_score=50.0
+            ),  # gen2: pauc 0.5 -> 0.05
         ]
     )
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
@@ -1430,21 +1443,25 @@ def test_fpr_gated_candidate_is_tagged_in_archive_not_just_promotion_attempts(mo
         for row in store.get_active_archive(scope_key)
         if row["candidate_id"] == gen2_candidate_id
     )
-    assert archive_row["fpr_gated"] is True
-    assert archive_row["fpr"] == pytest.approx(1.0)
-    assert archive_row["fpr_gated_vs_champion_fpr"] == pytest.approx(0.0)
+    assert archive_row["pauc_gated"] is True
+    assert archive_row["pauc"] == pytest.approx(0.05)
+    assert archive_row["pauc_gated_vs_champion_pauc"] == pytest.approx(0.5)
 
 
-def test_fpr_regression_within_tolerance_is_promoted_normally(monkeypatch, store):
-    """A small legacy FPR regression that stays within `fpr_regression_tolerance` (default 0.05)
+def test_pauc_regression_within_tolerance_is_promoted_normally(monkeypatch, store):
+    """A small pAUC(q) regression that stays within `pauc_regression_tolerance` (default 0.05)
     must not be flagged or gated -- this is the noise-level case the nonzero default exists to
-    protect, per the real archive data documented in SelectionConfig.fpr_regression_tolerance."""
+    protect, per SelectionConfig.pauc_regression_tolerance's own docstring."""
     _patch_baseline(monkeypatch)
 
     results = iter(
         [
-            _stage3_result_with_control_score(0.4, control_top_score=1.0),  # gen1: clean champion
-            _stage3_result_with_fractional_fpr(0.99, n_control_flagged=1, n_control_total=32),
+            _stage3_result_with_control_score(
+                0.5, control_top_score=1.0
+            ),  # gen1: clean champion, pauc=0.5
+            # gen2: 53/1000 controls contaminated -> pauc(q=0.1) = 1 - (53/1000)/0.1 = 0.47,
+            # a 0.03 regression vs the champion's 0.5 -- within the 0.05 tolerance.
+            _stage3_result_with_fractional_fpr(0.99, n_control_flagged=53, n_control_total=1000),
         ]
     )
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
@@ -1463,28 +1480,29 @@ def test_fpr_regression_within_tolerance_is_promoted_normally(monkeypatch, store
     )
 
     gen2_row = store._conn.execute(
-        "SELECT promoted, fpr, champion_fpr_before, fpr_regression_flagged "
+        "SELECT promoted, pauc, champion_pauc_before, pauc_regression_flagged "
         "FROM promotion_attempts WHERE generation = 2"
     ).fetchone()
     assert gen2_row is not None
-    assert gen2_row["fpr"] == pytest.approx(1 / 32)
-    assert gen2_row["champion_fpr_before"] == pytest.approx(0.0)
-    assert gen2_row["fpr_regression_flagged"] == 0  # 0.03125 regression < 0.05 tolerance
+    assert gen2_row["pauc"] == pytest.approx(0.47)
+    assert gen2_row["champion_pauc_before"] == pytest.approx(0.5)
+    assert gen2_row["pauc_regression_flagged"] == 0  # 0.03 regression < 0.05 tolerance
     assert gen2_row["promoted"] == 1  # not gated
 
 
-def test_fpr_gating_prefers_clean_lower_fitness_over_flagged_higher_fitness(monkeypatch, store):
-    """With two significant candidates in one generation where the higher-F one is FPR-regressed
+def test_pauc_gating_prefers_clean_lower_fitness_over_flagged_higher_fitness(monkeypatch, store):
+    """With two significant candidates in one generation where the higher-F one is pAUC-regressed
     beyond tolerance and the lower-F one is clean, the clean one must be promoted instead of the
     generation ending with no promotion at all."""
     _patch_baseline(monkeypatch)
 
     # Gen1 (population=2): both candidates score 0.5 (the same magnitude the existing
     # population=1 promotion tests already confirm is reliably significant vs the zero-recall
-    # fake baseline), clean FPR -- establishes a clean-FPR champion.
-    # Gen2 (population=2): one candidate is a clean improvement (F=0.7, fpr=0.0); the other is an
-    # even bigger improvement (F=0.99) but with its FPR regressed well beyond tolerance (fpr=1.0)
-    # -- higher F, but must lose to the clean one rather than blocking promotion outright.
+    # fake baseline), clean controls -- establishes a champion with pauc=0.5.
+    # Gen2 (population=2): one candidate is a clean improvement (F=0.7, pauc=0.75); the other is
+    # an even bigger improvement (F=0.99) but with pauc regressed well beyond tolerance (pauc=0.05,
+    # from controls scoring exactly at its recovered items' score) -- higher F, but must lose to
+    # the clean one rather than blocking promotion outright.
     results = iter(
         [
             _stage3_result_with_control_score(0.5, control_top_score=1.0),
@@ -1509,12 +1527,12 @@ def test_fpr_gating_prefers_clean_lower_fitness_over_flagged_higher_fitness(monk
     )
 
     gen2_rows = store._conn.execute(
-        "SELECT candidate_score, fpr, fpr_regression_flagged, promoted, significant "
+        "SELECT candidate_score, pauc, pauc_regression_flagged, promoted, significant "
         "FROM promotion_attempts WHERE generation = 2"
     ).fetchall()
     assert len(gen2_rows) == 2
-    flagged_row = next(r for r in gen2_rows if r["fpr_regression_flagged"] == 1)
-    clean_row = next(r for r in gen2_rows if r["fpr_regression_flagged"] == 0)
+    flagged_row = next(r for r in gen2_rows if r["pauc_regression_flagged"] == 1)
+    clean_row = next(r for r in gen2_rows if r["pauc_regression_flagged"] == 0)
 
     assert flagged_row["significant"] == 1  # eligible on its own merits, excluded only by the gate
     assert flagged_row["candidate_score"] > clean_row["candidate_score"]  # higher F...
@@ -2571,7 +2589,7 @@ def test_run_funnel_called_with_on_evaluation_and_it_writes_to_store(monkeypatch
     assert row["score"] == pytest.approx(0.9)
 
 
-def test_fpr_gate_note_is_none_for_a_clean_entry():
+def test_pauc_gate_note_is_none_for_a_clean_entry():
     from meridia.evolution.archive import ArchiveEntry
 
     entry = ArchiveEntry(
@@ -2585,10 +2603,10 @@ def test_fpr_gate_note_is_none_for_a_clean_entry():
         source_len=10,
         status="active",
     )
-    assert loop_module._fpr_gate_note_for(entry) is None
+    assert loop_module._pauc_gate_note_for(entry) is None
 
 
-def test_fpr_gate_note_names_the_fpr_values_for_a_gated_entry():
+def test_pauc_gate_note_names_the_pauc_values_for_a_gated_entry():
     from meridia.evolution.archive import ArchiveEntry
 
     entry = ArchiveEntry(
@@ -2601,18 +2619,18 @@ def test_fpr_gate_note_names_the_fpr_values_for_a_gated_entry():
         recall_moderate=None,
         source_len=10,
         status="active",
-        fpr=1.0,
-        fpr_gated_vs_champion_fpr=0.717,
-        fpr_gated=True,
+        pauc=0.05,
+        pauc_gated_vs_champion_pauc=0.717,
+        pauc_gated=True,
     )
-    note = loop_module._fpr_gate_note_for(entry)
+    note = loop_module._pauc_gate_note_for(entry)
     assert note is not None
     assert "blocked from becoming champion" in note
-    assert "100%" in note
+    assert "5%" in note
     assert "72%" in note  # 0.717 rounds to 72% at :.0% precision
 
 
-def test_program_block_for_includes_fpr_gate_note_for_a_gated_entry():
+def test_program_block_for_includes_pauc_gate_note_for_a_gated_entry():
     from meridia.evolution.archive import ArchiveEntry
 
     gated = ArchiveEntry(
@@ -2627,9 +2645,9 @@ def test_program_block_for_includes_fpr_gate_note_for_a_gated_entry():
         status="active",
         hypothesis="h",
         source_code="DETECTOR = None",
-        fpr=1.0,
-        fpr_gated_vs_champion_fpr=0.717,
-        fpr_gated=True,
+        pauc=0.05,
+        pauc_gated_vs_champion_pauc=0.717,
+        pauc_gated=True,
     )
     best = ArchiveEntry(
         archive_id=2,
@@ -2684,9 +2702,9 @@ def test_archive_digest_tags_gated_entries_and_leaves_clean_ones_untagged(monkey
                     source_len=10,
                     status="active",
                     hypothesis="a bad idea",
-                    fpr=1.0,
-                    fpr_gated_vs_champion_fpr=0.717,
-                    fpr_gated=True,
+                    pauc=1.0,
+                    pauc_gated_vs_champion_pauc=0.717,
+                    pauc_gated=True,
                 ),
                 ArchiveEntry(
                     archive_id=2,
@@ -2704,7 +2722,7 @@ def test_archive_digest_tags_gated_entries_and_leaves_clean_ones_untagged(monkey
 
     digest = loop_module._archive_digest(_FakeArchive())
     lines = digest.splitlines()
-    assert "[FPR-GATED 100%]" in lines[0]
+    assert "[pAUC-GATED 100%]" in lines[0]
     assert "candidate 172" in lines[0]
-    assert "[FPR-GATED" not in lines[1]
+    assert "[pAUC-GATED" not in lines[1]
     assert "candidate 5" in lines[1]
