@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from meridia.evolution.failure_artifacts import FailureArtifact
 from meridia.llm.prompts import (
     DOMAIN_SCIENCE_BLOCK,
     SYSTEM_PROMPT,
@@ -121,6 +122,47 @@ def test_build_program_block_control_summary_ignored_without_pauc_tau():
         control_score_summary={"n": 10, "median": 1.0, "p90": 2.0, "max": 3.0, "n_no_candidate": 0},
     )
     assert "control scores" not in block
+
+
+# --- 1.3: failure_artifacts -------------------------------------------------------------------
+
+
+def test_build_program_block_failure_artifacts_absent_renders_nothing():
+    """Back-compat: `failure_artifacts=None`/`[]` (the default) renders nothing new."""
+    block_default = build_program_block(
+        "PARENT program", "DETECTOR = None", "an idea", 0.3, None, None
+    )
+    block_empty = build_program_block(
+        "PARENT program", "DETECTOR = None", "an idea", 0.3, None, None, failure_artifacts=[]
+    )
+    assert "Recent failed attempts" not in block_default
+    assert "Recent failed attempts" not in block_empty
+
+
+def test_build_program_block_failure_artifacts_renders_when_present():
+    artifact = FailureArtifact(
+        candidate_id=57,
+        generation=3,
+        parent_id=12,
+        hypothesis="vectorised matched filter over a duration grid",
+        stage="stage1",
+        kind="timeout",
+        error="crashed on stage1 smoke test: TIC 1234567/weak/seed0: sandbox timed out",
+        stderr_tail=None,
+        recall_score=None,
+    )
+    block = build_program_block(
+        "PARENT program",
+        "DETECTOR = None",
+        "an idea",
+        0.3,
+        None,
+        None,
+        failure_artifacts=[artifact],
+    )
+    assert "Recent failed attempts" in block
+    assert "candidate 57 (gen 3) TIMEOUT at stage1" in block
+    assert "sandbox timed out" in block
 
 
 # --- 1.5: build_system_prompt / DOMAIN_SCIENCE_BLOCK -----------------------------------------

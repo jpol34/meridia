@@ -3205,6 +3205,233 @@ def test_archive_digest_shows_pauc_token_when_flag_on():
     assert "F=0.300 pAUC=0.31" in digest
 
 
+# --- 1.3: failure_artifacts wiring ---------------------------------------------------------------
+
+
+def _timeout_rejection() -> CandidateFunnelResult:
+    return CandidateFunnelResult(
+        stage_reached="stage1",
+        passed=False,
+        recall_by_case={},
+        recall_score=None,
+        error="sandbox timed out",
+        runtime_exceeded=False,
+        static_violations=[],
+    )
+
+
+def test_program_block_for_only_renders_failure_artifacts_when_is_parent():
+    """D8 show-once rule: `failure_artifacts` must render for the PARENT block only, never the
+    inspiration block -- direct unit test on `_program_block_for`'s `is_parent` gate, independent
+    of whatever archive state a full `run_evolution` call would produce."""
+    from meridia.evolution.archive import ArchiveEntry
+    from meridia.evolution.failure_artifacts import FailureArtifact
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig-a",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="an idea",
+        source_code="DETECTOR = None",
+    )
+    artifact = FailureArtifact(
+        candidate_id=99,
+        generation=1,
+        parent_id=5,
+        hypothesis="bad idea",
+        stage="stage1",
+        kind="timeout",
+        error="sandbox timed out",
+        stderr_tail=None,
+        recall_score=None,
+    )
+    ctx = _make_ctx(best_entry=entry)
+    ctx = loop_module._GenerationPromptContext(
+        digest=ctx.digest,
+        best_entry=ctx.best_entry,
+        budget_summary=ctx.budget_summary,
+        prompting=ctx.prompting,
+        selection_q=ctx.selection_q,
+        failure_artifacts_by_parent={5: [artifact]},
+    )
+
+    parent_block = loop_module._program_block_for(entry, "PARENT program", ctx, [], is_parent=True)
+    inspiration_block = loop_module._program_block_for(
+        entry, "Inspiration program", ctx, [], is_parent=False
+    )
+
+    assert "Recent failed attempts" in parent_block
+    assert "Recent failed attempts" not in inspiration_block
+
+
+def test_failure_artifacts_appear_in_next_generation_parent_block(monkeypatch, store):
+    """A gen-1 candidate rejected with a sandbox timeout (parented by the baseline, so
+    `parent_id IS NULL`) must show up as a failure artifact in gen-2's PARENT block, since gen-2's
+    only candidate is also parented by the (still-champion) baseline -- same `parent_id` group."""
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _timeout_rejection())
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, max_concurrent_candidates=1
+    )
+    prompting = PromptingConfig(
+        failure_artifacts_per_parent=3, failure_artifact_lookback_generations=2
+    )
+
+    run_evolution(
+        generations=2,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        prompting_config=prompting,
+    )
+
+    rows = store._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id ASC").fetchall()
+    assert len(rows) == 2
+    gen1_prompt, gen2_prompt = (r["prompt_text"] for r in rows)
+    assert "Recent failed attempts" not in gen1_prompt  # nothing rejected yet at generation 1
+    assert "Recent failed attempts" in gen2_prompt
+    assert "TIMEOUT at stage1" in gen2_prompt
+
+
+def test_failure_artifacts_respect_the_lookback_window(monkeypatch, store):
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _timeout_rejection())
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(
+        max_llm_calls_per_generation=100,
+        max_external_spend_usd=1000.0,
+        max_concurrent_candidates=1,
+    )
+    prompting = PromptingConfig(
+        failure_artifacts_per_parent=10, failure_artifact_lookback_generations=2
+    )
+
+    run_evolution(
+        generations=5,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        prompting_config=prompting,
+    )
+
+    rows = store._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id ASC").fetchall()
+    assert len(rows) == 5
+    gen5_prompt = rows[4]["prompt_text"]
+    # population=1, every candidate parented by the (never-promoted) baseline -> candidate ids are
+    # sequential by generation: candidate 1 = gen 1, candidate 4 = gen 4.
+    assert "candidate 1 (gen 1)" not in gen5_prompt  # outside [5-2, 5) = [3, 5)
+    assert "candidate 4 (gen 4)" in gen5_prompt  # inside the window
+
+
+def test_failure_artifacts_per_parent_cap_is_respected(monkeypatch, store):
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _timeout_rejection())
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(
+        max_llm_calls_per_generation=100,
+        max_external_spend_usd=1000.0,
+        max_concurrent_candidates=1,
+    )
+    prompting = PromptingConfig(
+        failure_artifacts_per_parent=1, failure_artifact_lookback_generations=2
+    )
+
+    run_evolution(
+        generations=2,
+        population=2,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        prompting_config=prompting,
+    )
+
+    rows = store._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id ASC").fetchall()
+    assert len(rows) == 4  # 2 candidates x 2 generations
+    gen2_prompts = [rows[2]["prompt_text"], rows[3]["prompt_text"]]
+    for prompt in gen2_prompts:
+        # Two gen-1 candidates were both rejected (both parented by the baseline), but the cap is
+        # 1 per parent -- only one of them may show up in any gen-2 block.
+        assert prompt.count("(gen 1)") == 1
+
+
+def test_failure_artifacts_flag_off_by_default_leaves_persisted_prompt_byte_identical(
+    monkeypatch, tmp_path
+):
+    """`failure_artifacts_per_parent=0` (the default) is a fast-path skip: no store query, and no
+    'Recent failed attempts' content in the persisted prompt -- byte-identical to pre-Phase-1.3
+    output for the same fixture, even though a real rejection exists to report."""
+    from meridia.llm.prompt_config import PromptingConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _timeout_rejection())
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10, max_external_spend_usd=1000.0, max_concurrent_candidates=1
+    )
+
+    def _run_once(cache_dir: Path, prompting: PromptingConfig) -> list[str]:
+        s = EvolutionStore(cache_dir / "evolve.db")
+        s.init_schema()
+        run_evolution(
+            generations=2,
+            population=1,
+            manifest=manifest,
+            cache_dir=cache_dir,
+            seed=7,
+            llm_provider=FakeLLMProvider(),
+            store=s,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            prompting_config=prompting,
+        )
+        rows = s._conn.execute("SELECT prompt_text FROM llm_calls ORDER BY id ASC").fetchall()
+        s.close()
+        return [r["prompt_text"] for r in rows]
+
+    flag_off = _run_once(tmp_path / "off", PromptingConfig(failure_artifacts_per_parent=0))
+    flag_on = _run_once(tmp_path / "on", PromptingConfig(failure_artifacts_per_parent=3))
+    assert flag_off  # sanity: the fixture actually produced calls
+
+    for text in flag_off:
+        assert "Recent failed attempts" not in text
+    assert any("Recent failed attempts" in text for text in flag_on)
+
+
 # --- 1.5: include_domain_science_block wiring ---------------------------------------------------
 
 

@@ -35,6 +35,7 @@ from meridia.evolution.context import (
     monotonicity_warning,
     recall_delta_vs_baseline,
 )
+from meridia.evolution.failure_artifacts import FailureArtifact, artifacts_from_rows
 from meridia.evolution.fitness import item_universe_from_rows, partial_auc, unique_failures
 from meridia.evolution.funnel import (
     CandidateFunnelResult,
@@ -306,7 +307,13 @@ class _GenerationPromptContext:
     budget_summary: str
     prompting: PromptingConfig
     stage3_rows_by_candidate: dict[int | None, list[dict]] = field(default_factory=dict)
-    failure_artifacts_by_parent: dict[int | None, list] = field(default_factory=dict)
+    # Phase 1.3: populated once per generation (main thread, pre-fan-out) by
+    # `store.get_recent_rejected_candidates` -> `artifacts_from_rows`, grouped by `parent_id`
+    # (key `None` = children of the baseline) and truncated to `prompting.failure_artifacts_per_parent`
+    # per parent. See `_program_block_for`'s `is_parent` gate for the show-once (D8) wiring.
+    failure_artifacts_by_parent: dict[int | None, list[FailureArtifact]] = field(
+        default_factory=dict
+    )
     # Phase 1.2: SelectionConfig.q, needed by _program_block_for to label the pAUC(q) line and
     # its chance-floor/perfect anchors. Defaulted to SelectionConfig's own default (0.10) so
     # existing test-only construction sites predating this field keep working unchanged.
@@ -337,11 +344,21 @@ def _budget_summary(store: EvolutionStore, run_id: str, gen: int, budgets: Budge
 
 
 def _program_block_for(
-    entry: ArchiveEntry, label: str, ctx: _GenerationPromptContext, universe: list
+    entry: ArchiveEntry,
+    label: str,
+    ctx: _GenerationPromptContext,
+    universe: list,
+    *,
+    is_parent: bool = False,
 ) -> str:
     """Prompt block for one archive representative. The baseline cluster has no candidate module
     -- its 'source' is the standing description of the BLS baseline, same as the old
-    champion-summary behavior."""
+    champion-summary behavior.
+
+    `is_parent` (Phase 1.3, D8 show-once rule): failure artifacts (recent rejected siblings of
+    THIS entry) are only rendered for the parent block, never the inspiration block -- an
+    inspiration is shown for its own code/fitness, not as a mutation target the failures speak
+    to."""
     best = ctx.best_entry
     failures = None
     if entry.signature != best.signature:
@@ -354,6 +371,9 @@ def _program_block_for(
     if entry.recall_easy is not None:
         recall_by_case_view["easy"] = {"recall": entry.recall_easy}
     show_pauc = ctx.prompting.show_pauc_and_tau
+    failure_artifacts = (
+        ctx.failure_artifacts_by_parent.get(entry.candidate_id) if is_parent else None
+    )
     return build_program_block(
         label,
         entry.source_code or BASELINE_SOURCE_DESCRIPTION,
@@ -365,6 +385,7 @@ def _program_block_for(
         pauc=entry.pauc if show_pauc else None,
         tau=entry.threshold if show_pauc else None,
         q=ctx.selection_q if show_pauc else None,
+        failure_artifacts=failure_artifacts,
     )
 
 
@@ -421,7 +442,7 @@ def _evaluate_one_candidate(
     happens in the main thread; see run_evolution), not mutated by any candidate mid-generation.
     The caller reduces over results in SLOT ORDER after all of a generation's candidates
     complete -- archive insertion and promotion never happen here."""
-    parent_block = _program_block_for(parent, "PARENT program", ctx, universe)
+    parent_block = _program_block_for(parent, "PARENT program", ctx, universe, is_parent=True)
     inspiration_block = (
         _program_block_for(inspiration, "Inspiration program", ctx, universe)
         if inspiration is not None and inspiration.signature != parent.signature
@@ -1517,6 +1538,25 @@ def _run_evolution_locked(
         # from their original attempt.
         best_entry = archive.best()
         digest = _archive_digest(archive, show_pauc=prompting.show_pauc_and_tau)
+        # Phase 1.3: `failure_artifacts_per_parent == 0` (the default) is a fast-path skip -- no
+        # store query at all, matching PromptingConfig's "0 = off" convention and keeping the
+        # flag-off path byte-identical to pre-Phase-1.3 prompts. Query result isn't scoped to this
+        # generation's specific sampled parent ids (unlike stage3_rows_by_candidate's plan) because
+        # `get_recent_rejected_candidates` is already cheap (indexed on run_id/generation, bounded
+        # by the lookback window) and grouping happens in memory regardless.
+        failure_artifacts_by_parent: dict[int | None, list[FailureArtifact]] = {}
+        if prompting.failure_artifacts_per_parent > 0:
+            rejected_rows = store.get_recent_rejected_candidates(
+                run_id, gen, prompting.failure_artifact_lookback_generations
+            )
+            for artifact in artifacts_from_rows(
+                rejected_rows,
+                error_chars=prompting.failure_artifact_error_chars,
+                stderr_tail_chars=prompting.failure_artifact_stderr_tail_chars,
+            ):
+                bucket = failure_artifacts_by_parent.setdefault(artifact.parent_id, [])
+                if len(bucket) < prompting.failure_artifacts_per_parent:
+                    bucket.append(artifact)
         gen_ctx = _GenerationPromptContext(
             digest=digest,
             best_entry=best_entry,
@@ -1524,6 +1564,7 @@ def _run_evolution_locked(
             prompting=prompting,
             selection_q=selection.q,
             system_prompt=system_prompt,
+            failure_artifacts_by_parent=failure_artifacts_by_parent,
         )
         slot_draws = []
         for offset in range(n_new_needed):
