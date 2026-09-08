@@ -28,7 +28,7 @@ max_external_spend_usd: 25.0
 max_storage_gb: 10.0
 max_candidate_runtime_seconds: 24500.0
 max_generation_runtime_minutes: 820.0
-llm_max_output_tokens: 20000
+llm_max_output_tokens: 30000
 llm_max_repair_attempts: 2
 # Scaled 30 -> 60 alongside max_concurrent_candidates 4 -> 8, so per-generation LLM-call headroom
 # keeps the same ratio as the local config.

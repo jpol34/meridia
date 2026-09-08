@@ -72,7 +72,14 @@ max_llm_calls_per_generation: 30
 # first pass at a full self-contained detector module routinely overruns 12000 tokens, but the
 # actual content needed clearly fits well under 20000 based on repair-round lengths. As before,
 # monitor the next live run's truncation rate before assuming this fully clears it.
-llm_max_output_tokens: 20000
+# Raised 20000 -> 30000 on 2026-09-08: Phase 2 Track A's live clean-arm gate measured a 20.0%
+# truncation rate at 20000 (vs 6.2% on the control arm), above run_health.py's own 15% auto-flag
+# threshold, confounding that gate's primary-metric read (median pAUC improved +0.066 but
+# stage3 reach rate also dropped 93.3% -> 75.0%, consistent with truncation-driven quality loss).
+# Track A's added prompt content (digest samples, direction assignment, contrarian context) is the
+# direct cause -- more to read means more to respond to. As before, monitor the next live run's
+# truncation rate before assuming this fully clears it; see RESEARCH_LOG.md's 2026-09-08 entry.
+llm_max_output_tokens: 30000
 # Bumped from an implicit 1 -- even at the raised token cap, a subsequent live run still lost a
 # candidate slot to an unparseable response after a single repair attempt. Each extra attempt
 # costs one more LLM call (~$0.06-0.12), budgeted for via max_llm_calls_per_generation as before.
