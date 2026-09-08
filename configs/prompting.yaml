@@ -29,3 +29,18 @@ failure_artifact_error_chars: 240
 # 1.5: static SES-first / N-aware-veto / segmented-detrending domain-science block, appended to
 # the (1h-cached) system prompt. TLS-excluded by construction -- see docs/ENDPOINT.md.
 include_domain_science_block: true
+
+# Phase 2 Track A dials (llm/prompt_config.py::PromptingConfig, docs/ROADMAP.md 2.1-2.3).
+# Flipped ON by the 2026-09-08 re-gate after the original 2026-09-08 gate came back NO-GO on a
+# truncation-rate confound (llm_max_output_tokens 20000 -> 30000 fixed that; see RESEARCH_LOG.md's
+# two 2026-09-08 entries for the full history). With truncation controlled, the re-gate cleared
+# every guardrail and the primary metric held flat (median pAUC 0.332 -> 0.333, not a regression --
+# this project's resolved decision rule is "no guardrail breach AND no primary-metric regression",
+# not "must rise", since an n=1 clean-arm run can't reliably resolve a rise). Two secondaries did
+# move slightly unfavorably (stage3 reach rate 93.8% -> 87.5%, distinct signatures admitted 15 ->
+# 14) -- neither is a gated guardrail, but worth watching in a future gate.
+# configs/prompting.phase2_track_a_on.yaml (now identical to this file for these three dials)
+# remains for explicit reference/future gates.
+direction_assignment_enabled: true
+contrarian_every_n_generations: 2
+digest_sample_k: 5

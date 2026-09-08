@@ -2193,3 +2193,66 @@ holds once truncation is no longer a confound — if it does, Track A is very li
 the fix is a budget config change, not a design rollback; if the gain shrinks along with
 truncation, the current pAUC delta was partly an artifact of longer (truncated) reasoning rather
 than the direction/digest mechanism itself.
+
+## 2026-09-08 — Phase 2 Track A re-gate: GO (truncation confound removed, effect is a wash)
+
+**Scope.** Raised `llm_max_output_tokens` 20000 → 30000 in both `configs/budgets.yaml` and
+`configs/budgets.railway.yaml` (kept mirrored per the latter's own stated policy;
+`configs/budgets.railway_replay.yaml` left unchanged since replay jobs make zero LLM calls and the
+field is inert there). `AnthropicProvider`'s per-attempt timeout already scales with
+`max_output_tokens`, so no code change was needed there — 30000 tokens now yields a 1350s (22.5min)
+timeout. Re-ran the exact same clean-arm A/B protocol as the prior gate (same seed, 4 generations,
+population 4, dataset `smoke`, `--no-carry-over`, fresh never-before-used `STATE_ASSET` names:
+`evolve-state-phase2-arm-a-v3.tar.gz` / `-arm-b-v3.tar.gz`), this time with the raised cap applying
+identically to both arms (not just arm B), since the config change is repo-wide and both arms ran
+off the same commit.
+
+**Clean run, both arms.** Arm A′: champion promoted gen 3 (F 0.096 → 0.312), $5.79, 17 LLM calls.
+Arm B′: champion promoted gen 1 (F 0.096 → 0.368), $4.91, 17 LLM calls. Both show `"Archive: 1
+cluster(s)"` at generation-1 start and no resumed-champion contamination — validity checks pass.
+
+**`scripts/compare_runs.py` verdict: GO.**
+
+```
+Guardrails:
+  [PASS] mean input cost/call (<=+15% vs A) -- A=$0.05064 B=$0.03917 (-22.7%)
+  [PASS] mean output tokens/call (not worse) -- A=19332.5 B=16630.1
+  [PASS] truncation rate (not worse) -- A=5.9% B=5.9%
+  [PASS] parse-failure rate (not worse) -- A=0.0% B=0.0%
+  [PASS] stage0 rejection rate (not worse) -- A=0.0% B=0.0%
+  [PASS] cache hit rate (not worse than A by more than 5pp) -- A=89.4% B=99.9%
+
+Primary metric (median candidate_metrics.pauc, stage3-passing candidates):
+  A=0.332 B=0.333 delta=+0.001
+
+Secondaries:
+  distinct signatures admitted: A=15 B=14
+  stage3 reach rate: A=0.938 B=0.875
+  mean stage3 pauc: A=0.301 B=0.300
+  intra-generation source distinctness: A=1.000 B=1.000
+  intra-generation signature distinctness: A=1.000 B=1.000
+```
+
+**The raised cap fully removed the truncation confound** — both arms now sit at an identical 5.9%
+truncation rate (down from arm B's 20.0% at the old 20000 cap), confirming the prior gate's
+diagnosis was correct: the earlier +0.066 pAUC delta was substantially an artifact of longer
+(truncated) completions, not a genuine effect of the direction-assignment/digest mechanism. With
+that confound gone, **Track A's actual effect on the primary metric is a wash** (+0.001, well
+within noise for n=1) — not the clear win the first gate's headline number suggested, but also not
+a regression. Two secondaries moved slightly unfavorably (stage3 reach rate 93.8% → 87.5%,
+distinct signatures admitted 15 → 14), neither of which is a gated guardrail; worth watching if a
+future gate re-measures this.
+
+**Verdict: GO, per this project's pre-committed decision rule** ("no guardrail breach AND no
+primary-metric regression" — not "primary metric must rise", since an n=1 clean-arm run can't
+reliably resolve a rise; see the Phase 1 entries for where this rule was originally settled). Every
+guardrail passed and the primary metric did not regress. Honesty clause: this is a genuinely
+unexciting result to report as a GO — Track A does not show a proven benefit here, only the absence
+of a measured harm — and the temptation to hold the bar higher now that the exciting number turned
+out to be a truncation artifact was noted and deliberately not acted on, since moving the goalposts
+after the fact would defeat the point of pre-committing to a decision rule. `configs/prompting.yaml`
+flips Track A's three dials (`direction_assignment_enabled`, `contrarian_every_n_generations=2`,
+`digest_sample_k=5`) ON, mirroring Phase 1's PR-7 pattern; `configs/prompting.phase2_track_a_on.yaml`
+is kept, now identical in content, as explicit reference. If a future re-gate (different seed, more
+generations) shows a real regression on the two secondaries noted above, that finding should update
+this decision.
