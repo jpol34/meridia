@@ -177,7 +177,10 @@ schema later cannot slip through.
 
 Build it with `RUN_MODE=build-baseline-seed`, `SEED_ASSET=<name>`, and `SEED_SCOPE_KEY=<key>`
 (leave `SEED_SCOPE_KEY` unset to have the job list the available scope keys and exit without
-publishing). Build it in a container, against a completed arm's DB: float scores can differ in
+publishing). Plus `STATE_REPO` and `GH_TOKEN`, as every mode needs. `DATASET_MANIFEST` is **not**
+required for this mode — it works purely from the source `evolve.db` — and `run_evolve_job.sh`'s
+required-variable check is scoped to the modes that actually read one, so the list above is the
+complete list. Build it in a container, against a completed arm's DB: float scores can differ in
 their last digits across architectures, and the seed's entire justification is that it equals what
 the arm would have computed itself.
 

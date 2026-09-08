@@ -80,7 +80,15 @@ seed, seed only **one** arm and confirm the two arms' `baseline F(q=…)` lines 
    run parameter identically between the two arms except the
    prompting config: same `EVOLVE_SEED`, `EVOLVE_GENERATIONS`, `EVOLVE_POPULATION`, `DATASET_MANIFEST`,
    `BUDGETS_CONFIG`, `FUNNEL_CONFIG`, `SELECTION_CONFIG`, `PRICING_CONFIG`, `EVOLVE_MODEL`,
-   `EVOLVE_WORKERS`, `STAR_CACHE_ASSET`, `SEED_ASSET`. Arm A's
+   `EVOLVE_WORKERS`, `STAR_CACHE_ASSET`, `SEED_ASSET`, `MERIDIA_BOOTSTRAP_EXECUTOR`,
+   `MERIDIA_SHARED_NPZ`. The last two are performance dials read straight from the environment by
+   library code (`evolution/loop.py`, `sandbox/pool.py`) rather than from any config file, so they
+   do not appear in a config diff and are easy to leave set by accident. Both default OFF
+   (`thread` / `0`) and neither can change any run's output — but a stray setting on one arm biases
+   that arm's wall clock (`MERIDIA_SHARED_NPZ` warms the page cache), which is half of what a gate
+   measures. Each arm's startup log prints a `Performance dials: …` line right after `CPU
+   inventory:`; compare those two lines between the arms as the mechanical check that neither was
+   set behind the config's back. Arm A's
    `EVOLVE_EXTRA_ARGS` is empty (or `--prompting-config configs/prompting.yaml`, equivalent since
    that's the default); arm B's `EVOLVE_EXTRA_ARGS="--prompting-config configs/prompting.phase1_on.yaml"`.
 3. **Set `RUN_MODE=evolve` and trigger a deploy for arm A. Run it to completion.** Runs are
