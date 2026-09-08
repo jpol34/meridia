@@ -2109,3 +2109,87 @@ result is in (stacking two ungated changes in the same live run would confound a
 per this project's own "don't stack unmeasured changes" rule); B4a/B4b/B4c are independently
 measurable via synthetic/historical replay rather than requiring a live run at all, since their
 correctness doesn't depend on real LLM sampling variance the way diversity does.
+
+## 2026-09-08 — Phase 2 Track A live gate: NO-GO (real quality-risk regression, not just cost)
+
+**Scope.** Live clean-arm A/B for Track A per `docs/phase1_measurement_gate.md`'s protocol,
+reused as-is for Track A since its guardrails/primary metric (median `candidate_metrics.pauc`)
+apply unchanged. Arm A: `configs/prompting.yaml` (Track A flags off, the control). Arm B:
+`configs/prompting.phase2_track_a_on.yaml` (`direction_assignment_enabled`,
+`contrarian_every_n_generations=2`, `digest_sample_k=5` on top of Phase 1's already-on flags).
+Same seed, 4 generations, population 4, dataset `smoke`, `--no-carry-over`, distinct
+never-before-used `STATE_ASSET` names for each arm.
+
+**Two false starts, both operational, not scientific.** Arm A was accidentally interrupted
+mid-generation-4 by a Railway auto-redeploy triggered by an unrelated `git push` to `main`
+(`docs/MODEL_LANDSCAPE.md`) — GitHub's push webhook redeploys `evolve-job` on every push to
+`main`, which resumed the champion but reset the generation counter, invalidating the arm.
+Restarted clean under a new state-asset name (`-v2`) once no push was in flight. Arm B's original
+attempt also stalled for an unrelated reason found and fixed mid-run: `ensure_baseline_rows`
+silently ran the baseline benchmark serially (`max_workers=1`) regardless of available cores,
+because the `evolve` CLI command had no `--workers` flag at all (unlike `benchmark`/`carry-over`,
+which both already had one). Added `--workers` to `evolve`, threaded through to
+`run_evolution(..., baseline_workers=...)`; confirmed live that this fixed the stall (baseline
+benchmark went from indefinitely stuck to completing promptly, observable in Railway logs as
+quality-mask warnings arriving in dense concurrent bursts instead of one at a time). Restarted arm
+B clean under its own `-v2` state asset once the fix was committed and pushed with no arm running.
+Both fixes are real, standalone bugs independent of this gate's outcome and stay on `main`.
+
+**Clean run, both arms.** Arm A: champion promoted gen 1 only (F 0.096 → 0.232), $4.10, 16 LLM
+calls. Arm B: champion promoted gen 1 only (F 0.096 → 0.296), $4.87, 20 LLM calls. Both show
+`"Archive: 1 cluster(s)"` at generation-1 start and no `"Resuming champion from a prior
+invocation"` — the protocol's validity checks pass for both.
+
+**`scripts/compare_runs.py` verdict: NO-GO.**
+
+```
+Guardrails:
+  [PASS] mean input cost/call (<=+15% vs A) -- A=$0.03547 B=$0.03552 (+0.1%)
+  [PASS] mean output tokens/call (not worse) -- A=14736.4 B=13747.9
+  [FAIL] truncation rate (not worse) -- A=6.2% B=20.0%
+  [PASS] parse-failure rate (not worse) -- A=0.0% B=0.0%
+  [PASS] stage0 rejection rate (not worse) -- A=0.0% B=0.0%
+  [FAIL] cache hit rate (not worse than A by more than 5pp) -- A=95.6% B=79.5%
+
+Primary metric (median candidate_metrics.pauc, stage3-passing candidates):
+  A=0.303 B=0.369 delta=+0.066
+
+Secondaries:
+  distinct signatures admitted: A=14 B=12
+  stage3 reach rate: A=0.933 B=0.750
+  mean stage3 pauc: A=0.306 B=0.313
+  intra-generation source distinctness: A=1.000 B=1.000
+  intra-generation signature distinctness: A=1.000 B=1.000
+```
+
+**This is a genuinely mixed result, not the Phase 1 pattern of a pure-cost guardrail overriding a
+clean win — checked deliberately given [[feedback_cost_vs_methodology]] (the Phase 1 lesson: don't
+let a cost-proxy guardrail auto-veto a clear primary-metric improvement).** Two guardrails failed
+here, and they don't carry the same weight:
+
+- **Cache hit rate (95.6% → 79.5%)** is a pure cost proxy, exactly the Phase 1 pattern —
+  `contrarian_every_n_generations=2` varies the prompt every other generation by design, which
+  necessarily breaks prefix-cache reuse. Expected, and on its own would not justify a NO-GO on a
+  ~$5 run against an approved budget.
+- **Truncation rate (6.2% → 20.0%) is not a cost proxy — it is a direct quality-risk signal**,
+  and it isn't a borderline miss: 20% sits above `run_health.py`'s own independently-set 15%
+  auto-flag threshold (`TRUNCATION_RATE_FLAG`), which predates this gate and wasn't tuned to
+  produce this result. One in five LLM calls in arm B hit the hard output-token cap, meaning the
+  model's response was cut off mid-generation. `parse-failure rate` stayed 0% for both arms, so
+  this isn't silently corrupting output outright — but `stage3 reach rate` (candidates that
+  actually make it through the funnel) dropped from 93.3% to 75.0% in the same run, which is
+  consistent with truncation-driven quality loss on the candidates that don't get culled outright.
+  Track A's added prompt content (digest samples, direction assignment, contrarian counter-context)
+  is the direct, expected cause — it gives the model more to read and more to respond to, and
+  `configs/budgets.railway.yaml`'s `llm_max_output_tokens` wasn't raised to compensate.
+
+**Verdict: NO-GO, defaults stay off.** The primary metric's improvement (+0.066 pAUC) is real and
+encouraging, but it's confounded by a genuine quality-risk regression (truncation, corroborated by
+a real stage3-reach-rate drop), not just an inert cost side-effect — this is the case the Phase 1
+lesson explicitly carves out as still meriting a NO-GO, not the case it corrects. `main`'s defaults
+are unchanged. **Recommended next step, not yet done:** re-run this same clean-arm gate with
+`llm_max_output_tokens` raised (e.g. to 28000-30000) for arm B only, to test whether the pAUC gain
+holds once truncation is no longer a confound — if it does, Track A is very likely a real win and
+the fix is a budget config change, not a design rollback; if the gain shrinks along with
+truncation, the current pAUC delta was partly an artifact of longer (truncated) reasoning rather
+than the direction/digest mechanism itself.
