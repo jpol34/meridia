@@ -41,9 +41,26 @@ EVOLVE_EXTRA_ARGS="${EVOLVE_EXTRA_ARGS:-}"
 STATE_REPO="${STATE_REPO:?STATE_REPO env var is required (owner/repo)}"
 STATE_RELEASE_TAG="${STATE_RELEASE_TAG:-evolve-state}"
 STATE_ASSET="${STATE_ASSET:-evolve-state.tar.gz}"
+# --- READ-ONLY asset slots (see scripts/lib_read_only_assets.sh) --------------------------------
+# Both default to EMPTY, i.e. the mechanisms are inert until an operator names an asset. Neither
+# is ever uploaded to; STATE_ASSET above is the only read-write slot in this script.
+# P2-1: prebuilt MAST FITS cache. Replaces ~3 min of live MAST fetching. Self-healing -- prewarm
+# still runs unconditionally below, so stale/partial/absent costs at most the old behavior.
+STAR_CACHE_RELEASE_TAG="${STAR_CACHE_RELEASE_TAG:-star-cache}"
+STAR_CACHE_ASSET="${STAR_CACHE_ASSET:-}"
+# P2-2: baseline_cache-only seed. Skips the ~7 min generation-0 baseline pass. NOT self-healing --
+# see the download helper's comment for why this one fails hard.
+SEED_RELEASE_TAG="${SEED_RELEASE_TAG:-baseline-seed}"
+SEED_ASSET="${SEED_ASSET:-}"
 SNAPSHOT_INTERVAL_SECONDS="${SNAPSHOT_INTERVAL_SECONDS:-600}"
 SERVE_PORT="${SERVE_PORT:-8000}"
 RUN_MODE="${RUN_MODE:-noop}"
+
+# Read-only asset helpers (download_star_cache_asset, download_seed_asset). Sourced, not exec'd:
+# they need this script's CACHE_DIR/STATE_REPO and are deliberately download-only -- there is no
+# upload counterpart in that file, by design.
+# shellcheck source=scripts/lib_read_only_assets.sh
+. "$(dirname "$0")/lib_read_only_assets.sh"
 
 echo "[run_evolve_job] starting: generations=${EVOLVE_GENERATIONS} population=${EVOLVE_POPULATION} model=${EVOLVE_MODEL} workers=${EVOLVE_WORKERS} run_mode=${RUN_MODE}"
 
@@ -63,8 +80,32 @@ if [ "${RUN_MODE}" = "replay" ]; then
     exec bash "$(dirname "$0")/run_replay_job.sh"
 fi
 
+# Three more dispatch modes, all sharing `replay`'s central safety property: ZERO LLM calls, so
+# Anthropic spend is exactly $0.00 and they bill Railway compute only.
+#   benchmark          -- scripts/benchmark_eval_throughput.py inside the real container. The only
+#                         way to answer "does this change move how many evals cross the 20s
+#                         sandbox timeout" for the machine that actually runs the gate.
+#   build-star-cache   -- publish the P2-1 read-only FITS cache asset.
+#   build-baseline-seed-- publish the P2-2 read-only baseline_cache seed asset.
+# The two build modes must run in a container because CacheManifestEntry.local_path is absolute
+# and float scores can differ in their last digits across architectures.
+if [ "${RUN_MODE}" = "benchmark" ]; then
+    echo "[run_evolve_job] RUN_MODE='benchmark' -- dispatching to run_benchmark_job.sh (zero LLM calls)"
+    exec bash "$(dirname "$0")/run_benchmark_job.sh"
+fi
+
+if [ "${RUN_MODE}" = "build-star-cache" ]; then
+    echo "[run_evolve_job] RUN_MODE='build-star-cache' -- dispatching to build_star_cache_asset.sh (zero LLM calls)"
+    exec bash "$(dirname "$0")/build_star_cache_asset.sh"
+fi
+
+if [ "${RUN_MODE}" = "build-baseline-seed" ]; then
+    echo "[run_evolve_job] RUN_MODE='build-baseline-seed' -- dispatching to build_baseline_seed_asset.sh (zero LLM calls)"
+    exec bash "$(dirname "$0")/build_baseline_seed_asset.sh"
+fi
+
 if [ "${RUN_MODE}" != "evolve" ]; then
-    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not 'evolve' or 'replay') -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job, or RUN_MODE=replay for a single-candidate diagnostic."
+    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not one of: evolve, replay, benchmark, build-star-cache, build-baseline-seed) -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job."
     exit 0
 fi
 
@@ -76,8 +117,18 @@ if ! gh auth status >/dev/null 2>&1; then
     exit 1
 fi
 
+# --- 1b. Refuse to run if the read-only seed slot has been aimed at the read-write state slot ---
+# Checked here, before any download, in addition to the identical guard inside upload_state():
+# failing at startup costs nothing, whereas the upload_state() guard only fires ~10 minutes in,
+# after the arm has already been paid for. Same condition, two very different moments.
+if [ -n "${SEED_ASSET}" ] && [ "${STATE_ASSET}" = "${SEED_ASSET}" ]; then
+    echo "[run_evolve_job] FATAL: STATE_ASSET and SEED_ASSET are both '${STATE_ASSET}'. STATE_ASSET is a read-write, self-clobbering slot (re-uploaded with --clobber every ${SNAPSHOT_INTERVAL_SECONDS}s and on exit) -- this arm's full run DB would overwrite the seed within minutes, and the next gate seeding from that name would silently receive a contaminated DB. Refusing to start." >&2
+    exit 1
+fi
+
 # --- 2. Download prior state, if any ------------------------------------------------------------
 mkdir -p "${CACHE_DIR}"
+STATE_FOUND=0
 if gh release download "${STATE_RELEASE_TAG}" -R "${STATE_REPO}" -p "${STATE_ASSET}" -O "/tmp/${STATE_ASSET}" 2>/tmp/gh_download.log; then
     echo "[run_evolve_job] downloaded prior state (${STATE_RELEASE_TAG}/${STATE_ASSET}), extracting"
     tar -xzf "/tmp/${STATE_ASSET}" -C "${CACHE_DIR}"
@@ -85,6 +136,7 @@ if gh release download "${STATE_RELEASE_TAG}" -R "${STATE_REPO}" -p "${STATE_ASS
     # matching precaution) -- if the uploader's checkpoint-before-tar step is ever skipped, a
     # stale WAL replayed against this DB is real corruption, not a theoretical risk.
     rm -f "${CACHE_DIR}/experiments/evolve.db-wal" "${CACHE_DIR}/experiments/evolve.db-shm"
+    STATE_FOUND=1
 else
     if grep -qi "release not found\|no release found\|404\|no assets match" /tmp/gh_download.log; then
         echo "[run_evolve_job] no prior state release found -- starting cold"
@@ -92,6 +144,27 @@ else
         echo "[run_evolve_job] gh release download failed unexpectedly:" >&2
         cat /tmp/gh_download.log >&2
         exit 1
+    fi
+fi
+
+# --- 2b. READ-ONLY asset slots: prebuilt star cache, and the baseline_cache seed -----------------
+# Separate steps from the state download above, and neither is ever uploaded back. Grep-checkable
+# property: ${STAR_CACHE_ASSET} and ${SEED_ASSET} appear in this script only via the sourced
+# download helpers and never in any `gh release upload` command.
+download_star_cache_asset
+
+# The seed applies only on a COLD start. If prior state was found, that DB is the run's own
+# history and wins -- merging a foreign baseline under a resumed arm would be a different and
+# much worse operation than seeding a fresh one. Skipping is announced, never silent, because an
+# operator who set SEED_ASSET expects a seeded arm and needs to know they did not get one.
+if [ -n "${SEED_ASSET}" ]; then
+    if [ "${STATE_FOUND}" = "1" ]; then
+        echo "[run_evolve_job] SEED_ASSET=${SEED_ASSET} is set, but prior STATE_ASSET state was found -- NOT seeding. An existing run DB wins; the seed is only applied to a cold start."
+    else
+        if ! download_seed_asset "${CACHE_DIR}/experiments/evolve.db"; then
+            echo "[run_evolve_job] baseline seed could not be installed -- aborting before spending any API budget. (Unset SEED_ASSET to run this arm unseeded, which is a different arm than the one that was requested.)" >&2
+            exit 1
+        fi
     fi
 fi
 
@@ -109,7 +182,18 @@ fi
 # machine-specific MAST download-cache index) and mastDownload/ (the star-FITS cache) both live
 # at CACHE_DIR's root, sibling to these two dirs, so they're excluded by construction, not by an
 # explicit --exclude.
+#
+# STATE_ASSET is the ONLY read-write slot in this script, and it self-clobbers: this function
+# uploads to the same name with --clobber, on a 600s timer and again on exit. The guard below is
+# what keeps that from ever being pointed at a read-only slot. It is enforced in code rather than
+# by convention because the failure is silent and delayed: the seed would be overwritten ~10
+# minutes into an arm, and only the NEXT gate -- seeding from a now-contaminated full DB -- would
+# show the damage, post-hoc, after both runs were paid for.
 upload_state() {
+    if [ -n "${SEED_ASSET}" ] && [ "${STATE_ASSET}" = "${SEED_ASSET}" ]; then
+        echo "[run_evolve_job] FATAL: refusing to upload -- STATE_ASSET equals SEED_ASSET ('${STATE_ASSET}'). SEED_ASSET is a read-only slot; uploading this run's DB over it would silently contaminate every future gate that seeds from it." >&2
+        return 1
+    fi
     tar -czf "/tmp/${STATE_ASSET}" -C "${CACHE_DIR}" experiments datasets 2>/dev/null
     gh release upload "${STATE_RELEASE_TAG}" "/tmp/${STATE_ASSET}" -R "${STATE_REPO}" --clobber
 }

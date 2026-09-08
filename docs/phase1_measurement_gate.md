@@ -47,6 +47,22 @@ champion all carry over from arm A into arm B. This is exactly the contamination
 protocol exists to prevent, and it happens silently: nothing in the job's logs calls out "this is
 contaminated state" if the asset name is reused.
 
+### `SEED_ASSET` is a different slot, and must stay one
+
+`SEED_ASSET` (see `docs/RAILWAY_JOBS.md`, "Asset slots") pre-loads the `baseline_cache` row so an
+arm skips its ~7-minute generation-0 baseline pass. It is **read-only** and must never share a
+name with `STATE_ASSET`: the self-clobbering behavior described above would have the arm overwrite
+the seed with its own full run DB within ~10 minutes, and the next gate seeding from that name
+would receive a complete, contaminated DB — the very scenario this section exists to prevent, with
+the added twist that it would arrive pre-packaged as an "asset". `run_evolve_job.sh` refuses to
+start, and refuses to upload, if the two names match.
+
+Seeding does not weaken the validity checks in §5: the seed carries a schema and one
+`baseline_cache` row, so `Archive: 1 cluster(s)` still holds (the archive is seeded from baseline
+rows every run), `get_resumable_champion` still finds nothing (it reads `generations`/`runs`, both
+empty), and auto-carry-over still does not fire (it reads `runs`). On the first gate that uses a
+seed, seed only **one** arm and confirm the two arms' `baseline F(q=…)` lines match exactly.
+
 ## 3. Corrected protocol
 
 1. **Pick two separate state-asset names**, one per arm, e.g. `evolve-state-arm-a` and
@@ -63,7 +79,8 @@ contaminated state" if the asset name is reused.
    against the *previous* arm's state asset and contaminates it silently. Set every other `evolve`
    run parameter identically between the two arms except the
    prompting config: same `EVOLVE_SEED`, `EVOLVE_GENERATIONS`, `EVOLVE_POPULATION`, `DATASET_MANIFEST`,
-   `BUDGETS_CONFIG`, `FUNNEL_CONFIG`, `SELECTION_CONFIG`, `PRICING_CONFIG`, `EVOLVE_MODEL`. Arm A's
+   `BUDGETS_CONFIG`, `FUNNEL_CONFIG`, `SELECTION_CONFIG`, `PRICING_CONFIG`, `EVOLVE_MODEL`,
+   `EVOLVE_WORKERS`, `STAR_CACHE_ASSET`, `SEED_ASSET`. Arm A's
    `EVOLVE_EXTRA_ARGS` is empty (or `--prompting-config configs/prompting.yaml`, equivalent since
    that's the default); arm B's `EVOLVE_EXTRA_ARGS="--prompting-config configs/prompting.phase1_on.yaml"`.
 3. **Set `RUN_MODE=evolve` and trigger a deploy for arm A. Run it to completion.** Runs are
