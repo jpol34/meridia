@@ -38,7 +38,15 @@ BENCHMARK_FUNNEL_CONFIG="${BENCHMARK_FUNNEL_CONFIG:-configs/funnel.yaml}"
 # Concurrency axes under test. Defaults mirror a GATE run, not the budgets file's headline
 # numbers: gate runs use population=4, so max_concurrent_candidates=8 is never reached and only
 # 4 x max_concurrent_evaluations_per_candidate workers are actually busy.
-BENCHMARK_CANDIDATES="${BENCHMARK_CANDIDATES:-4}"
+# EXPORTED, not a plain shell assignment -- this one and the three below are read back via
+# os.environ.get(...) by the Python heredoc in step 6 that stamps the persisted report's
+# `environment` block. That stamp is load-bearing (see step 6's comment): a plain assignment is
+# invisible to a child process, so an operator who relied on these defaults got a report whose
+# environment fields were EMPTY STRINGS, and two differently-configured default-relying runs
+# would then compare as identically-stamped -- exactly the comparability check the metadata
+# exists to make possible. The CLI invocation gets the values by shell interpolation either way,
+# so this only ever affected the report, never the measurement.
+export BENCHMARK_CANDIDATES="${BENCHMARK_CANDIDATES:-4}"
 # Space-separated list of max_concurrent_evaluations_per_candidate values to measure, one run
 # each. The default is the single SHIPPED value from configs/budgets.railway.yaml -- so a plain
 # invocation measures production as it stands, and changing this is an explicit act.
@@ -50,14 +58,14 @@ BENCHMARK_CANDIDATES="${BENCHMARK_CANDIDATES:-4}"
 # does not settle: it produces the measurement. It does NOT authorize editing the budgets config
 # -- per the plan, a raise would still need its own clean-arm A/B gate, which costs a gate rather
 # than saving one.
-BENCHMARK_EVALS_SWEEP="${BENCHMARK_EVALS_SWEEP:-4}"
-BENCHMARK_CANDIDATE_KIND="${BENCHMARK_CANDIDATE_KIND:-heavy-bls}"
+export BENCHMARK_EVALS_SWEEP="${BENCHMARK_EVALS_SWEEP:-4}"
+export BENCHMARK_CANDIDATE_KIND="${BENCHMARK_CANDIDATE_KIND:-heavy-bls}"
 BENCHMARK_SEED="${BENCHMARK_SEED:-42}"
 BENCHMARK_REPEAT="${BENCHMARK_REPEAT:-1}"
 # Empty = full stage3 shape (what a gate run actually experiences). Set to a small integer only
 # for a cheap plumbing smoke test; a trimmed validation split changes the contention profile and
 # its timeout counts are NOT comparable to a full run's.
-BENCHMARK_MAX_VALIDATION_STARS="${BENCHMARK_MAX_VALIDATION_STARS:-}"
+export BENCHMARK_MAX_VALIDATION_STARS="${BENCHMARK_MAX_VALIDATION_STARS:-}"
 BENCHMARK_BUDGET_SECONDS="${BENCHMARK_BUDGET_SECONDS:-9600}"
 STATE_RELEASE_TAG="${STATE_RELEASE_TAG:-evolve-state}"
 STATE_ASSET="${STATE_ASSET:-evolve-state.tar.gz}"
@@ -76,11 +84,7 @@ RESULT_JSON_PATH="/tmp/${RESULT_ASSET_NAME}"
 LOG_PATH="/tmp/${LOG_ASSET_NAME}"
 
 # --- 1. Fail fast on missing auth (GH_TOKEN only -- zero LLM calls, so no ANTHROPIC_API_KEY) ----
-: "${GH_TOKEN:?GH_TOKEN env var is required}"
-if ! gh auth status >/dev/null 2>&1; then
-    echo "[run_benchmark_job] gh auth status failed -- aborting before burning any compute" >&2
-    exit 1
-fi
+require_gh_auth "run_benchmark_job" || exit 1
 
 # --- 2. One-shot run-id guard: refuse to re-run an id that already produced a result ------------
 if gh release view "${BENCHMARK_RESULTS_TAG}" -R "${STATE_REPO}" --json assets 2>/dev/null \
@@ -92,13 +96,8 @@ fi
 # --- 3. Download state READ-ONLY, for the dataset manifest under datasets/ ----------------------
 # Read-only in the strong sense: nothing in this script uploads to STATE_RELEASE_TAG, and there is
 # no upload_state function here to accidentally call.
-mkdir -p "${CACHE_DIR}"
-if gh release download "${STATE_RELEASE_TAG}" -R "${STATE_REPO}" -p "${STATE_ASSET}" -O "/tmp/${STATE_ASSET}" 2>/tmp/gh_download.log; then
-    echo "[run_benchmark_job] downloaded state (${STATE_RELEASE_TAG}/${STATE_ASSET}) for its dataset manifest, extracting"
-    tar -xzf "/tmp/${STATE_ASSET}" -C "${CACHE_DIR}"
-    rm -f "${CACHE_DIR}/experiments/evolve.db-wal" "${CACHE_DIR}/experiments/evolve.db-shm"
-else
-    echo "[run_benchmark_job] could not download ${STATE_RELEASE_TAG}/${STATE_ASSET} -- the dataset manifest lives in it, cannot proceed" >&2
+if ! download_and_extract_state "${STATE_RELEASE_TAG}" "${STATE_ASSET}" "${CACHE_DIR}" "run_benchmark_job"; then
+    echo "[run_benchmark_job] could not obtain ${STATE_RELEASE_TAG}/${STATE_ASSET} -- the dataset manifest lives in it, cannot proceed" >&2
     cat /tmp/gh_download.log >&2
     exit 1
 fi
@@ -219,10 +218,9 @@ print("[run_benchmark_job] at_or_above_timeout must NOT increase for a change to
 PYEOF
 
 # --- 7. Upload report + log to BENCHMARK_RESULTS_TAG, never to evolve-state ---------------------
-if ! gh release view "${BENCHMARK_RESULTS_TAG}" -R "${STATE_REPO}" >/dev/null 2>&1; then
-    echo "[run_benchmark_job] creating release ${BENCHMARK_RESULTS_TAG} (first use)"
-    gh release create "${BENCHMARK_RESULTS_TAG}" -R "${STATE_REPO}" --notes "Sandbox-throughput measurements (scripts/run_benchmark_job.sh, RUN_MODE=benchmark)" || true
-fi
+ensure_release_exists "${BENCHMARK_RESULTS_TAG}" \
+    "Sandbox-throughput measurements (scripts/run_benchmark_job.sh, RUN_MODE=benchmark)" \
+    "run_benchmark_job"
 
 echo "[run_benchmark_job] uploading report to ${BENCHMARK_RESULTS_TAG}"
 touch "${LOG_PATH}"
