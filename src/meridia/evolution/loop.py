@@ -529,15 +529,29 @@ def _evaluate_one_candidate(
     # failure so a parse-failure-then-give-up sequence can't be misread as a validation failure.
     final_violations: list[str] | None = None
     # First user message is split into two content blocks, each behind its own `cache_control`
-    # breakpoint (cumulative, so the second one covers digest+rest together): the archive-digest
-    # prefix is shared across this generation's concurrently-sampled candidates (see
-    # `build_generation_prompt`'s docstring for why it has to be the prefix, not `rest`), and both
-    # blocks are byte-identical across a candidate's own repair-retry continuations -- appended to,
-    # never rebuilt, by the loop below -- so a validation- or parse-failure retry reads the whole
-    # first message from cache instead of rebilling ~10-20k tokens of parent/inspiration source at
-    # full price. Known limitation: the first wave of a generation's concurrent dispatch
-    # (ThreadPoolExecutor fan-out below) races the cache write, so none of those initial calls see
-    # a warm cache from each other -- only later repair-retry calls within the same candidate do.
+    # breakpoint (cumulative, so the second one covers digest+rest together). Both blocks are
+    # byte-identical across a candidate's own repair-retry continuations -- appended to, never
+    # rebuilt, by the loop below -- so a validation- or parse-failure retry reads the whole first
+    # message from cache instead of rebilling ~10-20k tokens of parent/inspiration source at full
+    # price. That property holds on every config and is the reliable win here.
+    #
+    # CROSS-SLOT SHARING, HOWEVER, IS CONFIG-DEPENDENT. This comment used to say the archive-digest
+    # prefix "is shared across this generation's concurrently-sampled candidates" without
+    # qualification. It is shared only when `PromptingConfig.digest_sample_k is None` -- the
+    # field's default, and what `configs/prompting.phase1_on.yaml` (a live gate arm config) uses.
+    # When it IS set (`configs/prompting.yaml` and `configs/prompting.phase2_track_a_on.yaml` both
+    # set 5), `slot_digest` above resolves to a per-slot `digest_by_slot` sample, so the prefix
+    # differs per slot and no two slots can share it. The claim expired when Phase 2.2's per-slot
+    # digest sampling landed. Two consequences worth stating so nobody re-derives them: the first
+    # breakpoint is NOT dead code to be cleaned up (on a no-`digest_sample_k` config it is live,
+    # and it moves `cache_read_input_tokens` -> `compare_runs.py`'s `cache_hit_rate` guardrail,
+    # which has already produced a NO-GO on a real gate), and its cross-slot value must not be
+    # counted on when reasoning about a config that sets `digest_sample_k`.
+    #
+    # Known limitation, independent of the above: the first wave of a generation's concurrent
+    # dispatch (ThreadPoolExecutor fan-out below) races the cache write, so none of those initial
+    # calls see a warm cache from each other -- only later repair-retry calls within the same
+    # candidate do.
     messages: list[dict] = [
         {
             "role": "user",
@@ -572,9 +586,12 @@ def _evaluate_one_candidate(
                 f"{time_module.monotonic() - call_started:.1f}s"
             )
             raise
+        # Measured once and used for both the log line and the persisted column, rather than
+        # calling monotonic() twice -- the DB value is then exactly the number the logs show.
+        call_duration_seconds = time_module.monotonic() - call_started
         log(
             f"  [llm] gen={gen} slot={slot} attempt={_attempt} returned in "
-            f"{time_module.monotonic() - call_started:.1f}s"
+            f"{call_duration_seconds:.1f}s"
         )
 
         cost = estimate_cost_usd(
@@ -598,6 +615,7 @@ def _evaluate_one_candidate(
             response.cache_read_input_tokens,
             f"{ctx.system_prompt}\n\n{joined}",
             response.text,
+            call_duration_seconds,
         )
         # Release only AFTER the real call is committed (matches BudgetTracker's documented
         # contract, budgets.py) -- releasing right after generate() returns, before the commit,
@@ -1436,6 +1454,14 @@ def _run_evolution_locked(
                     on_progress(msg)
                 except Exception:
                     pass
+
+    # Startup CPU inventory. `evolve`'s --workers default falls back to os.cpu_count(), and inside
+    # a container that call reports the HOST's core count, not the plan's vCPU limit -- so a
+    # Railway job can silently size its process pools for a machine it does not actually have.
+    # Nothing here reads or acts on the number (it is a log line, not a decision); it exists so
+    # that whether this is really happening on the 32-vCPU plan is answerable from a deploy log
+    # instead of by guessing, before anything is changed on the strength of the guess.
+    _log(f"CPU inventory: os.cpu_count()={os.cpu_count()} baseline_workers={baseline_workers}")
 
     tracker = BudgetTracker(budgets, store, pricing, run_id)
     # Seeded from the store, not just this process's memory, so an exact-duplicate proposal is

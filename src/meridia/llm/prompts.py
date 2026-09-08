@@ -358,17 +358,32 @@ def build_generation_prompt(
     sampled parent is NOT the top cluster: the sampler deliberately handed out a weaker/different
     lineage, and the instruction makes that intent explicit.
 
-    Returns `(cached_prefix, rest)` instead of one string: `archive_digest` is computed once per
-    generation and is byte-identical across every one of that generation's concurrently-sampled
-    candidates (see `loop.py::_evaluate_one_candidate`), unlike `parent_block`/`inspiration_block`
-    (differ per slot). `budget_summary` is ALSO computed once per generation, pre-fan-out (Phase
+    Returns `(cached_prefix, rest)` instead of one string: `archive_digest` is generation-level
+    state rather than per-slot state, unlike `parent_block`/`inspiration_block` (which differ per
+    slot by construction). `budget_summary` is ALSO computed once per generation, pre-fan-out (Phase
     1.4, `loop.py::_budget_summary`) -- it reports spend/calls as of generation start, not live,
-    so repair-retry continuations within one candidate see the same number as attempt 0. The
-    caller puts `cached_prefix`
-    in its own message content block with a `cache_control` breakpoint so those concurrent
-    candidates -- and a candidate's own repair-retry continuations -- can share a cache read on it
-    instead of reprocessing it from scratch every call. It has to be the prefix (not any other
-    position) because Anthropic's prompt cache matches on an exact prefix up to the breakpoint.
+    so repair-retry continuations within one candidate see the same number as attempt 0. The caller
+    puts `cached_prefix` in its own message content block with a `cache_control` breakpoint. It has
+    to be the prefix (not any other position) because Anthropic's prompt cache matches on an exact
+    prefix up to the breakpoint.
+
+    WHAT THAT BREAKPOINT ACTUALLY BUYS IS CONFIG-DEPENDENT -- this docstring used to state flatly
+    that `archive_digest` is "byte-identical across every one of that generation's concurrently
+    sampled candidates", i.e. that all slots share one cache entry. That is true only when
+    `PromptingConfig.digest_sample_k is None`, which is the field's DEFAULT and is what
+    `configs/prompting.phase1_on.yaml` uses. When `digest_sample_k` IS set -- `configs/prompting.yaml`
+    (the default config) and `configs/prompting.phase2_track_a_on.yaml` both set it to 5 --
+    `loop.py` builds a per-slot `digest_by_slot` entry (a slot-seeded SAMPLE of the archive, Phase
+    2.2), so the prefix differs per slot and there is no cross-slot sharing to be had at all. The
+    claim expired when per-slot digest sampling was added, not because anything here changed.
+
+    What survives on EVERY config is the within-candidate case: both content blocks are
+    byte-identical across a candidate's own repair-retry continuations (the loop appends to the
+    conversation, never rebuilds it), so a parse-/validation-failure retry reads them from cache
+    instead of rebilling the parent/inspiration source. Do not "simplify" the breakpoint away on
+    the reasoning that it is inert: on a no-`digest_sample_k` config it is live, and it feeds
+    `cache_read_input_tokens` -> `compare_runs.py`'s `cache_hit_rate` guardrail, which has already
+    produced a NO-GO on a real gate.
 
     `direction` (Phase 2.1, `PromptingConfig.direction_assignment_enabled`,
     llm/directions.py::direction_for): keyword-only, defaulting to None so every existing/test

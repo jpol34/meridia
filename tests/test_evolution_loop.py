@@ -4125,3 +4125,45 @@ def test_include_domain_science_block_is_computed_once_per_run_not_per_call():
         system_prompt=build_system_prompt(True),
     )
     assert DOMAIN_SCIENCE_BLOCK in ctx_on.system_prompt
+
+
+def test_llm_call_durations_are_persisted_and_cpu_inventory_is_logged(monkeypatch, store, tmp_path):
+    """P1-1 instrumentation, end to end. loop.py already measured each LLM call's wall clock for
+    its `returned in ...s` log line but threw the number away; the DB had no duration column at
+    all, so "how long do calls actually take" was only answerable from Railway deploy logs that
+    scroll away -- which is what blocks any evidence-based retune of anthropic_provider.py's
+    derived timeout / max_retries. This asserts the measured value reaches `llm_calls`, and that
+    the run reports its CPU inventory (os.cpu_count() inside a container can report HOST cores,
+    not the plan's vCPU limit, so pool sizing may be silently wrong -- the log line exists to
+    make that answerable before anything is changed on the strength of a guess).
+
+    Purely additive: nothing reads either, so neither can affect what is proposed or promoted."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+    messages = []
+
+    run_evolution(
+        generations=1,
+        population=2,
+        manifest=_manifest(),
+        cache_dir=tmp_path,
+        seed=7,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=Budgets(
+            max_llm_calls_per_generation=10,
+            max_external_spend_usd=1000.0,
+            max_concurrent_candidates=1,
+        ),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        on_progress=messages.append,
+    )
+
+    rows = store._conn.execute("SELECT duration_seconds FROM llm_calls").fetchall()
+    assert rows, "expected at least one llm_calls row from a live one-generation run"
+    for row in rows:
+        assert row["duration_seconds"] is not None
+        assert row["duration_seconds"] >= 0.0
+
+    assert any("CPU inventory: os.cpu_count()=" in m for m in messages)

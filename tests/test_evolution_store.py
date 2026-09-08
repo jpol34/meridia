@@ -127,6 +127,21 @@ def test_llm_call_cache_token_fields_round_trip(store):
     assert rows[1]["cache_read_input_tokens"] is None
 
 
+def test_llm_call_duration_seconds_round_trips(store):
+    """`duration_seconds` is wall clock around the provider call, which loop.py has always measured
+    for its log line but never persisted -- so the only record of how long LLM calls take lived in
+    deploy logs that scroll away. Purely additive instrumentation (nothing in the evolution loop
+    reads it), but it is the prerequisite for ever retuning anthropic_provider.py's derived timeout
+    and max_retries from measured data instead of from a scaling argument. Optional and trailing,
+    so every pre-existing call site keeps working and simply records NULL."""
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.01, "run-a", duration_seconds=42.5)
+    store.insert_llm_call(None, 1, "fake-model", 100, 50, 0.01, "run-a")
+
+    rows = store._conn.execute("SELECT duration_seconds FROM llm_calls ORDER BY id").fetchall()
+    assert rows[0]["duration_seconds"] == pytest.approx(42.5)
+    assert rows[1]["duration_seconds"] is None
+
+
 def test_parent_id_lineage_round_trips(store):
     parent_id = store.insert_candidate(1, None, "gen1", "code1", "champion")
     child_id = store.insert_candidate(2, parent_id, "gen2", "code2", "pending")
