@@ -1087,7 +1087,13 @@ def _baseline_control_rows(
     change any outcome. Rows are collected in SUBMISSION order (stars in split order, each star's
     rows in `control_seeds` order), which is exactly the serial order -- the parallel row list is
     required to equal the serial one element-for-element, and that equality is the merge criterion
-    (see tests/test_baseline_control_rows_parallel.py).
+    (see tests/test_baseline_control_rows_parallel.py). FAILURE semantics match too, deliberately:
+    an exception raised by the work itself (a `detector.detect` bug, a numerical edge case)
+    PROPAGATES and aborts the pass on both paths -- the serial path has no per-star guard at all,
+    so swallowing one here would mean the shipped 32-worker default silently shrinks the control
+    sample (and with it every F(q)/pauc threshold candidates are scored against) where a
+    single-worker dev run would have failed loudly. The one parallel-only case is BrokenExecutor
+    -- a worker process dying outright, which has no serial analogue -- handled explicitly below.
 
     `pool is None` is a live, reachable state, not a defensive branch: the pool is only built when
     `max_workers > 1`, and `run_evolution`'s `baseline_workers` defaults to 1 -- so every caller
@@ -1114,36 +1120,58 @@ def _baseline_control_rows(
             )
         return rows
 
-    futures = [
-        pool.submit(
-            _control_rows_for_star,
-            tic_id,
-            time_arr,
-            flux_arr,
-            flux_err,
-            seed,
-            control_seeds,
-            detector,
-        )
-        for tic_id, (time_arr, flux_arr, flux_err) in prepared
-    ]
+    # `pool` is SHARED and reused across every stage3-seed iteration (see
+    # stage3_rows_for_trusted_detector's ExitStack), so it may ALREADY be broken on entry: a
+    # worker OOM-killed during an earlier iteration poisons the executor permanently, and
+    # `submit()` itself then raises BrokenExecutor before any future exists. Submitting inside
+    # the guard (rather than in a bare comprehension) is what keeps that from crashing the whole
+    # baseline pass at a point where no per-star handling has been reached yet.
+    futures = []
+    submitted: list[str] = []
+    for tic_id, (time_arr, flux_arr, flux_err) in prepared:
+        try:
+            futures.append(
+                pool.submit(
+                    _control_rows_for_star,
+                    tic_id,
+                    time_arr,
+                    flux_arr,
+                    flux_err,
+                    seed,
+                    control_seeds,
+                    detector,
+                )
+            )
+        except BrokenExecutor as exc:
+            # The pool is dead for good; every remaining star would raise identically. Warn ONCE
+            # with the full scope of what is missing rather than n near-identical warnings, so the
+            # log states how much of the control sample was actually lost.
+            warnings.warn(
+                f"baseline control rows: executor is broken ({exc}); "
+                f"{len(prepared) - len(submitted)} of {len(prepared)} stars could not be "
+                "submitted and contribute no control rows",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            break
+        submitted.append(tic_id)
+
     rows = []
-    for (tic_id, _arrays), future in zip(prepared, futures, strict=False):
+    for tic_id, future in zip(submitted, futures, strict=False):
         try:
             rows.extend(future.result())
         except BrokenExecutor as exc:
             # A worker process died outright (crash/OOM-kill) rather than raising inside its own
             # work. Same treatment run_baseline_benchmark gives it at baseline_benchmark.py:138 --
-            # an explicit, named per-star failure that contributes no rows, rather than either
-            # letting it propagate and lose the whole batch or letting the bare `except Exception`
-            # below swallow it and silently shrink the baseline's control sample.
+            # an explicit, named failure that contributes no rows, rather than letting it
+            # propagate and lose the whole batch. Note the blast radius: a single worker death
+            # cascades BrokenExecutor to every outstanding future at once, so this warning fires
+            # per remaining star, not just for the one that died.
             warnings.warn(
                 f"baseline control rows: worker process failed for TIC {tic_id}: {exc}",
                 RuntimeWarning,
                 stacklevel=2,
             )
-        except Exception:  # noqa: BLE001 -- per-star isolation, same skip semantics as serial
-            continue
     return rows
 
 
@@ -1612,6 +1640,26 @@ def _run_evolution_locked(
     # instead of by guessing, before anything is changed on the strength of the guess.
     _log(f"CPU inventory: os.cpu_count()={os.cpu_count()} baseline_workers={baseline_workers}")
 
+    # Startup echo of the two performance dials that are read straight from the environment
+    # rather than from a config file (MERIDIA_BOOTSTRAP_EXECUTOR here, MERIDIA_SHARED_NPZ in
+    # sandbox/pool.py). Both default OFF and neither can change any output -- but this project
+    # runs live A/B gates between two Railway configurations, and a variable that exists only in
+    # os.environ is invisible to the per-arm variable comparison in
+    # docs/phase1_measurement_gate.md unless something prints it. A stray leftover setting on one
+    # arm would bias that arm's wall clock (MERIDIA_SHARED_NPZ warms the page cache) with nothing
+    # in the deploy log to show for it. Logged, not enforced: the arm-parity check is the
+    # reviewer's, this just makes it answerable.
+    from meridia.sandbox.pool import _SHARED_NPZ_ENV_VAR, shared_npz_enabled
+
+    _log(
+        "Performance dials: "
+        f"{_BOOTSTRAP_EXECUTOR_ENV_VAR}="
+        f"{os.environ.get(_BOOTSTRAP_EXECUTOR_ENV_VAR, 'thread (default)')} "
+        f"{_SHARED_NPZ_ENV_VAR}="
+        f"{os.environ.get(_SHARED_NPZ_ENV_VAR, '0 (default)')} "
+        f"(shared_npz_enabled={shared_npz_enabled()})"
+    )
+
     tracker = BudgetTracker(budgets, store, pricing, run_id)
     # Seeded from the store, not just this process's memory, so an exact-duplicate proposal is
     # caught even against candidates persisted by an earlier `evolve` run sharing this DB file.
@@ -1754,6 +1802,27 @@ def _run_evolution_locked(
             champion_dev_score,
         )
     stop_reason: str | None = None
+
+    # ONE promotion-bootstrap executor for the whole run, not one per generation. Same reasoning
+    # as the stage3/baseline pool's ExitStack in stage3_rows_for_trusted_detector: under
+    # MERIDIA_BOOTSTRAP_EXECUTOR=process, a per-generation executor pays full pool
+    # startup/teardown (fork/spawn, interpreter init, numpy re-import per worker) every
+    # generation, which is exactly the cost `_bootstrap_executor`'s own docstring flags as "not
+    # free on a box that is already saturated". Built lazily, so a run whose generations produce
+    # no challengers never spawns one at all. Output is unaffected: the executor's identity
+    # cannot change the result (see _bootstrap_executor's docstring), and results are still
+    # collected in submission order per generation.
+    bootstrap_stack = contextlib.ExitStack()
+    bootstrap_executor_cell: list = []
+
+    def _shared_bootstrap_executor():
+        if not bootstrap_executor_cell:
+            bootstrap_executor_cell.append(
+                bootstrap_stack.enter_context(
+                    _bootstrap_executor(max(1, budgets.max_concurrent_candidates))
+                )
+            )
+        return bootstrap_executor_cell[0]
 
     for gen in range(start_generation + 1, start_generation + 1 + generations):
         _log(
@@ -2061,24 +2130,22 @@ def _run_evolution_locked(
                 challengers.append((r, scored.fitness, candidate_pauc, pauc_gated))
 
         if challengers:
-            with _bootstrap_executor(
-                max(1, budgets.max_concurrent_candidates)
-            ) as bootstrap_executor:
-                bootstrap_futures = [
-                    bootstrap_executor.submit(
-                        paired_bootstrap_delta,
-                        r.stage3_raw_rows,
-                        champion_val_rows,
-                        selection.q,
-                        seed=_hash64(seed, "promo", gen, r.candidate_id),
-                        n_resamples=4000,
-                    )
-                    for r, _f, _pauc, _gated in challengers
-                ]
-                # Challenger order, not as_completed: Holm rejection below zips bootstrap_results
-                # against challengers positionally, and must be a deterministic function of the
-                # results, not of thread completion timing.
-                bootstrap_results = [f.result() for f in bootstrap_futures]
+            bootstrap_executor = _shared_bootstrap_executor()
+            bootstrap_futures = [
+                bootstrap_executor.submit(
+                    paired_bootstrap_delta,
+                    r.stage3_raw_rows,
+                    champion_val_rows,
+                    selection.q,
+                    seed=_hash64(seed, "promo", gen, r.candidate_id),
+                    n_resamples=4000,
+                )
+                for r, _f, _pauc, _gated in challengers
+            ]
+            # Challenger order, not as_completed: Holm rejection below zips bootstrap_results
+            # against challengers positionally, and must be a deterministic function of the
+            # results, not of thread completion timing.
+            bootstrap_results = [f.result() for f in bootstrap_futures]
             p_values = [b.p_value if b is not None else 1.0 for b in bootstrap_results]
             # Loosened 0.05 -> 0.10 on 2026-08-22: promotion here isn't a one-shot decision the way
             # a clinical trial's alpha is -- a false positive (promoting on a fluke) just becomes
@@ -2285,6 +2352,12 @@ def _run_evolution_locked(
         if stop_reason:
             _log(f"Stopping: {stop_reason}")
             break
+
+    # Every exit from the generation loop above is a `break` or normal exhaustion (there is no
+    # `return` inside it), so this covers all of them, budget-stop included. An exception escaping
+    # run_evolution entirely leaves teardown to ProcessPoolExecutor's own atexit hook, same as
+    # before this became a per-run executor.
+    bootstrap_stack.close()
 
     total_cost_usd = store.total_cost_usd(run_id=run_id)
     total_llm_calls = store.total_llm_calls(run_id=run_id)

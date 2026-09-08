@@ -19,6 +19,7 @@ from __future__ import annotations
 import struct
 import zlib
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 import pytest
@@ -177,3 +178,126 @@ def test_single_prepared_star_uses_the_serial_path(process_pool):
     assert _call(manifest, _FakeStarCache(), pool=process_pool) == _call(
         manifest, _FakeStarCache(), pool=None
     )
+
+
+# --- Failure semantics: the parallel path must fail the same way the serial path does -----------
+#
+# The serial branch has NO per-star guard around `_control_rows_for_star`, so a `detector.detect`
+# bug aborts the pass loudly. A bare `except Exception: continue` on the parallel side would make
+# the SHIPPED configuration (EVOLVE_WORKERS=32, i.e. the parallel path is what production takes)
+# silently drop that star's control rows instead -- shrinking the control sample and shifting the
+# F(q)/pauc thresholds every candidate is scored against, with nothing in the log to say so. The
+# two tests below pin "propagates on both paths" as a property, not as a comment.
+
+
+class _RaisingDetector(_SumDetector):
+    """Raises for one specific star, exactly as a numerical edge case in a real detector would.
+    Picklable (module-level class, no closure) so it survives the trip to a worker process."""
+
+    def __init__(self, fail_flux_sum_of: str = "") -> None:
+        self.fail_marker = fail_flux_sum_of
+
+    def detect(self, time, flux, flux_err=None):  # noqa: ANN001, ANN201
+        if len(flux) and float(flux[0]) < 0.0:
+            raise ValueError("simulated detector failure")
+        return super().detect(time, flux, flux_err)
+
+
+class _PoisonStarCache(_FakeStarCache):
+    """Same arrays as `_FakeStarCache`, except the named star's flux starts negative -- the
+    trigger `_RaisingDetector` keys on. Poisoning the DATA rather than the detector is what lets
+    one detector instance be shared by both paths and by every worker."""
+
+    def __init__(self, poison: str) -> None:
+        super().__init__()
+        self.poison = poison
+
+    def get_or_prepare(self, entry, cache_dir, seed):  # noqa: ANN001, ANN201
+        time, flux, flux_err, params, noise = super().get_or_prepare(entry, cache_dir, seed)
+        if entry.tic_id == self.poison:
+            flux = flux.copy()
+            flux[0] = -1.0
+        return time, flux, flux_err, params, noise
+
+
+def _call_with(manifest, star_cache, pool, detector):  # noqa: ANN001, ANN202
+    return _baseline_control_rows(
+        manifest,
+        cache_dir=None,
+        detector=detector,
+        seed=42,
+        n_realizations=4,
+        star_cache=star_cache,
+        pool=pool,
+    )
+
+
+def test_detector_exception_propagates_on_the_serial_path():
+    """Baseline behavior being matched: no guard, so the pass aborts."""
+    manifest = _FakeManifest(["v0", "boom", "v2"])
+    with pytest.raises(ValueError, match="simulated detector failure"):
+        _call_with(manifest, _PoisonStarCache("boom"), None, _RaisingDetector())
+
+
+def test_detector_exception_inside_a_worker_propagates_too(process_pool):
+    """The finding this test exists for: an exception raised INSIDE a worker must abort the pass,
+    not be swallowed into a quietly-shorter control sample. Note this is the production path --
+    EVOLVE_WORKERS defaults to 32 on Railway, so the serial branch is the dev-only one."""
+    manifest = _FakeManifest(["v0", "boom", "v2"])
+    with pytest.raises(ValueError, match="simulated detector failure"):
+        _call_with(manifest, _PoisonStarCache("boom"), process_pool, _RaisingDetector())
+
+
+def test_a_broken_pool_warns_and_returns_no_rows_instead_of_crashing():
+    """The pool is SHARED across stage3-seed iterations (stage3_rows_for_trusted_detector's
+    ExitStack), so it can already be broken on entry -- an OOM-killed worker in an earlier
+    iteration poisons it permanently and `pool.submit()` itself raises BrokenProcessPool before
+    any future exists. That must be an explicit, warned, no-rows outcome (matching how
+    run_baseline_benchmark treats a dead worker), not an uncaught crash of the whole baseline
+    pass."""
+    manifest = _FakeManifest(["v0", "v1", "v2"])
+
+    class _BrokenPool:
+        def submit(self, *_args, **_kwargs):  # noqa: ANN002, ANN003, ANN201
+            raise BrokenProcessPool("pool died in an earlier stage3-seed iteration")
+
+    with pytest.warns(RuntimeWarning, match="executor is broken"):
+        rows = _call(manifest, _FakeStarCache(), pool=_BrokenPool())
+    assert rows == []
+
+
+def test_a_pool_that_dies_mid_batch_warns_per_remaining_star():
+    """A single worker death cascades BrokenExecutor to every OUTSTANDING future at once, not just
+    the one star that died -- so the loss is silent and much larger than "one star" unless each
+    affected future is reported. Rows submitted before the death still count."""
+    manifest = _FakeManifest(["v0", "v1", "v2"])
+
+    class _Fut:
+        def __init__(self, value=None, exc=None) -> None:
+            self._value = value
+            self._exc = exc
+
+        def result(self):  # noqa: ANN201
+            if self._exc is not None:
+                raise self._exc
+            return self._value
+
+    class _DyingPool:
+        """First star completes; the worker then dies, so every later future raises."""
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def submit(self, fn, *args, **_kwargs):  # noqa: ANN001, ANN002, ANN003, ANN201
+            self.n += 1
+            if self.n == 1:
+                return _Fut(value=fn(*args))
+            return _Fut(exc=BrokenProcessPool("worker OOM-killed"))
+
+    with pytest.warns(RuntimeWarning) as record:
+        rows = _call(manifest, _FakeStarCache(), pool=_DyingPool())
+
+    assert [r["tic_id"] for r in rows] == ["v0"] * 4
+    messages = [str(w.message) for w in record]
+    assert sum("worker process failed for TIC v1" in m for m in messages) == 1
+    assert sum("worker process failed for TIC v2" in m for m in messages) == 1
