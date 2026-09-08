@@ -261,7 +261,14 @@ def _patch_baseline(monkeypatch, call_counter: dict | None = None):
         return df[df["split"].isin(split_values)].reset_index(drop=True), []
 
     def fake_baseline_control_rows(
-        manifest, cache_dir, detector, seed, n_realizations, star_cache, split=SplitName.VALIDATION
+        manifest,
+        cache_dir,
+        detector,
+        seed,
+        n_realizations,
+        star_cache,
+        split=SplitName.VALIDATION,
+        pool=None,  # P3-1: real callers now pass the stage3 ProcessPoolExecutor (or None)
     ):
         # Realization-protocol control rows for the fake baseline: distinct scores per
         # realization (what the real _baseline_control_rows produces via block scrambling),
@@ -513,7 +520,14 @@ def test_baseline_workers_reaches_the_baseline_benchmark_process_pool(monkeypatc
         return df[df["split"].isin(split_values)].reset_index(drop=True), []
 
     def fake_baseline_control_rows(
-        manifest, cache_dir, detector, seed, n_realizations, star_cache, split=SplitName.VALIDATION
+        manifest,
+        cache_dir,
+        detector,
+        seed,
+        n_realizations,
+        star_cache,
+        split=SplitName.VALIDATION,
+        pool=None,  # P3-1: real callers now pass the stage3 ProcessPoolExecutor (or None)
     ):
         return [
             {

@@ -6,8 +6,9 @@ import os
 import threading
 import time as time_module
 import uuid
+import warnings
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -956,6 +957,75 @@ def _resume_one_candidate(
     )
 
 
+_BLAS_PIN_ENV = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}
+
+
+def _pin_blas_threads() -> None:
+    """`ProcessPoolExecutor` initializer that pins BLAS to one thread per worker, mirroring what
+    sandbox subprocesses already get via `sandbox/_pid_registry.py`'s env block.
+
+    The baseline pool's workers do not inherit that pinning, and while the BLS detector itself is
+    Cython with no BLAS dependency, the same pool also serves the TLS-like control and
+    `evaluation/holdout.py` paths where that has not been audited. One worker per vCPU with each
+    worker free to spin up its own BLAS thread pool is the classic oversubscription footgun, so
+    pin it rather than re-derive the argument later.
+
+    Caveat, recorded so nobody reads more into this than it delivers: under `spawn` the child has
+    usually already imported numpy (to unpickle the submitted callable) by the time an initializer
+    runs, and OpenBLAS reads its thread count at load time -- so this is a best-effort guard that
+    is fully effective only where the import happens after the initializer. It costs nothing and
+    is correct where it applies; it is not a substitute for measuring if oversubscription is ever
+    actually observed."""
+    os.environ.update(_BLAS_PIN_ENV)
+
+
+def _control_rows_for_star(
+    tic_id: str,
+    time_arr,
+    flux_arr,
+    flux_err,
+    seed: int,
+    control_seeds: tuple[int, ...],
+    detector: TransitDetector,
+) -> list[dict]:
+    """One star's worth of `_baseline_control_rows`: loop this star's control realizations and
+    return its rows, in `control_seeds` order.
+
+    Module-level (not a closure) so it stays picklable for `ProcessPoolExecutor`, exactly like
+    `baseline_benchmark._benchmark_one_star`. Star *preparation* deliberately stays in the parent
+    (it is a cheap `_PreparedStarCache` hit by this point, and the cache is in-process only), so
+    all this function receives is prepared arrays plus pure, deterministic work:
+    `scramble_control_flux` and `detector.detect` are both pure functions of their inputs, which
+    is what makes the parallel row list byte-identical to the serial one."""
+    rows: list[dict] = []
+    for control_seed in control_seeds:
+        flux = (
+            flux_arr
+            if control_seed == seed
+            else scramble_control_flux(time_arr, flux_arr, control_seed, tic_id)
+        )
+        result = detector.detect(time_arr, flux, flux_err)
+        top = result.candidates[0] if result.candidates else None
+        rows.append(
+            {
+                "tic_id": tic_id,
+                "seed": control_seed,
+                "case": "control",
+                "injected_rp_rs": None,
+                "true_period_days": None,
+                "recovered_period_days": top.period_days if top else None,
+                "status": None,
+                "top_score": top.score if top else None,
+            }
+        )
+    return rows
+
+
 def _baseline_control_rows(
     manifest: DatasetManifest,
     cache_dir: Path,
@@ -964,6 +1034,7 @@ def _baseline_control_rows(
     n_realizations: int,
     star_cache: _PreparedStarCache,
     split: SplitName = SplitName.VALIDATION,
+    pool: ProcessPoolExecutor | None = None,
 ) -> list[dict]:
     """The BLS baseline's control-case rows under the SAME realization protocol candidates get
     in stage3 (identity first, then block-scrambled variants) -- without this, the baseline's
@@ -976,8 +1047,24 @@ def _baseline_control_rows(
     `split`: defaults to VALIDATION (every existing caller's behavior, unchanged). Passing
     HOLDOUT is how evaluation/holdout.py reaches the preregistered endpoint split -- this
     function itself has no opinion on which split is appropriate, unlike run_funnel, which
-    structurally cannot reach HOLDOUT at all."""
-    rows: list[dict] = []
+    structurally cannot reach HOLDOUT at all.
+
+    `pool`: an already-open `ProcessPoolExecutor` (the one
+    `stage3_rows_for_trusted_detector` already opens for its per-seed benchmark loop) to fan the
+    per-star work out over. This loop is 46 stars x 8 control seeds of pure CPU-bound detection
+    and was fully serial; it is a discrete phase that never overlaps any sandboxed,
+    wall-clock-timeout-bearing evaluation, so unlike the funnel paths, contention here cannot
+    change any outcome. Rows are collected in SUBMISSION order (stars in split order, each star's
+    rows in `control_seeds` order), which is exactly the serial order -- the parallel row list is
+    required to equal the serial one element-for-element, and that equality is the merge criterion
+    (see tests/test_baseline_control_rows_parallel.py).
+
+    `pool is None` is a live, reachable state, not a defensive branch: the pool is only built when
+    `max_workers > 1`, and `run_evolution`'s `baseline_workers` defaults to 1 -- so every caller
+    that does not pass `--workers` (local dev runs included) takes the serial path below."""
+    control_seeds = tuple(control_realization_seeds(seed, n_realizations))
+
+    prepared: list[tuple[str, tuple]] = []
     for entry in manifest.stars_in_split(split):
         try:
             time_arr, flux_arr, flux_err, _params, _noise = star_cache.get_or_prepare(
@@ -985,26 +1072,48 @@ def _baseline_control_rows(
             )
         except Exception:  # noqa: BLE001 -- infra failure, isolate like the funnel does
             continue
-        for control_seed in control_realization_seeds(seed, n_realizations):
-            flux = (
-                flux_arr
-                if control_seed == seed
-                else scramble_control_flux(time_arr, flux_arr, control_seed, entry.tic_id)
+        prepared.append((entry.tic_id, (time_arr, flux_arr, flux_err)))
+
+    if pool is None or len(prepared) <= 1:
+        rows: list[dict] = []
+        for tic_id, (time_arr, flux_arr, flux_err) in prepared:
+            rows.extend(
+                _control_rows_for_star(
+                    tic_id, time_arr, flux_arr, flux_err, seed, control_seeds, detector
+                )
             )
-            result = detector.detect(time_arr, flux, flux_err)
-            top = result.candidates[0] if result.candidates else None
-            rows.append(
-                {
-                    "tic_id": entry.tic_id,
-                    "seed": control_seed,
-                    "case": "control",
-                    "injected_rp_rs": None,
-                    "true_period_days": None,
-                    "recovered_period_days": top.period_days if top else None,
-                    "status": None,
-                    "top_score": top.score if top else None,
-                }
+        return rows
+
+    futures = [
+        pool.submit(
+            _control_rows_for_star,
+            tic_id,
+            time_arr,
+            flux_arr,
+            flux_err,
+            seed,
+            control_seeds,
+            detector,
+        )
+        for tic_id, (time_arr, flux_arr, flux_err) in prepared
+    ]
+    rows = []
+    for (tic_id, _arrays), future in zip(prepared, futures, strict=False):
+        try:
+            rows.extend(future.result())
+        except BrokenExecutor as exc:
+            # A worker process died outright (crash/OOM-kill) rather than raising inside its own
+            # work. Same treatment run_baseline_benchmark gives it at baseline_benchmark.py:138 --
+            # an explicit, named per-star failure that contributes no rows, rather than either
+            # letting it propagate and lose the whole batch or letting the bare `except Exception`
+            # below swallow it and silently shrink the baseline's control sample.
+            warnings.warn(
+                f"baseline control rows: worker process failed for TIC {tic_id}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
             )
+        except Exception:  # noqa: BLE001 -- per-star isolation, same skip semantics as serial
+            continue
     return rows
 
 
@@ -1038,7 +1147,9 @@ def stage3_rows_for_trusted_detector(
         # One pool reused across every stage3 seed, rather than paying ProcessPoolExecutor
         # startup/teardown cost per seed.
         pool = (
-            stack.enter_context(ProcessPoolExecutor(max_workers=max_workers))
+            stack.enter_context(
+                ProcessPoolExecutor(max_workers=max_workers, initializer=_pin_blas_threads)
+            )
             if max_workers > 1
             else None
         )
@@ -1055,16 +1166,24 @@ def stage3_rows_for_trusted_detector(
             seed_val_df = seed_val_df.copy()
             seed_val_df["seed"] = stage3_seed
             val_dfs.append(seed_val_df[seed_val_df["case"] != "control"])
+
+        # Inside the ExitStack, deliberately: this call used to sit in the `return` statement
+        # AFTER the `with` block exited, so `pool` was already shut down and the control loop had
+        # no executor to reuse. Moving it in is what lets _baseline_control_rows fan out over the
+        # pool that already exists, instead of paying a second pool's startup cost or staying
+        # serial. `pool` is still None whenever max_workers <= 1 -- see that function's docstring.
+        control_rows = _baseline_control_rows(
+            manifest,
+            cache_dir,
+            detector,
+            seed,
+            funnel_config.stage3_control_seeds,
+            star_cache,
+            split=split,
+            pool=pool,
+        )
     val_df = pd.concat(val_dfs, ignore_index=True)
-    return val_df.to_dict(orient="records") + _baseline_control_rows(
-        manifest,
-        cache_dir,
-        detector,
-        seed,
-        funnel_config.stage3_control_seeds,
-        star_cache,
-        split=split,
-    )
+    return val_df.to_dict(orient="records") + control_rows
 
 
 def ensure_baseline_rows(
