@@ -2,7 +2,16 @@
   "$schema": "https://railway.com/railway.schema.json",
   "build": {
     "builder": "DOCKERFILE",
-    "dockerfilePath": "Dockerfile.evolve"
+    "dockerfilePath": "Dockerfile.evolve",
+    "watchPatterns": [
+      "Dockerfile.evolve",
+      "railway.evolve.json",
+      "src/**",
+      "scripts/**",
+      "configs/**",
+      "pyproject.toml",
+      "uv.lock"
+    ]
   },
   "deploy": {
     "restartPolicyType": "NEVER"

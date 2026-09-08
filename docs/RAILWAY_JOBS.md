@@ -23,6 +23,35 @@ deploy that can race the container's own exit — see `run_replay_job.sh`'s head
 verify `RUN_MODE` reads back as `noop` after a run, whichever mode you used — a crashed container
 never runs its own cleanup.
 
+## Mandatory: set every variable for a run in ONE `railway variables --set` invocation
+
+**Required operating procedure for both job types.** Every variable an arm/job needs — `RUN_MODE`,
+`STATE_ASSET`, `SELECTION_CONFIG`, `EVOLVE_EXTRA_ARGS`, the `REPLAY_*` set, etc. — must be applied
+in a **single** `railway variables` call:
+
+```
+railway variables \
+  --set RUN_MODE=evolve \
+  --set STATE_ASSET=evolve-state-arm-a.tar.gz \
+  --set EVOLVE_EXTRA_ARGS= \
+  --set ...
+```
+
+not as a sequence of one-variable calls. Two reasons, one of them a correctness issue:
+
+1. **It closes a real race.** Each `railway variables --set` call is its own mutation, and on a
+   service with a deploy trigger each one can start a **new deployment**. A sequence of N calls can
+   therefore boot a container against a **half-configured** variable set — e.g. `RUN_MODE=evolve`
+   applied before `STATE_ASSET` has been switched to the new arm's name, which starts a real,
+   billed arm against the *previous* arm's state asset and silently contaminates it. Batching makes
+   the whole set land as one change, so no container ever observes a partial configuration.
+2. It saves ~1–3 min of round-trips per arm.
+
+Verify before arming: `railway variables` (or the MCP `list_variables`) read back immediately
+before triggering must show the complete intended set, and the arm's own startup log must echo the
+same values. If any variable has to be corrected after the batch, re-apply the **whole** set in one
+call rather than patching the single key.
+
 ## Triggering a `replay` job
 
 1. **Decide the inputs**: which candidate (`REPLAY_CANDIDATE_ID`, from `evolve.db`'s `candidates`
@@ -37,7 +66,9 @@ never runs its own cleanup.
    without spending any real compute.
 3. Set the Railway service variables (`RUN_MODE=replay`, `REPLAY_CANDIDATE_ID`, `REPLAY_RUN_ID`,
    `DATASET_MANIFEST`, `STATE_REPO`, `REPLAY_RESULTS_TAG`, and any optional overrides —
-   `REPLAY_BUDGETS_CONFIG`, `REPLAY_FUNNEL_CONFIG`, `REPLAY_SEED`, `REPLAY_MAX_WALL_SECONDS`).
+   `REPLAY_BUDGETS_CONFIG`, `REPLAY_FUNNEL_CONFIG`, `REPLAY_SEED`, `REPLAY_MAX_WALL_SECONDS`) —
+   **all of them in one `railway variables --set ...` invocation**, per the mandatory procedure
+   above.
 4. Trigger a deploy. Watch `railway logs` for the pre-flight block, then progress.
 5. **Reset `RUN_MODE` back to `noop`** once the run completes (or is confirmed hung/dead) —
    manual, see above.
@@ -59,4 +90,25 @@ repeat remote replays against the same scope become common, that's a real follow
 
 Unchanged from before this doc existed — see `scripts/run_evolve_job.sh`'s own header comments for
 the full variable list (`EVOLVE_GENERATIONS`, `EVOLVE_POPULATION`, `DATASET_MANIFEST`, etc.).
-Same "state cost, get go-ahead, reset `RUN_MODE` after" protocol applies.
+Same "state cost, get go-ahead, reset `RUN_MODE` after" protocol applies, plus the single-batched
+`railway variables --set` rule above — which matters most here, since a half-applied variable set
+on this job type starts a real, billed arm against the wrong `STATE_ASSET`.
+
+## Deploy triggering: no automatic redeploy on push
+
+The `evolve-job` service's GitHub auto-deploy trigger is **disconnected**; deploys are armed
+explicitly (`railway up` / `railway redeploy`, or the dashboard). This is deliberate and must stay
+that way: an unrelated `git push` to `main` once redeployed the service mid-run and killed a live
+gate arm ~1.5h in (`RESEARCH_LOG.md`, Phase 2 Track B arm A). Every real run is manually armed via
+`RUN_MODE` anyway, so nothing is lost operationally.
+
+`railway.evolve.json` additionally declares `build.watchPatterns` covering the paths that actually
+affect this image (`Dockerfile.evolve`, `railway.evolve.json`, `src/**`, `scripts/**`,
+`configs/**`, `pyproject.toml`, `uv.lock`). That is a **second layer of defence, not the primary
+one** — it only narrows *which* pushes redeploy, and every one of those paths is a path this
+repo's own performance work touches. If the auto-deploy trigger is ever reconnected, `watchPatterns`
+alone will not protect a live arm.
+
+Standing rule, separate from both mechanisms: **no code may land on `main` between arm A and arm B
+of the same live gate run** — the clean-arm protocol requires both arms to run off one deploy of
+one commit, or the A/B is comparing two different programs. Hold merges until the gate completes.
