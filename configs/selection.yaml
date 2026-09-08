@@ -35,3 +35,18 @@ novelty_mode: signature_exact
 novelty_grid_pauc_bins: 4
 novelty_grid_easy_recall_bins: 3
 novelty_grid_knn_k: 3
+
+# Phase 2.4 (B4b/B4c), flipped ON 2026-09-08 (Track B close-out; see RESEARCH_LOG.md's
+# 2026-09-08 Track B entry). Unlike B1 (novelty_mode, above), these two don't gate a genuinely
+# open empirical question -- they're bounded-cost fixes for a provable statistical bias
+# (champion_reeval_enabled: the optimizer's-curse upward bias in a promoted champion's own
+# stored score; racing_near_tie_enabled: single-draw fragility specifically in the near-tie
+# band), already code-reviewed and covered by tests/test_champion_reeval.py and
+# tests/test_racing.py's required "seed-set mismatch alone must never manufacture a spurious
+# delta" / near-tie-resolution checks. Cost is bounded and was judged worth it rather than
+# needing a live A/B: one extra stage3 funnel pass per promotion (reeval), up to
+# +racing_max_extra_seed_fraction extra eval seeds only on near-ties (racing).
+champion_reeval_enabled: true
+racing_near_tie_enabled: true
+racing_near_tie_se_multiple: 2.0
+racing_max_extra_seed_fraction: 0.5

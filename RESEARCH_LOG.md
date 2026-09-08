@@ -2256,3 +2256,43 @@ flips Track A's three dials (`direction_assignment_enabled`, `contrarian_every_n
 is kept, now identical in content, as explicit reference. If a future re-gate (different seed, more
 generations) shows a real regression on the two secondaries noted above, that finding should update
 this decision.
+
+## 2026-09-08 — Phase 2 Track B close-out (B4b/B4c shipped by policy, B1 live gate next)
+
+**Scope.** Track B (Phase 2.4/2.5, PR #75) landed code for five levers back on 2026-09-07 (see that
+entry) with every dial off by default. Two are already fully resolved without needing a live gate:
+B2 (`rank_softmax_temperature` replacing the anneal schedule) shipped outright — there is no old
+implementation left to A/B against, and its inertness-of-the-old-schedule finding was analytic, not
+a live measurement. B4a (mid-p tie correction in `paired_bootstrap_delta`) is likewise the sole
+implementation now — provably less conservative than the uncorrected version whenever ties occur
+and identical to it otherwise (see `tests/test_evolution_statistics.py`'s hand-constructed tied
+case), so there's no real "worse" direction to gate against. That leaves three genuinely gated
+dials: B1 (`novelty_mode`), B4b (`champion_reeval_enabled`), B4c (`racing_near_tie_enabled`).
+
+**B4b/B4c: flipped ON by policy decision, not a live A/B.** Both fix a specific, mathematically
+identified bias (B4b: the optimizer's-curse upward bias in a promoted champion's own stored score;
+B4c: single-draw fragility specifically in the promotion near-tie band) rather than answering an
+open empirical question the way Track A's prompt-content dials or B1's novelty rule do — their
+correctness was already established at merge time via code review plus
+`tests/test_champion_reeval.py`'s required "seed-set mismatch alone must never manufacture a
+spurious delta" check and `tests/test_racing.py`'s near-tie-resolution checks. What was actually
+undecided was a cost/policy call, not a science one: B4b costs one extra stage3 funnel pass per
+promotion; B4c costs up to `racing_max_extra_seed_fraction` (0.5, i.e. +50%) extra eval seeds, but
+only on the near-tie band, never on clear-cut decisions. Given this project's standing budget
+posture (cost doesn't gate methodology once a change is correctness-verified), both are flipped ON
+in `configs/selection.yaml`. 685 tests passing.
+
+**B1 (`novelty_mode="grid"`) still needs a live gate — genuinely open question, not shipped yet.**
+`selection_simulation.py::simulate_novelty_admission`'s synthetic replay (logged at merge) found
+grid-mode admission MATERIALLY SPARSER than today's exact-signature rule at this project's real
+scale (11 vs 32 clusters admitted on n=32 synthetic candidates) — the opposite direction from the
+plan's original "too sparse to matter" worry, but the same underlying risk: a fixed, coarse ceiling
+on archive diversity. A synthetic replay can show admission-count behavior but not whether sparser
+admission actually costs anything in real diversity/promotion-quality terms — that requires a live
+run. `configs/selection.phase2_track_b_grid.yaml` (arm B: identical to `configs/selection.yaml`
+except `novelty_mode: grid`) is staged; launching the same clean-arm A/B protocol Track A used
+(`docs/phase1_measurement_gate.md`'s corrected protocol), same params as Track A's re-gate
+(`EVOLVE_SEED=42`, `EVOLVE_GENERATIONS=4`, `EVOLVE_POPULATION=4`, dataset `smoke`,
+`--no-carry-over`), both arms now running with B4b/B4c already on (background, not the variable
+under test) and Track A's prompting dials already on (this project's current `main` default).
+`novelty_mode` stays defaulted to `signature_exact` pending that gate's result — see the next entry.

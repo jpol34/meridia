@@ -96,6 +96,33 @@ options beyond current Sonnet 5, on that basis:
    cheaper — interesting less as a 1:1 model swap and more as a lever to widen
    population/generations at the same budget, if a new provider adapter is worth building.
 
+## Adjacent benchmark: UnsolvedMath (not a model-selection score)
+
+`ulamai/UnsolvedMath` on HuggingFace (released 2026-02-03, CC BY 4.0). Note a size discrepancy
+across sources, not yet resolved: the HF dataset-card auto-summary reports 15,500 rows, but the
+primary source (ulam.ai's own blog/paper) states **1,146 genuinely open problems across 12 math
+domains** — dominated by the Erdős Problems collection (632 items), plus Millennium Prize Problems,
+Hilbert's 23, Smale's Problems, DARPA's 23 Math Challenges, and others. Domain split: Number Theory
+43.4%, Graph Theory 18.7%, Combinatorics 17.0%. Fields per problem: LaTeX statement, background,
+difficulty tier L1-L5 (L5 ~ Millennium-Prize-equivalent), status, proposer, year.
+
+**Not a scoreable benchmark** — problems are unsolved by construction, so there's no ground-truth
+answer key. It's judged on proof-attempt quality (technique selection, argument structure,
+recognizing failed approaches) and partial progress, not pass/fail. Reported highlights (vendor/
+third-party framing, not independently verified here): GPT-5.2 credited with the first AI-generated
+partial result on an open Erdős problem; "Aristotle AI" reportedly surfaced a cross-domain
+additive-combinatorics/ergodic-theory connection.
+
+**Relevance to meridia: low-to-moderate, noted for completeness, not added to the frontier lineup
+above.** Meridia's mutation-generation task is applied numerical/statistical coding with tight
+execution feedback (periodograms, matched filters, bootstrap tests) — closer to SWE-bench/
+LiveCodeBench-style coding competence than pure-math theorem-proving, and this dataset has no code
+component and no automated scoring, so it can't feed the quantitative comparisons the table above
+uses. Its actual relevance is narrower: a qualitative reference for reasoning-under-uncertainty /
+novel-approach-generation capability, conceptually adjacent to what mutation-generation needs
+(proposing untested approaches, not retrieving known solutions) — worth knowing about, not worth
+benchmarking against.
+
 ## Next step (not yet scoped): benchmark testing infrastructure
 
 Once the current roadmap phases (docs/ROADMAP.md) are further along, this project will need real

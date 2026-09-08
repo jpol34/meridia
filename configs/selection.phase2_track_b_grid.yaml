@@ -1,0 +1,21 @@
+# Arm B of Track B's B1 live clean-arm gate (2026-09-08) -- identical to configs/selection.yaml
+# except novelty_mode: grid instead of signature_exact. See archive.py::SelectionConfig.novelty_mode
+# and RESEARCH_LOG.md's 2026-09-08 Track B entries for why this needed its own live gate rather
+# than shipping directly like B2/B4a/B4b/B4c: selection_simulation.py's synthetic replay found grid
+# admission MATERIALLY SPARSER than signature-exact at this project's real scale (11 vs 32 admitted
+# on n=32 synthetic candidates) -- the opposite direction from the plan's original "too sparse"
+# worry, same underlying risk (a fixed, coarse ceiling on archive diversity). A live run is the
+# only way to see whether that translates into a real diversity/promotion-quality regression.
+q: 0.10
+rank_softmax_temperature: 2.0
+archive_capacity: 32
+
+novelty_mode: grid
+novelty_grid_pauc_bins: 4
+novelty_grid_easy_recall_bins: 3
+novelty_grid_knn_k: 3
+
+champion_reeval_enabled: true
+racing_near_tie_enabled: true
+racing_near_tie_se_multiple: 2.0
+racing_max_extra_seed_fraction: 0.5
