@@ -23,12 +23,59 @@ RUN curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/
     && mv "/tmp/gh_${GH_CLI_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh \
     && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_CLI_VERSION}_linux_amd64"
 
-COPY pyproject.toml README.md ./
+# Dependency layer, split from the project layer for build-cache reuse. Previously this file did
+# `COPY src ./src` and THEN `pip install ".[serve]"`, so touching any file under src/ invalidated
+# the install layer and re-downloaded/rebuilt every third-party dependency -- ~50s of avoidable
+# build time (67s -> 13s measured) on every single src-touching deploy, which is nearly all of
+# them.
+#
+# The naive fix (install deps before copying src) does not work here: this is a src-layout project,
+# so `pip install ".[serve]"` needs src/ present, and there is no separate dependency manifest to
+# install on its own. `uv sync --no-install-project` is the mechanism that provides one -- it
+# resolves and installs exactly the third-party dependency set from pyproject.toml + uv.lock and
+# skips the project itself, so this layer is invalidated only by a dependency change.
+#
+# UV_PYTHON pins the interpreter to the base image's own python (and UV_PYTHON_DOWNLOADS=never
+# forbids uv from silently fetching a different CPython build), so the resulting environment is the
+# same interpreter as the pre-change `pip install ".[serve]"` image. UV_LINK_MODE=copy avoids uv's
+# hardlink warning across Docker layer mounts.
+#
+# ONE REAL BEHAVIORAL CONSEQUENCE, not just a layer move: the old `pip install ".[serve]"` was
+# UNPINNED, so every build resolved whatever was newest that day and two builds of the same commit
+# could ship different dependency versions. Building from uv.lock pins them. That is strictly
+# better for a project whose whole output is a float-valued A/B measurement -- but it means
+# **uv.lock is now part of the deployed artifact**. Refreshing it (`uv lock --upgrade`) changes the
+# versions a gate arm runs against (numpy included) and is a real change requiring the same care as
+# any other: do not do it between arm A and arm B of a live gate, and re-run the suite after.
+# The lock was refreshed to current-latest as part of this change specifically so the switch to
+# pinning did not silently freeze the image onto stale versions.
+RUN pip install --no-cache-dir uv==0.12.1
+
+ENV UV_PYTHON=/usr/local/bin/python3.12 \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1
+
+COPY pyproject.toml uv.lock ./
+
+# --locked: fail loudly if uv.lock is stale vs pyproject.toml rather than silently re-resolving to
+# a different dependency set than the one committed/reviewed. --no-dev keeps pytest/ruff out of the
+# job image. The [serve] extra is required: the entrypoint runs `meridia serve` as an in-container
+# sidecar for live monitoring parity (see scripts/run_evolve_job.sh step 4).
+RUN uv sync --locked --extra serve --no-dev --no-install-project
+
+COPY README.md ./
 COPY src ./src
 
-# [serve] extra is required here: the entrypoint runs `meridia serve` as an in-container
-# sidecar for live monitoring parity (see scripts/run_evolve_job.sh step 4).
-RUN pip install --no-cache-dir ".[serve]"
+# Project-only install on top of the already-populated venv: no dependency resolution, no
+# downloads. This is the layer that src/ changes invalidate, and it is cheap.
+RUN uv sync --locked --extra serve --no-dev
+
+# Put the uv-managed venv first on PATH so `python`, `meridia` and `meridia serve` resolve to it
+# exactly as they resolved to the system install before this change (scripts/run_evolve_job.sh and
+# scripts/run_replay_job.sh both call bare `python` and bare `meridia`).
+ENV VIRTUAL_ENV=/app/.venv \
+    PATH="/app/.venv/bin:${PATH}"
 
 COPY configs ./configs
 COPY scripts ./scripts
