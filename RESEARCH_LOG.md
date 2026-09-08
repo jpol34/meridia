@@ -2296,3 +2296,70 @@ except `novelty_mode: grid`) is staged; launching the same clean-arm A/B protoco
 `--no-carry-over`), both arms now running with B4b/B4c already on (background, not the variable
 under test) and Track A's prompting dials already on (this project's current `main` default).
 `novelty_mode` stays defaulted to `signature_exact` pending that gate's result — see the next entry.
+
+## 2026-09-08 — Phase 2 Track B B1 live gate: NO-GO (grid novelty regresses the primary metric)
+
+**Scope.** Live clean-arm A/B for `SelectionConfig.novelty_mode`: arm A (`configs/selection.yaml`,
+`signature_exact`, the current default) vs arm B (`configs/selection.phase2_track_b_grid.yaml`,
+`grid`). Same protocol as every prior gate: `EVOLVE_SEED=42`, `EVOLVE_GENERATIONS=4`,
+`EVOLVE_POPULATION=4`, dataset `smoke`, `--no-carry-over`, fresh never-before-used `STATE_ASSET`
+names (`evolve-state-phase2-trackb-arm-a.tar.gz` / `-arm-b.tar.gz`, seeded from the known-good
+dataset-only seed tarball since a genuinely cold `STATE_ASSET` has no `datasets/smoke.json` for
+prewarm to work from — first attempt at arm A crashed on `FileNotFoundError` before this was
+caught). Both arms ran with B4b/B4c (champion re-eval, racing near-ties) already on and Track A's
+prompting dials already on, matching current `main` defaults — only `novelty_mode` differed.
+
+**Clean run, both arms.** Arm A: champion promoted gen 1 (candidate 9, F 0.096 → 0.436, held
+through gen 4, no further promotions), $4.83, 16 LLM calls. Arm B: champion promoted gen 1 only
+(candidate 1, F 0.096 → 0.371 — later logged as 0.249 in the post-run champion-history summary,
+the two are the same promotion viewed pre/post `champion_reeval_enabled`'s de-biasing re-score on a
+fresh seed), no further promotions through gen 4, $4.26, 16 LLM calls. Both show `"Archive: 1
+cluster(s)"` at generation-1 start and no resumed-champion contamination — validity checks pass.
+
+**`scripts/compare_runs.py` verdict: NO-GO.**
+
+```
+Guardrails:
+  [PASS] mean input cost/call (<=+15% vs A) -- A=$0.04738 B=$0.03742 (-21.0%)
+  [PASS] mean output tokens/call (not worse) -- A=16812.7 B=15133.1
+  [PASS] truncation rate (not worse) -- A=0.0% B=0.0%
+  [PASS] parse-failure rate (not worse) -- A=0.0% B=0.0%
+  [PASS] stage0 rejection rate (not worse) -- A=0.0% B=0.0%
+  [PASS] cache hit rate (not worse than A by more than 5pp) -- A=100.0% B=100.0%
+
+Primary metric (median candidate_metrics.pauc, stage3-passing candidates):
+  A=0.391 B=0.249 delta=-0.142
+
+Secondaries:
+  distinct signatures admitted: A=15 B=15
+  stage3 reach rate: A=0.944 B=0.941
+  mean stage3 pauc: A=0.370 B=0.270
+  intra-generation source distinctness: A=0.900 B=0.950
+  intra-generation signature distinctness: A=1.000 B=1.000
+```
+
+**Every guardrail passed, but the primary metric regressed by -0.142 — not a wash, a real drop.**
+This is the live confirmation of the risk `selection_simulation.py::simulate_novelty_admission`'s
+synthetic replay flagged at merge time: grid-mode admission (coarse `(approach_axis, pauc_bin,
+easy_recall_bin)` cells, 12 cells with no `<approach>` axis since Phase 3 hasn't landed) is
+materially sparser than exact-signature admission at this project's real scale. Live, that sparsity
+translated directly into worse selection: `distinct signatures admitted` reads identical (15 vs 15)
+because that metric counts raw behavioral-signature diversity regardless of which admission rule
+gated entry, but arm B's actual archive-cluster count trailed arm A's throughout the run (5 vs 8 by
+generation 3, per live monitoring) — coarser buckets let more genuinely-different candidates get
+merged into an existing cluster's representative instead of being admitted and available as
+parents, visibly narrowing the effective parent pool grid mode had to work with.
+
+**Verdict: NO-GO, per this project's pre-committed decision rule** ("no guardrail breach AND no
+primary-metric regression"). `novelty_mode` stays at `signature_exact` — no config change needed,
+since that was already the shipped default; this gate closes out Track B's one open empirical
+question. `configs/selection.phase2_track_b_grid.yaml` is kept as an explicit reference for a
+future re-attempt (e.g. once Phase 3's `<approach>` axis lands and gives the grid real
+dimensionality beyond `pauc_bin x easy_recall_bin`), not deleted.
+
+**Phase 2 (2.1-2.5) close-out.** With this result, every genuinely gated Track A/B lever now has a
+resolved decision: Track A's three dials ON (2026-09-08 re-gate), B2/B4a shipped outright (no gate
+needed), B4b/B4c ON by policy (2026-09-08), B1 stays OFF (this entry). The one remaining open item
+from Phase 2's original scope is B3 (isotonic completeness-curve fitness aggregation), still
+deliberately deferred pending its own design pass -- only its prerequisite (per-star noise-floor
+plumbing) has landed.
