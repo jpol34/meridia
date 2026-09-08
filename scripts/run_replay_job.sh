@@ -30,12 +30,21 @@ REPLAY_BUDGETS_CONFIG="${REPLAY_BUDGETS_CONFIG:-configs/budgets.railway_replay.y
 REPLAY_FUNNEL_CONFIG="${REPLAY_FUNNEL_CONFIG:-configs/funnel.yaml}"
 REPLAY_SELECTION_CONFIG="${REPLAY_SELECTION_CONFIG:-configs/selection.yaml}"
 REPLAY_SEED="${REPLAY_SEED:-42}"
+# Process-pool size for the one-time BLS baseline pass (`replay-candidate --workers`), NOT the
+# funnel replay's own concurrency -- that stays under ${REPLAY_BUDGETS_CONFIG}'s
+# max_concurrent_evaluations_per_candidate. The sibling of run_evolve_job.sh's EVOLVE_WORKERS, and
+# passed explicitly for exactly the same reason: `replay-candidate`'s own default is
+# `os.cpu_count()`, which inside a container reports the HOST's core count rather than the plan's
+# vCPU limit, so leaving it implicit sizes the pool for a machine this job does not have. Safe to
+# vary: the baseline pass collects results in submission order and carries no wall-clock timeout,
+# so its output is invariant to worker count. Default matches the 32-vCPU plan.
+REPLAY_WORKERS="${REPLAY_WORKERS:-32}"
 REPLAY_MAX_WALL_SECONDS="${REPLAY_MAX_WALL_SECONDS:-7200}"
 REPLAY_DRY_RUN="${REPLAY_DRY_RUN:-0}"
 STATE_RELEASE_TAG="${STATE_RELEASE_TAG:-evolve-state}"
 STATE_ASSET="${STATE_ASSET:-evolve-state.tar.gz}"
 
-echo "[run_replay_job] starting: candidate_id=${REPLAY_CANDIDATE_ID} run_id=${REPLAY_RUN_ID} manifest=${DATASET_MANIFEST} dry_run=${REPLAY_DRY_RUN}"
+echo "[run_replay_job] starting: candidate_id=${REPLAY_CANDIDATE_ID} run_id=${REPLAY_RUN_ID} manifest=${DATASET_MANIFEST} workers=${REPLAY_WORKERS} dry_run=${REPLAY_DRY_RUN}"
 
 RESULT_ASSET_NAME="replay-${REPLAY_RUN_ID}.json"
 LOG_ASSET_NAME="replay-${REPLAY_RUN_ID}.log"
@@ -166,6 +175,7 @@ timeout "${REPLAY_MAX_WALL_SECONDS}" meridia replay-candidate "${REPLAY_CANDIDAT
     --budgets-config "${REPLAY_BUDGETS_CONFIG}" \
     --selection-config "${REPLAY_SELECTION_CONFIG}" \
     --seed "${REPLAY_SEED}" \
+    --workers "${REPLAY_WORKERS}" \
     --result-json "${RESULT_JSON_PATH}" \
     2>&1 | tee "${LOG_PATH}"
 REPLAY_EXIT_CODE=${PIPESTATUS[0]}

@@ -775,7 +775,11 @@ def replay_candidate(
         os.cpu_count() or 4,
         "--workers",
         help="Per-star process pool size for the baseline pass ONLY -- the funnel replay itself "
-        "is concurrency-controlled by --budgets-config's max_concurrent_evaluations_per_candidate",
+        "is concurrency-controlled by --budgets-config's max_concurrent_evaluations_per_candidate. "
+        "The os.cpu_count() default is only right on a real machine: inside a container it reports "
+        "the HOST's core count, not the plan's vCPU limit, so pass it explicitly there -- "
+        "scripts/run_replay_job.sh does, via REPLAY_WORKERS, exactly as run_evolve_job.sh does "
+        "for evolve via EVOLVE_WORKERS",
     ),
     result_json: Path | None = typer.Option(
         None,
