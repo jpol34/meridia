@@ -26,6 +26,17 @@ EVOLVE_POPULATION="${EVOLVE_POPULATION:-8}"
 EVOLVE_MODEL="${EVOLVE_MODEL:-claude-sonnet-5}"
 EVOLVE_SEED="${EVOLVE_SEED:-42}"
 EVOLVE_FRESH_START="${EVOLVE_FRESH_START:-0}"
+# Process-pool size for the one-time BLS baseline pass (`evolve --workers`), NOT the funnel's own
+# concurrency -- that stays under ${BUDGETS_CONFIG}'s max_concurrent_candidates /
+# max_concurrent_evaluations_per_candidate and is untouched here. This is passed explicitly
+# because `evolve`'s own default is `os.cpu_count()`, and inside a container that reports the
+# HOST's core count rather than the plan's vCPU limit -- so leaving it implicit means the baseline
+# pass sizes its pool for a machine this job does not actually have. Safe to vary: the baseline
+# pass collects results in submission order and carries no wall-clock timeout, so its output is
+# invariant to worker count (see baseline_benchmark.run_baseline_benchmark and
+# loop._baseline_control_rows). Default matches the 32-vCPU plan; the startup "CPU inventory" log
+# line prints os.cpu_count() alongside this value so a mismatch is visible in the deploy log.
+EVOLVE_WORKERS="${EVOLVE_WORKERS:-32}"
 EVOLVE_EXTRA_ARGS="${EVOLVE_EXTRA_ARGS:-}"
 STATE_REPO="${STATE_REPO:?STATE_REPO env var is required (owner/repo)}"
 STATE_RELEASE_TAG="${STATE_RELEASE_TAG:-evolve-state}"
@@ -34,7 +45,7 @@ SNAPSHOT_INTERVAL_SECONDS="${SNAPSHOT_INTERVAL_SECONDS:-600}"
 SERVE_PORT="${SERVE_PORT:-8000}"
 RUN_MODE="${RUN_MODE:-noop}"
 
-echo "[run_evolve_job] starting: generations=${EVOLVE_GENERATIONS} population=${EVOLVE_POPULATION} model=${EVOLVE_MODEL} run_mode=${RUN_MODE}"
+echo "[run_evolve_job] starting: generations=${EVOLVE_GENERATIONS} population=${EVOLVE_POPULATION} model=${EVOLVE_MODEL} workers=${EVOLVE_WORKERS} run_mode=${RUN_MODE}"
 
 # --- 0. Run gate: a deployment only runs evolve (or a replay) when explicitly armed -------------
 # Every deployment of this job service runs this entrypoint, so without this gate, deploying a
@@ -150,6 +161,7 @@ meridia evolve \
     --pricing-config "${PRICING_CONFIG}" \
     --selection-config "${SELECTION_CONFIG}" \
     --seed "${EVOLVE_SEED}" \
+    --workers "${EVOLVE_WORKERS}" \
     ${FRESH_START_FLAG} \
     ${EVOLVE_EXTRA_ARGS} &
 EVOLVE_PID=$!

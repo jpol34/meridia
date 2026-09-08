@@ -94,6 +94,20 @@ Same "state cost, get go-ahead, reset `RUN_MODE` after" protocol applies, plus t
 `railway variables --set` rule above — which matters most here, since a half-applied variable set
 on this job type starts a real, billed arm against the wrong `STATE_ASSET`.
 
+### `EVOLVE_WORKERS` (default 32)
+
+`run_evolve_job.sh` passes `--workers "${EVOLVE_WORKERS}"` to `meridia evolve` explicitly rather
+than letting the flag fall back to its own `os.cpu_count()` default. Inside a container that call
+reports the **host's** core count, not the plan's vCPU limit, so leaving it implicit lets the
+baseline pass size its process pool for a machine the job does not have. This dial controls the
+one-time BLS baseline pass **only** — candidate funnel concurrency is separate and stays under
+`${BUDGETS_CONFIG}`'s `max_concurrent_candidates` / `max_concurrent_evaluations_per_candidate`.
+
+Varying it is output-safe: the baseline pass collects results in submission order and has no
+wall-clock timeout, so its rows are invariant to worker count. The startup `CPU inventory:` log
+line prints `os.cpu_count()` next to the value in use, so a host/plan mismatch is visible in the
+deploy log rather than inferred.
+
 ## Deploy triggering: no automatic redeploy on push
 
 The `evolve-job` service's GitHub auto-deploy trigger is **disconnected**; deploys are armed
