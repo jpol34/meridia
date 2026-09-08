@@ -1,0 +1,30 @@
+# Phase 2 Track A ("arm B" for the live clean-arm gate, docs/phase1_measurement_gate.md's
+# protocol reused for Phase 2) -- identical to configs/prompting.yaml (Phase 1's now-default
+# flags, all on) plus Track A's three new dials (llm/prompt_config.py::PromptingConfig,
+# docs/ROADMAP.md 2.1-2.3), all off by default in configs/prompting.yaml. This file exists ONLY
+# to drive that gate; it is not itself a production default until the gate says GO (see
+# RESEARCH_LOG.md's Phase 1 precedent for the exact go/no-go bar).
+
+# --- Phase 1 dials (unchanged from configs/prompting.yaml, kept identical between arms) ---
+show_pauc_and_tau: true
+concrete_misses_limit: 8
+failure_artifacts_per_parent: 3
+failure_artifact_lookback_generations: 2
+failure_artifact_stderr_tail_chars: 400
+failure_artifact_error_chars: 240
+include_domain_science_block: true
+
+# --- Phase 2 Track A dials (the thing this gate measures) ---
+
+# 2.1: rotate a distinct DIRECTION_POOL instruction across each generation's slots (llm/
+# directions.py::direction_for) instead of every sibling seeing an unaugmented prompt.
+direction_assignment_enabled: true
+# 2.1: every 2nd generation, stack a contrarian paragraph (built from the archive's own recently-
+# accepted hypotheses) onto every slot's rotated direction. At this project's typical 3-4
+# generation run length, "every 2" fires at least once without dominating every generation.
+contrarian_every_n_generations: 2
+# 2.2: subsample the archive digest to ~5 entries per slot (always including best() + the slot's
+# own parent cluster) rather than showing the full sampleable() pool -- meaningful at this
+# project's realistic archive sizes (~9-16 entries at population=3-4/generations=3-4) without
+# collapsing to a near-trivial digest.
+digest_sample_k: 5
