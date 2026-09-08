@@ -4,11 +4,13 @@ import threading
 from concurrent.futures import Future
 from datetime import UTC, datetime
 
+import numpy as np
 import pytest
 
 from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from meridia.data.splits import SplitName, SplitRatios
 from meridia.detectors.base import Candidate, DetectionResult
+from meridia.evaluation.benchmark import DEFAULT_CASES
 from meridia.evolution import funnel as fn_module
 from meridia.evolution.funnel import FunnelConfig, _PreparedStarCache, run_funnel
 from meridia.injection.inject import InjectionParams
@@ -657,9 +659,11 @@ def test_star_cache_reused_across_stage1_and_stage2_within_one_candidate(
     )
 
     # d1 and d2 are in both stage1 (first 2 dev stars) and stage2 (all 3 dev stars) -- each
-    # should only be prepared once, not twice. v1/v2 are prepared once per stage3 seed (default
-    # stage3_injection_seeds=2), since the cache key includes seed.
-    assert prep_calls == {"d1": 1, "d2": 1, "d3": 1, "v1": 2, "v2": 2}
+    # should only be prepared once, not twice. v1/v2 were ALSO 2 each until P3-2 (once per stage3
+    # seed, because the cache key included the seed); the seed-independent inner layer is exactly
+    # what drops them to 1, so this counter is the direct measure of that change. On the real
+    # smoke manifest the same factor is 8 seeds x ~46 validation stars.
+    assert prep_calls == {"d1": 1, "d2": 1, "d3": 1, "v1": 1, "v2": 1}
 
 
 def test_star_cache_reused_across_two_candidates_sharing_one_instance(
@@ -695,9 +699,10 @@ def test_star_cache_reused_across_two_candidates_sharing_one_instance(
         star_cache=shared_cache,
     )
 
-    # v1/v2 prepared once per stage3 seed (2, default) on the first run_funnel call; the second
-    # call's identical seed list hits the shared cache entirely, adding nothing.
-    assert prep_calls == {"d1": 1, "d2": 1, "d3": 1, "v1": 2, "v2": 2}
+    # Every star prepared exactly once on the first run_funnel call; the second call hits the
+    # shared cache entirely, adding nothing. (v1/v2 were 2 each before P3-2 split the seed out of
+    # the preparation key -- see the sibling test above.)
+    assert prep_calls == {"d1": 1, "d2": 1, "d3": 1, "v1": 1, "v2": 1}
 
 
 def test_star_cache_get_or_prepare_raises_on_download_timeout(monkeypatch):
@@ -768,7 +773,10 @@ def test_star_cache_same_key_racers_compute_once(monkeypatch, make_synthetic_lig
 
     assert len(results) == 2
     assert calls == ["race-star"]  # exactly one prepare despite two racers
-    assert results[0] is results[1]  # both got the identical cached tuple
+    # Since P3-2 the returned 5-tuple is assembled per call from two cache layers, so it is no
+    # longer the same tuple OBJECT -- but every element must still be the identical cached object,
+    # which is the property that actually matters (one computation, shared result).
+    assert all(a is b for a, b in zip(results[0], results[1], strict=True))
 
 
 def test_star_cache_unrelated_stars_do_not_serialize(monkeypatch, make_synthetic_light_curve):
@@ -842,6 +850,72 @@ def test_star_cache_timeout_leaves_key_retryable_and_others_unblocked(monkeypatc
             cache.get_or_prepare(_star_entry("hung-star"), ".", 1)
     finally:
         hang_release.set()
+
+
+def test_star_cache_shared_arrays_survive_a_full_seed_sweep_bitwise(
+    monkeypatch, make_synthetic_light_curve
+):
+    """P3-2's required aliasing regression test.
+
+    Splitting the cache means every seed of a star now receives the SAME `time`/`flux`/`flux_err`
+    array objects instead of its own copies. That is only safe because every consumer on this path
+    is non-mutating (`inject_transit` returns a new array; `scramble_control_flux` returns a
+    `.copy()` or a fresh `np.concatenate`). Audit findings rot; this test does not.
+
+    Sweep all 8 stage3 seeds through both `get_or_prepare` and `get_or_prepare_case_flux` -- the
+    injected and control paths both -- and assert the cached arrays are bitwise unchanged
+    afterwards. A consumer that ever starts mutating in place fails HERE, rather than by silently
+    corrupting every subsequent seed's inputs in a live gate arm."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+
+    cache = _PreparedStarCache()
+    entry = _star_entry("alias-star")
+    seed = 42
+    control_seeds = tuple(seed + 500_000 * i for i in range(8))
+
+    time_arr, flux_arr, flux_err, _params, _noise = cache.get_or_prepare(entry, ".", seed)
+    time_before = time_arr.copy()
+    flux_before = flux_arr.copy()
+    flux_err_before = flux_err.copy()
+
+    injected_case = next(c for c in DEFAULT_CASES if c.rp_rs is not None)
+    control_case = next(c for c in DEFAULT_CASES if c.rp_rs is None)
+
+    for sd in control_seeds:
+        for case in (injected_case, control_case):
+            cache.get_or_prepare_case_flux(entry, case, sd, seed, ".", control_seeds)
+        # Injection seeds use the stage3 stride, not the control one -- sweep both so the
+        # seed-dependent base_params layer is exercised with more than one key too.
+        cache.get_or_prepare(entry, ".", seed + 1000 * (sd % 8))
+
+    # Same objects still handed out (the point of the shared inner layer)...
+    t_after, f_after, e_after, _p, _n = cache.get_or_prepare(entry, ".", seed)
+    assert t_after is time_arr
+    assert f_after is flux_arr
+    assert e_after is flux_err
+
+    # ...and bitwise untouched by the whole sweep.
+    assert np.array_equal(time_arr, time_before)
+    assert np.array_equal(flux_arr, flux_before)
+    assert np.array_equal(flux_err, flux_err_before)
+
+
+def test_star_cache_base_params_still_vary_per_seed(monkeypatch, make_synthetic_light_curve):
+    """The other half of the split: sharing the star layer must NOT accidentally share the
+    seed-dependent part. Two seeds for one star must still get their own `base_params` (this is
+    what makes stage3's realizations distinct), while the arrays stay shared."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+
+    cache = _PreparedStarCache()
+    entry = _star_entry("seeded-star")
+
+    t1, f1, e1, params_1, n1 = cache.get_or_prepare(entry, ".", 1)
+    t2, f2, e2, params_2, n2 = cache.get_or_prepare(entry, ".", 2)
+
+    assert (t1 is t2) and (f1 is f2) and (e1 is e2) and n1 == n2
+    assert params_1.seed == 1
+    assert params_2.seed == 2
+    assert params_1 is not params_2
 
 
 def test_concurrent_evaluations_produce_no_lost_or_duplicated_rows(
