@@ -1243,6 +1243,7 @@ def run_evolution(
     fresh_start: bool = False,
     resume: bool = False,
     no_carry_over: bool = False,
+    baseline_workers: int = 1,
 ) -> EvolutionSummary:
     """Thin wrapper around `_run_evolution_locked`: resolves the `run_id` (a fresh `uuid4()`, or
     -- under `resume=True` -- the most recent UNFINISHED prior run whose (manifest_hash, seed,
@@ -1253,7 +1254,16 @@ def run_evolution(
     Raises `ResumeTargetNotFoundError` if `resume=True` but no unfinished matching run exists
     (never started, or the most recent match already finished normally) -- callers must not
     silently fall through to a fresh run on a scope mismatch. Raises `RunAlreadyInProgressError`
-    if another invocation already holds the target `run_id`'s lock."""
+    if another invocation already holds the target `run_id`'s lock.
+
+    `baseline_workers`: process-pool size for the one-time BLS baseline benchmark
+    (`ensure_baseline_rows`) ONLY -- unrelated to candidate funnel evaluation's own concurrency
+    (`Budgets.max_concurrent_candidates`/`max_concurrent_evaluations_per_candidate`). Defaults to
+    1 (fully serial) to match `ensure_baseline_rows`'s own default and avoid changing behavior for
+    any caller that doesn't pass this explicitly; `cli/main.py`'s `evolve` command passes its own
+    `--workers` (default `os.cpu_count()`) here -- see that flag's docstring for why this
+    parameter exists (found 2026-09-08: this command never exposed a `--workers` flag, so every
+    `evolve` run's baseline pass silently ran fully serial across the whole manifest)."""
     if resume and fresh_start:
         raise ValueError("resume and fresh_start are mutually exclusive")
 
@@ -1353,6 +1363,7 @@ def run_evolution(
             start_generation=start_generation,
             manifest_hash=manifest_hash,
             funnel_config_hash=funnel_config_hash,
+            baseline_workers=baseline_workers,
         )
 
 
@@ -1377,6 +1388,7 @@ def _run_evolution_locked(
     manifest_hash: str,
     funnel_config_hash: str,
     no_carry_over: bool = False,
+    baseline_workers: int = 1,
 ) -> EvolutionSummary:
     """Archive-driven selection (see evolution/archive.py): every stage3-passing candidate joins
     a behavioral-signature-clustered archive seeded with the BLS baseline, each generation's
@@ -1444,6 +1456,7 @@ def _run_evolution_locked(
         star_cache,
         log=_log,
         fresh_start=fresh_start,
+        max_workers=baseline_workers,
     )
 
     # Kept separately from champion state (which gets reassigned on promotion) so every

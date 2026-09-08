@@ -417,6 +417,18 @@ def evolve(
             "by --fresh-start."
         ),
     ),
+    workers: int = typer.Option(
+        os.cpu_count() or 4,
+        "--workers",
+        help="Per-star process pool size for the one-time BLS baseline benchmark pass ONLY -- "
+        "candidate funnel evaluation itself is concurrency-controlled separately by "
+        "--budgets-config's max_concurrent_candidates/max_concurrent_evaluations_per_candidate. "
+        "Found (2026-09-08) that this command never exposed a --workers flag at all, unlike "
+        "benchmark/carry-over -- ensure_baseline_rows silently defaulted to max_workers=1, so "
+        "every `evolve` run's baseline pass ran fully serial across the whole manifest regardless "
+        "of available cores, even though the funnel's own concurrency is carefully tuned "
+        "elsewhere (see configs/budgets.railway.yaml's 1-worker-per-vCPU heuristic).",
+    ),
 ) -> None:
     """Run the autonomous LLM research loop: propose detector variants, sandbox-execute them,
     benchmark through the staged funnel, and select each generation's champion. Never touches
@@ -484,6 +496,7 @@ def evolve(
             fresh_start=fresh_start,
             resume=resume,
             no_carry_over=no_carry_over or fresh_start,
+            baseline_workers=workers,
         )
     except (ResumeTargetNotFoundError, RunAlreadyInProgressError, ResumeConfigMismatchError) as exc:
         store.close()

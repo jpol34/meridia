@@ -494,6 +494,70 @@ def test_on_progress_failure_does_not_abort_the_run(monkeypatch, store):
     assert provider.calls == 3
 
 
+def test_baseline_workers_reaches_the_baseline_benchmark_process_pool(monkeypatch, store):
+    """Regression for a real bug found live on Railway (2026-09-08): `cli/main.py`'s `evolve`
+    command never exposed a `--workers` flag at all, so `ensure_baseline_rows` silently defaulted
+    to `max_workers=1` -- every `evolve` run's one-time BLS baseline pass ran fully serial across
+    the whole manifest regardless of available cores, even on a 32-vCPU Railway box tuned
+    everywhere else for real parallelism. Asserts `run_evolution`'s new `baseline_workers` param
+    actually reaches `run_baseline_benchmark`'s `max_workers` kwarg, not just that it's accepted
+    and silently dropped somewhere in the call chain."""
+    captured_max_workers: list[int | None] = []
+
+    def fake_run_baseline_benchmark(
+        manifest, cache_dir, detector, seed, splits=(SplitName.DEV, SplitName.VALIDATION), **kw
+    ):
+        captured_max_workers.append(kw.get("max_workers"))
+        df = _fake_baseline_combined_df()
+        split_values = {s.value for s in splits}
+        return df[df["split"].isin(split_values)].reset_index(drop=True), []
+
+    def fake_baseline_control_rows(
+        manifest, cache_dir, detector, seed, n_realizations, star_cache, split=SplitName.VALIDATION
+    ):
+        return [
+            {
+                "tic_id": tic,
+                "seed": seed + 500_000 * i,
+                "case": "control",
+                "injected_rp_rs": None,
+                "true_period_days": None,
+                "recovered_period_days": None,
+                "status": None,
+                "top_score": 1.0 + 0.1 * i,
+            }
+            for tic in ("v0", "v1")
+            for i in range(max(1, n_realizations))
+        ]
+
+    monkeypatch.setattr(loop_module, "run_baseline_benchmark", fake_run_baseline_benchmark)
+    monkeypatch.setattr(loop_module, "_baseline_control_rows", fake_baseline_control_rows)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+
+    provider = FakeLLMProvider()
+    budgets = Budgets(
+        max_llm_calls_per_generation=100, max_external_spend_usd=1000.0, max_concurrent_candidates=1
+    )
+    funnel_config = FunnelConfig(min_champion_margin=0.0625)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=provider,
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        baseline_workers=17,
+    )
+
+    assert captured_max_workers, "run_baseline_benchmark was never called"
+    assert all(w == 17 for w in captured_max_workers)
+
+
 class _OneSlotRaisesLLMProvider:
     """Raises on exactly one call (modeling a live incident: an Anthropic API call that exhausted
     the SDK's own max_retries=6 and finally raised anthropic.APITimeoutError), succeeds on every
