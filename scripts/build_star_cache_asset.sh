@@ -35,20 +35,17 @@ STAR_CACHE_SPLITS="${STAR_CACHE_SPLITS:-dev,validation}"
 
 echo "[build_star_cache] building ${STAR_CACHE_RELEASE_TAG}/${STAR_CACHE_ASSET} from ${DATASET_MANIFEST} (splits=${STAR_CACHE_SPLITS})"
 
-: "${GH_TOKEN:?GH_TOKEN env var is required}"
-if ! gh auth status >/dev/null 2>&1; then
-    echo "[build_star_cache] gh auth status failed -- aborting" >&2
-    exit 1
-fi
+# Shared job-script helpers -- see the same comment in build_baseline_seed_asset.sh.
+# shellcheck source=scripts/lib_read_only_assets.sh
+. "$(dirname "$0")/lib_read_only_assets.sh"
+
+require_gh_auth "build_star_cache" || exit 1
 
 # --- 1. Get the dataset manifest (it lives in the state asset's datasets/ dir) ------------------
 # Read-only: this script never uploads to STATE_RELEASE_TAG.
 mkdir -p "${CACHE_DIR}"
 if [ ! -f "${CACHE_DIR}/${DATASET_MANIFEST}" ]; then
-    if gh release download "${STATE_RELEASE_TAG}" -R "${STATE_REPO}" -p "${STATE_ASSET}" -O "/tmp/${STATE_ASSET}" 2>/tmp/gh_download.log; then
-        tar -xzf "/tmp/${STATE_ASSET}" -C "${CACHE_DIR}"
-        rm -f "${CACHE_DIR}/experiments/evolve.db-wal" "${CACHE_DIR}/experiments/evolve.db-shm"
-    else
+    if ! download_and_extract_state "${STATE_RELEASE_TAG}" "${STATE_ASSET}" "${CACHE_DIR}" "build_star_cache"; then
         echo "[build_star_cache] could not obtain the dataset manifest" >&2
         cat /tmp/gh_download.log >&2
         exit 1
@@ -105,10 +102,9 @@ fi
 echo "[build_star_cache] tarball contents check passed (no run state); $(tar -tzf "${TARBALL}" | wc -l) entries"
 
 # --- 6. Publish -----------------------------------------------------------------------------------
-if ! gh release view "${STAR_CACHE_RELEASE_TAG}" -R "${STATE_REPO}" >/dev/null 2>&1; then
-    echo "[build_star_cache] creating release ${STAR_CACHE_RELEASE_TAG} (first use)"
-    gh release create "${STAR_CACHE_RELEASE_TAG}" -R "${STATE_REPO}" --notes "Prebuilt MAST FITS cache assets (scripts/build_star_cache_asset.sh). Read-only: consumed by run_evolve_job.sh, never uploaded to by an arm." || true
-fi
+ensure_release_exists "${STAR_CACHE_RELEASE_TAG}" \
+    "Prebuilt MAST FITS cache assets (scripts/build_star_cache_asset.sh). Read-only: consumed by run_evolve_job.sh, never uploaded to by an arm." \
+    "build_star_cache"
 
 echo "[build_star_cache] uploading ${STAR_CACHE_ASSET} to ${STAR_CACHE_RELEASE_TAG}"
 if ! gh release upload "${STAR_CACHE_RELEASE_TAG}" "${TARBALL}" -R "${STATE_REPO}" --clobber; then

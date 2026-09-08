@@ -14,8 +14,79 @@
 #   appear in a `gh release upload` command in a job script. run_evolve_job.sh's upload_state()
 #   additionally hard-fails if STATE_ASSET and SEED_ASSET ever name the same thing -- see there.
 #
-# Both helpers are no-ops when their asset variable is unset/empty, which is the shipped default:
-# the mechanism is inert until an operator deliberately names an asset.
+# Both asset-slot helpers are no-ops when their asset variable is unset/empty, which is the
+# shipped default: the mechanism is inert until an operator deliberately names an asset.
+#
+# The file also holds the small sequences every job script in this repo needs verbatim (gh auth
+# preflight, state download + extract + WAL/SHM strip, release-ensure-exists). They lived as
+# near-identical copy-paste in four scripts; the WAL/SHM strip in particular is one of those
+# copies -- and a stale WAL replayed against a downloaded DB is real corruption, not a
+# theoretical risk, so "fix it in three places and miss the fourth" is the exact failure this
+# consolidation removes.
+
+# require_gh_auth <log_prefix>
+#
+# GH_TOKEN presence + a live `gh auth status`, checked BEFORE any compute is burned. Every job
+# script does this identically; the only thing that ever differed was the log prefix.
+require_gh_auth() {
+    local prefix="${1:-job}"
+    : "${GH_TOKEN:?GH_TOKEN env var is required}"
+    if ! gh auth status >/dev/null 2>&1; then
+        echo "[${prefix}] gh auth status failed -- aborting before burning any compute" >&2
+        return 1
+    fi
+    return 0
+}
+
+# strip_sqlite_sidecars <dir_containing_experiments>
+#
+# Remove any evolve.db-wal / evolve.db-shm that rode along in a downloaded tarball. A downloaded
+# DB should never carry them (the uploader checkpoints before tarring, and
+# build_baseline_seed_asset.sh refuses to publish a tarball containing one) -- but if that step is
+# ever skipped, replaying a stale WAL against this DB is real corruption. Cheap, unconditional,
+# and now in ONE place. See also pull_evolve_state.ps1's matching precaution on the local side.
+strip_sqlite_sidecars() {
+    local root="$1"
+    rm -f "${root}/experiments/evolve.db-wal" "${root}/experiments/evolve.db-shm"
+}
+
+# download_and_extract_state <tag> <asset> <dest_dir> <log_prefix> [logfile]
+#
+# Download one release asset and extract it into <dest_dir>, stripping SQLite sidecars afterwards.
+# READ-ONLY by construction: this function contains no `gh release upload`, and callers that need
+# the state purely as an input (run_benchmark_job.sh, build_star_cache_asset.sh,
+# build_baseline_seed_asset.sh) can therefore be shown never to write back to STATE_RELEASE_TAG.
+#
+# Returns 0 on success, 1 on download failure, 2 on extract failure -- distinguished because
+# run_evolve_job.sh must tell "no prior state, start cold" apart from "download broke", and reads
+# the log file this writes to make that call.
+download_and_extract_state() {
+    local tag="$1" asset="$2" dest="$3" prefix="${4:-job}" logfile="${5:-/tmp/gh_download.log}"
+    mkdir -p "${dest}"
+    if ! gh release download "${tag}" -R "${STATE_REPO}" -p "${asset}" -O "/tmp/${asset}" 2>"${logfile}"; then
+        return 1
+    fi
+    echo "[${prefix}] downloaded ${tag}/${asset}, extracting into ${dest}"
+    if ! tar -xzf "/tmp/${asset}" -C "${dest}"; then
+        echo "[${prefix}] extract of ${tag}/${asset} FAILED" >&2
+        return 2
+    fi
+    strip_sqlite_sidecars "${dest}"
+    return 0
+}
+
+# ensure_release_exists <tag> <notes> <log_prefix>
+#
+# Create a release tag on first use. `|| true` on the create is deliberate and matches every
+# call site it replaces: two jobs racing the same first upload is a benign lost race, and the
+# upload that follows is the step whose failure actually matters.
+ensure_release_exists() {
+    local tag="$1" notes="$2" prefix="${3:-job}"
+    if ! gh release view "${tag}" -R "${STATE_REPO}" >/dev/null 2>&1; then
+        echo "[${prefix}] creating release ${tag} (first use)"
+        gh release create "${tag}" -R "${STATE_REPO}" --notes "${notes}" || true
+    fi
+}
 
 # download_star_cache_asset -- P2-1.
 #

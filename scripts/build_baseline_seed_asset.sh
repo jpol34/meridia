@@ -44,24 +44,24 @@ if [ "${STATE_RELEASE_TAG}/${STATE_ASSET}" = "${SEED_RELEASE_TAG}/${SEED_ASSET}"
     exit 1
 fi
 
-: "${GH_TOKEN:?GH_TOKEN env var is required}"
-if ! gh auth status >/dev/null 2>&1; then
-    echo "[build_baseline_seed] gh auth status failed -- aborting" >&2
-    exit 1
-fi
+# Shared job-script helpers (require_gh_auth, download_and_extract_state, ensure_release_exists).
+# This script names no read-only ASSET slot of its own -- it is the producer of one -- but the
+# sequences it needs are the same ones every other job script needs, and keeping them in one file
+# is what stops a future fix (corrupt-tarball handling, WAL-cleanup logic) from being applied to
+# three of four copies.
+# shellcheck source=scripts/lib_read_only_assets.sh
+. "$(dirname "$0")/lib_read_only_assets.sh"
+
+require_gh_auth "build_baseline_seed" || exit 1
 
 # --- 1. Download the source run's state, READ-ONLY ----------------------------------------------
-mkdir -p "${CACHE_DIR}"
-if ! gh release download "${STATE_RELEASE_TAG}" -R "${STATE_REPO}" -p "${STATE_ASSET}" -O "/tmp/${STATE_ASSET}" 2>/tmp/gh_download.log; then
-    echo "[build_baseline_seed] could not download the source state asset" >&2
+SRC_DIR="/tmp/seed_source"
+rm -rf "${SRC_DIR}"
+if ! download_and_extract_state "${STATE_RELEASE_TAG}" "${STATE_ASSET}" "${SRC_DIR}" "build_baseline_seed"; then
+    echo "[build_baseline_seed] could not obtain the source state asset" >&2
     cat /tmp/gh_download.log >&2
     exit 1
 fi
-SRC_DIR="/tmp/seed_source"
-rm -rf "${SRC_DIR}"
-mkdir -p "${SRC_DIR}"
-tar -xzf "/tmp/${STATE_ASSET}" -C "${SRC_DIR}"
-rm -f "${SRC_DIR}/experiments/evolve.db-wal" "${SRC_DIR}/experiments/evolve.db-shm"
 
 SRC_DB="${SRC_DIR}/experiments/evolve.db"
 if [ ! -f "${SRC_DB}" ]; then
@@ -111,10 +111,9 @@ if tar -tzf "${TARBALL}" | grep -qE 'evolve\.db-(wal|shm)$'; then
 fi
 
 # --- 6. Publish ------------------------------------------------------------------------------------
-if ! gh release view "${SEED_RELEASE_TAG}" -R "${STATE_REPO}" >/dev/null 2>&1; then
-    echo "[build_baseline_seed] creating release ${SEED_RELEASE_TAG} (first use)"
-    gh release create "${SEED_RELEASE_TAG}" -R "${STATE_REPO}" --notes "READ-ONLY baseline_cache seed assets (scripts/build_baseline_seed_asset.sh). Consumed via SEED_ASSET; never uploaded to by an arm. Do NOT point STATE_ASSET at anything on this tag." || true
-fi
+ensure_release_exists "${SEED_RELEASE_TAG}" \
+    "READ-ONLY baseline_cache seed assets (scripts/build_baseline_seed_asset.sh). Consumed via SEED_ASSET; never uploaded to by an arm. Do NOT point STATE_ASSET at anything on this tag." \
+    "build_baseline_seed"
 
 echo "[build_baseline_seed] uploading ${SEED_ASSET} to ${SEED_RELEASE_TAG}"
 if ! gh release upload "${SEED_RELEASE_TAG}" "${TARBALL}" -R "${STATE_REPO}" --clobber; then

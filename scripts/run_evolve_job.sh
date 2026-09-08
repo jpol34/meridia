@@ -16,7 +16,16 @@
 set -uo pipefail
 
 CACHE_DIR="${CACHE_DIR:-.cache/meridia}"
-DATASET_MANIFEST="${DATASET_MANIFEST:?DATASET_MANIFEST env var is required (path under CACHE_DIR)}"
+# Deliberately NOT `:?` here. This script is the single entrypoint for six RUN_MODEs, and only
+# some of them need a dataset manifest: `build-baseline-seed` works purely from an existing
+# evolve.db and never reads one (its documented procedure in docs/RAILWAY_JOBS.md sets
+# STATE_REPO/SEED_ASSET/SEED_SCOPE_KEY and nothing else), and `noop` -- the shipped default, whose
+# entire job is to prove the image boots -- needs nothing at all. Requiring it up here killed both
+# at line 19 with a misleading error before the RUN_MODE dispatch below was ever reached. The
+# requirement is enforced after dispatch, for the evolve path only; the modes that DO need it
+# (`replay`, `benchmark`, `build-star-cache`) each re-read it from the environment and enforce it
+# themselves, since `exec bash` passes the environment, not this script's shell variables.
+DATASET_MANIFEST="${DATASET_MANIFEST:-}"
 BUDGETS_CONFIG="${BUDGETS_CONFIG:-configs/budgets.railway.yaml}"
 FUNNEL_CONFIG="${FUNNEL_CONFIG:-configs/funnel.yaml}"
 SELECTION_CONFIG="${SELECTION_CONFIG:-configs/selection.yaml}"
@@ -109,13 +118,14 @@ if [ "${RUN_MODE}" != "evolve" ]; then
     exit 0
 fi
 
-# --- 1. Fail fast on missing auth --------------------------------------------------------------
+# --- 1. Fail fast on missing run parameters and auth --------------------------------------------
+# DATASET_MANIFEST is required by THIS mode only -- see its assignment above for why the check
+# lives after the dispatch block rather than with the other defaults.
+: "${DATASET_MANIFEST:?DATASET_MANIFEST env var is required for RUN_MODE=evolve (path under CACHE_DIR)}"
 : "${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY env var is required}"
-: "${GH_TOKEN:?GH_TOKEN env var is required}"
-if ! gh auth status >/dev/null 2>&1; then
-    echo "[run_evolve_job] gh auth status failed -- aborting before burning any compute" >&2
-    exit 1
-fi
+# `|| exit 1` is load-bearing: this script is deliberately NOT `set -e` (see the header), so a
+# helper returning non-zero would otherwise be ignored and the run would proceed unauthenticated.
+require_gh_auth "run_evolve_job" || exit 1
 
 # --- 1b. Refuse to run if the read-only seed slot has been aimed at the read-write state slot ---
 # Checked here, before any download, in addition to the identical guard inside upload_state():
@@ -129,14 +139,15 @@ fi
 # --- 2. Download prior state, if any ------------------------------------------------------------
 mkdir -p "${CACHE_DIR}"
 STATE_FOUND=0
-if gh release download "${STATE_RELEASE_TAG}" -R "${STATE_REPO}" -p "${STATE_ASSET}" -O "/tmp/${STATE_ASSET}" 2>/tmp/gh_download.log; then
-    echo "[run_evolve_job] downloaded prior state (${STATE_RELEASE_TAG}/${STATE_ASSET}), extracting"
-    tar -xzf "/tmp/${STATE_ASSET}" -C "${CACHE_DIR}"
-    # Defensive: a downloaded DB should never carry a stale WAL/SHM (see pull_evolve_state.ps1's
-    # matching precaution) -- if the uploader's checkpoint-before-tar step is ever skipped, a
-    # stale WAL replayed against this DB is real corruption, not a theoretical risk.
-    rm -f "${CACHE_DIR}/experiments/evolve.db-wal" "${CACHE_DIR}/experiments/evolve.db-shm"
+# Download + extract + WAL/SHM strip, shared with the other job scripts (see the lib's own
+# comment on why the strip must not be a per-script copy).
+download_and_extract_state "${STATE_RELEASE_TAG}" "${STATE_ASSET}" "${CACHE_DIR}" "run_evolve_job"
+STATE_DOWNLOAD_STATUS=$?
+if [ "${STATE_DOWNLOAD_STATUS}" = "0" ]; then
     STATE_FOUND=1
+elif [ "${STATE_DOWNLOAD_STATUS}" = "2" ]; then
+    echo "[run_evolve_job] prior state downloaded but could not be extracted -- refusing to start cold against a half-extracted DB" >&2
+    exit 1
 else
     if grep -qi "release not found\|no release found\|404\|no assets match" /tmp/gh_download.log; then
         echo "[run_evolve_job] no prior state release found -- starting cold"
