@@ -2363,3 +2363,58 @@ needed), B4b/B4c ON by policy (2026-09-08), B1 stays OFF (this entry). The one r
 from Phase 2's original scope is B3 (isotonic completeness-curve fitness aggregation), still
 deliberately deferred pending its own design pass -- only its prerequisite (per-star noise-floor
 plumbing) has landed.
+
+## 2026-09-08 — Addendum to the B1 NO-GO: the gate was confounded by B4c's racing veto
+
+**Dug into why arm B stalled after gen 1** (raw signal: `distinct signatures admitted` read
+identical, 15 vs 15, in `compare_runs.py`'s output, yet the archive itself held only 5 entries in
+arm B vs 15 in arm A -- that metric counts something coarser than archive membership and doesn't
+surface this). Pulled both arms' `evolve.db` locally and Railway's raw deploy logs
+(`mcp__railway__get_logs`, arm B deployment `2e69c848`).
+
+**Two separate effects, not one:**
+
+1. **Grid novelty's sparser admission is real and structural**, independent of anything below:
+   arm A ended with 15 distinct archive entries (its own cluster/representative per candidate,
+   consistent with exact-signature matching's known "nearly vacuous" behavior at this scale); arm
+   B ended with 5, because its coarse `(pauc_bin, easy_recall_bin)` grid cells merged most
+   candidates into a handful of surviving buckets -- confirms the `selection_simulation.py` replay
+   warning logged at merge time, now with a real live number attached.
+
+2. **B4c's racing near-tie veto independently blocked a legitimate promotion in arm B, and this is
+   not what B1's gate was supposed to be testing.** Generation 3's candidate 13 (F 0.249 -> 0.307)
+   cleared the Holm significance test AND the pAUC-regression gate cleanly --
+   `promotion_attempts`: `significant=1, pauc_regression_flagged=0, promoted=1` (selected as
+   winner). The raw deploy log then shows:
+   ```
+   candidate 13: racing near-tie -- cap_exhausted_still_tied after 4 extra round(s)
+   candidate 13: still a near-tie after the racing budget cap -- rejecting conservatively, not promoting
+   ```
+   `racing_near_tie_enabled` (B4c) vetoed the already-decided promotion per its own documented
+   "reject conservatively on cap exhaustion" contract, and champion stayed at generation 1's weaker
+   candidate for the rest of the run. Arm A, meanwhile, promoted cleanly twice (gen 1 and gen 2)
+   with no near-tie veto evident in its own DB (its `generations` table's `promoted`/
+   `champion_candidate_id` match `promotion_attempts`' winner exactly at both promotions -- arm A's
+   own deploy logs have since rotated out of Railway's retention window and couldn't be directly
+   checked, but the DB leaves no ambiguity).
+
+**Why this is a confound, not just color.** B4c was flipped ON for *both* arms of this gate by
+policy decision one gate earlier (2026-09-08's B4b/B4c entry), not because it was the variable
+under test, and not after its own live A/B. It happened to intervene asymmetrically in this
+specific run -- arm B produced a genuine near-tie candidate and got vetoed, arm A didn't hit that
+situation. A real share of arm B's stalled pAUC (flat at 0.363 pauc/0.249 F from gen 1 onward,
+never reaching the ~0.377 pauc candidate 13 would have unlocked as champion) is attributable to
+this unrelated feature, not to grid novelty's admission rule.
+
+**Net effect on the verdict.** The NO-GO stands -- grid novelty's sparser archive is independently
+confirmed and real, and B4c's veto, if anything, worked in grid mode's favor by understating how
+much *worse* things could look without any confound (arm B's champion would likely have reached a
+higher pauc without the veto, partially closing the gap, not widening it further against grid).
+But the exact magnitude of the -0.142 pAUC delta should not be trusted as a clean read on
+`novelty_mode` alone. `novelty_mode` stays at `signature_exact` on the strength of the structural
+archive-sparsity finding, which doesn't depend on this confound. A future re-attempt at B1 (e.g.
+once Phase 3's `<approach>` axis gives the grid real dimensionality) should hold
+`racing_near_tie_enabled` fixed at the SAME value it's fixed at here (on) across both arms as
+already done, but with awareness that a near-tie veto landing asymmetrically is a real, if low-
+probability, source of gate noise worth a larger population/more generations to average out, not a
+protocol bug to fix.
