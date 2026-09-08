@@ -18,7 +18,9 @@ the next queued item, with no lock-step batch barrier. This IS the work-stealing
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import queue
 import shutil
 import subprocess
@@ -47,6 +49,57 @@ from meridia.sandbox.runner import SandboxResult
 _DEFAULT_MEMORY_LIMIT_MB = 512.0
 _MONITOR_POLL_SECONDS = 0.1
 _SHUTDOWN_GRACE_SECONDS = 2.0
+
+# --- P4-2: shared .npz materialization (OFF by default) ------------------------------------------
+# Today every item writes its own `.npz` into the candidate's private scratch dir and deletes it
+# after the evaluation. But the file's CONTENT is a pure function of
+# `(tic_id, resolved_sector, case.label, sd)` and is byte-identical across every candidate that
+# evaluates the same triple -- so across a generation of 8 candidates the same arrays are
+# serialized to disk 8 times and thrown away 8 times.
+#
+# Enabling this points every candidate at one shared, run-independent file per key, written once
+# (write-to-temp + os.replace, so a concurrent reader sees whole-or-nothing) and NOT deleted after
+# use. Two things that are genuinely different afterwards, neither of them free:
+#
+#   1. **The isolation boundary widens** from a per-candidate scratch dir to a directory shared by
+#      every candidate in the run. Within the sandbox's existing policy -- worker.py blocks WRITES
+#      and allows READS, deliberately (see its file-access policy comment) -- so a candidate can
+#      read another candidate's input arrays, which are already derived from the same public MAST
+#      data it is being scored on, and cannot write to them. It is still a wider surface than a
+#      private directory, and it is stated here rather than left implicit.
+#   2. **It shortens the measured in-worker `elapsed_seconds`** via a warmer page cache. That is
+#      the same wall-clock mechanism P4-4 is gated on, in the favorable direction -- fewer items
+#      near the timeout, not more. Favorable is not the same as neutral: an item that would have
+#      timed out and now does not still changes recall_by_case -> F(q) -> pauc.
+#
+# Hence OFF by default. Turning it on requires the pre/post check described in
+# docs/RAILWAY_JOBS.md ("Measuring throughput"): `at_or_above_timeout` must not increase, and the
+# observed change must be recorded. The win is also not established -- if Railway's filesystem is
+# already page-cache-backed, deduplicating the writes may buy nearly nothing. Measure, don't
+# assume.
+_SHARED_NPZ_ENV_VAR = "MERIDIA_SHARED_NPZ"
+
+
+# Salts the shared directory's name. Without it, files cached under a key that does not mention
+# the preprocessing/injection versions would silently go stale the moment either version changes
+# -- exactly the hazard that rules out persisting the prepared-star cache to disk without
+# version-aware keys. With it, a version bump lands in a fresh directory and the old one becomes
+# inert garbage (safe to delete; bounded by the number of version bumps, not by the number of
+# runs). Directory size is bounded by the manifest's item universe, since keys repeat across runs.
+def _shared_npz_version_salt() -> str:
+    from meridia.injection.sampling import INJECTION_SCHEME_VERSION
+    from meridia.preprocessing.clean import PREPROCESSING_VERSION
+
+    digest = hashlib.sha256(
+        f"{PREPROCESSING_VERSION}:{INJECTION_SCHEME_VERSION}".encode()
+    ).hexdigest()
+    return digest[:12]
+
+
+def shared_npz_enabled() -> bool:
+    """Read at pool construction, not import, so the dial is togglable in a test without
+    reloading the module."""
+    return os.environ.get(_SHARED_NPZ_ENV_VAR, "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass
@@ -84,11 +137,21 @@ class CandidateWorkerPool:
         n_workers: int,
         memory_limit_mb: float = _DEFAULT_MEMORY_LIMIT_MB,
         tmp_dir_root: Path | None = None,
+        shared_npz_dir: Path | None = None,
     ) -> None:
         self._candidate_source = candidate_source
         self._n_workers = max(1, n_workers)
         self._memory_limit_mb = memory_limit_mb
         self._tmp_dir_root = tmp_dir_root
+        # P4-2, off unless MERIDIA_SHARED_NPZ is set (or a caller passes an explicit directory,
+        # which tests do). See the module-level comment for the two things that change when it is
+        # on, and for the pre/post timeout-count check owed before it is turned on for real.
+        if shared_npz_dir is not None:
+            self._shared_npz_dir: Path | None = Path(shared_npz_dir)
+        elif tmp_dir_root is not None and shared_npz_enabled():
+            self._shared_npz_dir = Path(tmp_dir_root) / f"shared_npz_{_shared_npz_version_salt()}"
+        else:
+            self._shared_npz_dir = None
         self._scratch_dir: Path | None = None
         self._queue: queue.Queue[_PendingItem | None] = queue.Queue()
         self._next_id = 0
@@ -223,12 +286,8 @@ class CandidateWorkerPool:
                     pending.future.set_result(None)
                 continue
 
-            npz_path = self._scratch_dir / f"item_{slot.index}_{uuid.uuid4().hex}.npz"
-            np.savez(
-                npz_path,
-                time=time_arr,
-                flux=case_flux,
-                flux_err=flux_err if flux_err is not None else np.array([]),
+            npz_path, is_shared = self._materialize_npz(
+                slot, pending.item, time_arr, case_flux, flux_err
             )
 
             with slot.lock:
@@ -240,7 +299,8 @@ class CandidateWorkerPool:
             with slot.lock:
                 slot.current = None
                 slot.deadline = None
-            npz_path.unlink(missing_ok=True)
+            if not is_shared:
+                npz_path.unlink(missing_ok=True)
 
             if sandbox_result is None:
                 # Worker died/was killed by the monitor thread; _handle_worker_death already
@@ -249,6 +309,59 @@ class CandidateWorkerPool:
 
             if not pending.future.done():
                 pending.future.set_result((entry, case, sd, case_flux_result, sandbox_result))
+
+    @staticmethod
+    def _shared_npz_key(item: tuple) -> str:
+        """The identity of an input file: `(tic_id, resolved_sector, case.label, sd)`. Notably NOT
+        the candidate -- that is the whole point, the arrays are identical for every candidate
+        evaluating this triple. Hashed rather than string-formatted so a tic_id or case label
+        containing a path separator cannot escape the directory."""
+        entry, case, sd = item
+        raw = f"{entry.tic_id}|{entry.resolved_sector}|{case.label}|{sd}"
+        return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+    def _materialize_npz(
+        self, slot: _WorkerSlot, item: tuple, time_arr, case_flux, flux_err
+    ) -> tuple[Path, bool]:
+        """Write this item's input arrays and return `(path, is_shared)`. `is_shared` tells the
+        caller whether to delete the file afterwards -- a private file is per-evaluation garbage,
+        a shared one is the point.
+
+        The shared path is created write-to-temp-then-`os.replace`, which is a single filesystem
+        metadata operation: a concurrent reader (another candidate's worker, dispatched from
+        another thread of this same process) sees either the complete old file or the complete new
+        one, never a half-written one. `np.savez` writes a zip, so a plain truncate-and-write here
+        would be readable-but-invalid for a real window under 16-32-way concurrency."""
+        payload = {
+            "time": time_arr,
+            "flux": case_flux,
+            "flux_err": flux_err if flux_err is not None else np.array([]),
+        }
+
+        if self._shared_npz_dir is None:
+            npz_path = self._scratch_dir / f"item_{slot.index}_{uuid.uuid4().hex}.npz"
+            np.savez(npz_path, **payload)
+            return npz_path, False
+
+        shared_path = self._shared_npz_dir / f"{self._shared_npz_key(item)}.npz"
+        if shared_path.exists():
+            return shared_path, True
+
+        self._shared_npz_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._shared_npz_dir / f".tmp_{uuid.uuid4().hex}.npz"
+        try:
+            np.savez(tmp_path, **payload)
+            os.replace(tmp_path, shared_path)
+        except OSError:
+            # Fall back to a private file rather than failing the evaluation. A shared-cache
+            # problem (full disk, a permissions surprise, a racing rename on a filesystem that
+            # dislikes it) must degrade to today's behavior, not lose an item -- a lost item
+            # becomes a crashed row that feeds the promotion statistics.
+            tmp_path.unlink(missing_ok=True)
+            npz_path = self._scratch_dir / f"item_{slot.index}_{uuid.uuid4().hex}.npz"
+            np.savez(npz_path, **payload)
+            return npz_path, False
+        return shared_path, True
 
     def _dispatch_to_worker(
         self, slot: _WorkerSlot, pending: _PendingItem, npz_path: Path

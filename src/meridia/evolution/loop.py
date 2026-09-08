@@ -984,6 +984,36 @@ def _pin_blas_threads() -> None:
     os.environ.update(_BLAS_PIN_ENV)
 
 
+_BOOTSTRAP_EXECUTOR_ENV_VAR = "MERIDIA_BOOTSTRAP_EXECUTOR"
+
+
+def _bootstrap_executor(max_workers: int):
+    """The executor the promotion bootstraps fan out over. `thread` (today's behavior) unless
+    MERIDIA_BOOTSTRAP_EXECUTOR=process.
+
+    `paired_bootstrap_delta` is pure Python and GIL-bound, so a ThreadPoolExecutor gives it
+    roughly nothing and processes would give it real parallelism. It is also a deterministic pure
+    function of picklable arguments with its RNG seeded per call, and results are collected in
+    submission order (Holm zips them positionally against the challenger list), so WHICH executor
+    runs it cannot change the outcome -- only how long it takes. That is what makes this a safe
+    dial rather than a behavior change.
+
+    Defaulted to `thread` anyway, because the plan gates the swap on measuring the bootstrap block
+    first and skipping it under ~60s/generation, and that measurement has not been taken. The
+    tradeoff is not obviously one-sided: each challenger's two row lists have to be pickled to a
+    worker, and process startup is not free on a box that is already saturated. Measure the block
+    (P1-1 persists the timings that make this answerable), then flip the variable, then -- if it
+    is a win -- make `process` the default in its own change.
+
+    Equality of the two paths is asserted in tests/test_evolution_statistics.py rather than
+    argued, since "it's a pure function" is exactly the kind of claim that stops being true
+    quietly."""
+    kind = os.environ.get(_BOOTSTRAP_EXECUTOR_ENV_VAR, "thread").strip().lower()
+    if kind == "process":
+        return ProcessPoolExecutor(max_workers=max_workers, initializer=_pin_blas_threads)
+    return ThreadPoolExecutor(max_workers=max_workers)
+
+
 def _control_rows_for_star(
     tic_id: str,
     time_arr,
@@ -2031,8 +2061,8 @@ def _run_evolution_locked(
                 challengers.append((r, scored.fitness, candidate_pauc, pauc_gated))
 
         if challengers:
-            with ThreadPoolExecutor(
-                max_workers=max(1, budgets.max_concurrent_candidates)
+            with _bootstrap_executor(
+                max(1, budgets.max_concurrent_candidates)
             ) as bootstrap_executor:
                 bootstrap_futures = [
                     bootstrap_executor.submit(
