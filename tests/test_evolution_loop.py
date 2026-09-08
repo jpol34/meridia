@@ -4181,3 +4181,65 @@ def test_llm_call_durations_are_persisted_and_cpu_inventory_is_logged(monkeypatc
         assert row["duration_seconds"] >= 0.0
 
     assert any("CPU inventory: os.cpu_count()=" in m for m in messages)
+
+    # Same rationale, one step further: MERIDIA_BOOTSTRAP_EXECUTOR and MERIDIA_SHARED_NPZ are
+    # performance dials read straight from os.environ by library code, so they appear in NO config
+    # file and no config diff. This project runs live A/B gates between two Railway
+    # configurations, and docs/phase1_measurement_gate.md's per-arm variable checklist can only
+    # compare what the arms actually print. Both default off; a stray setting on one arm would
+    # bias that arm's wall clock (MERIDIA_SHARED_NPZ warms the page cache) invisibly.
+    dial_lines = [m for m in messages if m.startswith("Performance dials:")]
+    assert len(dial_lines) == 1
+    assert "MERIDIA_BOOTSTRAP_EXECUTOR=" in dial_lines[0]
+    assert "MERIDIA_SHARED_NPZ=" in dial_lines[0]
+    assert "default" in dial_lines[0], "an unset dial must be reported as defaulted, not blank"
+
+
+def test_bootstrap_executor_is_built_once_per_run_not_once_per_generation(
+    monkeypatch, store, tmp_path
+):
+    """The promotion bootstrap's executor is now opened once for the whole run, matching the
+    stage3/baseline pool's ExitStack in the same module. Per-generation construction paid full
+    ProcessPoolExecutor startup/teardown (fork/spawn, interpreter init, numpy re-import per
+    worker) every generation under MERIDIA_BOOTSTRAP_EXECUTOR=process -- the exact cost that
+    dial's own docstring flags as "not free on a box that is already saturated".
+
+    Lazily built, so a run whose generations produce no challengers spawns nothing at all; and
+    the executor's identity cannot change any result (see _bootstrap_executor's docstring), so
+    this is purely a lifecycle assertion."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+
+    constructions = []
+    real = loop_module._bootstrap_executor
+
+    def _counting(max_workers):
+        constructions.append(max_workers)
+        return real(max_workers)
+
+    monkeypatch.setattr(loop_module, "_bootstrap_executor", _counting)
+
+    run_evolution(
+        generations=3,
+        population=2,
+        manifest=_manifest(),
+        cache_dir=tmp_path,
+        seed=7,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=Budgets(
+            max_llm_calls_per_generation=10,
+            max_external_spend_usd=1000.0,
+            max_concurrent_candidates=1,
+        ),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    # `== 1`, not `<= 1`: this run does produce challengers in every generation, so exactly one
+    # construction is both the correct answer and proof the assertion is not passing vacuously on
+    # a run that never reached the bootstrap at all.
+    assert len(constructions) == 1, (
+        "the bootstrap executor must be built once per run, not once per generation "
+        f"(built {len(constructions)} times across 3 generations)"
+    )
