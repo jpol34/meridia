@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import random
+import time
 
 import anthropic
 
@@ -9,6 +11,28 @@ from meridia.llm.provider import LLMResponse
 
 class MissingAPIKeyError(RuntimeError):
     pass
+
+
+# Call-site retry budget for the STREAMING half of a request. Matches the `max_retries=6` handed
+# to the SDK client below on purpose -- see `_STREAM_RETRYABLE` and `generate`'s docstring for why
+# the SDK's own budget does not cover this phase.
+_STREAM_MAX_RETRIES = 6
+_STREAM_BACKOFF_BASE_SECONDS = 0.5
+_STREAM_BACKOFF_MAX_SECONDS = 30.0
+
+# What counts as a transient mid-stream failure. Deliberately the same categories the SDK itself
+# retries in `request()` -- connection errors, timeouts, 429 and 5xx -- and nothing else: a 400
+# (bad request), a 401 (bad key) or a 404 (bad model) is deterministic, and retrying it six times
+# with backoff would just spend minutes arriving at the same failure. APIStatusError is filtered
+# by status code rather than by class for that reason.
+_STREAM_RETRYABLE = (anthropic.APIConnectionError, anthropic.APITimeoutError)
+
+
+def _is_retryable_stream_error(exc: BaseException) -> bool:
+    if isinstance(exc, _STREAM_RETRYABLE):
+        return True
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and (status == 429 or status >= 500)
 
 
 class AnthropicProvider:
@@ -69,9 +93,62 @@ class AnthropicProvider:
         #
         # A call that still exceeds this raises (retried up to max_retries times) instead of
         # hanging indefinitely. Note that under the streaming call in generate() the read timeout
-        # is refreshed as stream events arrive, rather than being one silent end-to-end budget.
+        # is refreshed as stream events arrive, rather than being one silent end-to-end budget --
+        # and that `max_retries` covers only the connect/headers phase there, with
+        # `_stream_final_message`'s own loop covering the streamed body.
         timeout_seconds = max(180.0, 180.0 * max_output_tokens / 4000.0)
         self._client = anthropic.Anthropic(api_key=api_key, max_retries=6, timeout=timeout_seconds)
+
+    def _stream_final_message(self, system: str, messages: list[dict]):
+        """One `messages.stream(...)` request, retried at THIS call site on a transient failure.
+
+        Why this loop exists on top of the client's `max_retries=6`: the SDK's retry loop lives
+        inside `request()`, which returns as soon as response HEADERS arrive. A blocking
+        `messages.create` consumes the whole body inside that call, so its retries covered the
+        entire request/response cycle. `messages.stream(...).get_final_message()` consumes the SSE
+        body AFTER `request()` has already returned -- so switching to streaming silently narrowed
+        the SDK's coverage to the connect/headers phase only, and a connection reset partway
+        through a long generation now raises straight out of `get_final_message()` with nothing
+        retrying it. At the production `llm_max_output_tokens: 30000` the streamed body is the
+        overwhelming majority of the call's ~1350s wall clock, i.e. almost all of the exposure.
+        The cost of not retrying is a whole candidate slot lost to what used to be an
+        automatically-handled blip.
+
+        This restores retry coverage for that phase rather than reproducing the SDK's machinery:
+        the whole `with stream(...) as s: s.get_final_message()` block is re-attempted from
+        scratch (a partially-consumed SSE stream is not resumable -- there is no
+        continue-from-offset in the Messages API), so a retry is a fresh, fully-billed request.
+        That is the same tradeoff `max_retries=6` already accepted for the connect phase.
+
+        Only transient categories retry (`_is_retryable_stream_error`); anything deterministic
+        propagates on the first attempt. Backoff is exponential with jitter, matching the SDK's
+        convention, and the final attempt's exception is re-raised unchanged so the caller's
+        existing `[llm] ... FAILED after Ns` logging keeps reporting the real cause."""
+        last_exc: BaseException | None = None
+        for attempt in range(_STREAM_MAX_RETRIES + 1):
+            try:
+                with self._client.messages.stream(
+                    model=self.model,
+                    max_tokens=self.max_output_tokens,
+                    system=[
+                        {
+                            "type": "text",
+                            "text": system,
+                            "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                        }
+                    ],
+                    messages=messages,
+                ) as stream:
+                    return stream.get_final_message()
+            except Exception as exc:
+                if attempt >= _STREAM_MAX_RETRIES or not _is_retryable_stream_error(exc):
+                    raise
+                last_exc = exc
+                delay = min(
+                    _STREAM_BACKOFF_MAX_SECONDS, _STREAM_BACKOFF_BASE_SECONDS * (2**attempt)
+                )
+                time.sleep(delay * (0.5 + random.random() / 2.0))
+        raise last_exc  # pragma: no cover - unreachable; the loop either returns or raises
 
     def generate(self, system: str, messages: list[dict]) -> LLMResponse:
         """Deliberately omits `temperature`: the Messages API defaults it to 1.0 (its maximum)
@@ -95,7 +172,9 @@ class AnthropicProvider:
         1280.5s` class of failure, which costs a whole generation slot and, because the generation
         barrier waits on every future, stalls the run. Streaming refreshes the read timeout as
         events arrive, so the timeout goes back to meaning "nothing is coming back" instead of
-        "this took a while".
+        "this took a while". The one thing streaming COSTS is retry coverage of the body, which
+        the SDK's `max_retries` no longer reaches once `request()` has returned its headers --
+        `_stream_final_message` restores that, and its docstring is where the reasoning lives.
 
         Output distribution is unaffected: sampling is unchanged (temperature is still unset, i.e.
         1.0) and `get_final_message()` returns the same accumulated `Message` shape the blocking
@@ -106,19 +185,7 @@ class AnthropicProvider:
         vacuously rather than fail loudly. See
         `tests/test_anthropic_provider.py::test_live_streaming_usage_fields_are_populated`, an
         opt-in live check (skipped without an API key) to re-run whenever the SDK is bumped."""
-        with self._client.messages.stream(
-            model=self.model,
-            max_tokens=self.max_output_tokens,
-            system=[
-                {
-                    "type": "text",
-                    "text": system,
-                    "cache_control": {"type": "ephemeral", "ttl": "1h"},
-                }
-            ],
-            messages=messages,
-        ) as stream:
-            response = stream.get_final_message()
+        response = self._stream_final_message(system, messages)
         text = "".join(block.text for block in response.content if block.type == "text")
         # Defensive getattr chain: `cache_creation` (the 1h/5m breakdown) is Optional on the SDK's
         # Usage type and may be absent entirely on an older/mocked response.

@@ -3,9 +3,15 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+import anthropic
 import pytest
 
-from meridia.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
+from meridia.llm.anthropic_provider import (
+    _STREAM_MAX_RETRIES,
+    AnthropicProvider,
+    MissingAPIKeyError,
+    _is_retryable_stream_error,
+)
 
 
 @dataclass
@@ -335,3 +341,123 @@ def test_live_streaming_usage_fields_are_populated():
         "compare_runs.py's cache_hit_rate guardrail would pass vacuously in this state"
     )
     assert first.cache_creation_input_tokens > 0
+
+
+# --- Mid-stream failure handling ----------------------------------------------------------------
+#
+# Switching from the blocking `messages.create` to `messages.stream(...).get_final_message()`
+# narrowed the SDK's `max_retries=6` to the connect/headers phase: its retry loop lives inside
+# `request()`, which returns once headers arrive, and the SSE body is consumed afterwards. At the
+# production `llm_max_output_tokens: 30000` (~1350s derived timeout) the body is nearly all of the
+# call's wall clock, so a connection reset partway through -- previously a transparently retried
+# blip -- would raise straight out and cost a whole candidate slot. `_stream_final_message`
+# restores retry coverage for that phase; these tests pin the behavior.
+
+
+class _FailingStream(_FakeStream):
+    """A stream that raises from `get_final_message()` -- i.e. AFTER the request succeeded and the
+    context manager was entered, which is exactly where the SDK's own retries no longer reach."""
+
+    def __init__(self, message, exc):
+        super().__init__(message)
+        self._exc = exc
+
+    def get_final_message(self):
+        raise self._exc
+
+
+def _install_stream_sequence(provider, outcomes, monkeypatch):
+    """`outcomes` is a list of exceptions (raise mid-stream) and/or None (succeed). Also stubs out
+    the backoff sleep so the retry schedule costs no test wall clock."""
+    monkeypatch.setattr("meridia.llm.anthropic_provider.time.sleep", lambda _s: None)
+    resource = provider._client.messages
+    remaining = list(outcomes)
+
+    def _stream(**kwargs):
+        resource.calls.append(kwargs)
+        outcome = remaining.pop(0)
+        stream = (
+            _FakeStream(_default_message())
+            if outcome is None
+            else _FailingStream(_default_message(), outcome)
+        )
+        resource.streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(resource, "stream", _stream)
+
+
+def test_mid_stream_connection_error_is_retried_not_propagated(monkeypatch):
+    provider = _make_provider(monkeypatch)
+    _install_stream_sequence(
+        provider,
+        [anthropic.APIConnectionError(request=None), None],
+        monkeypatch,
+    )
+
+    result = provider.generate("sys", [{"role": "user", "content": "hi"}])
+
+    assert result.text == "ok"
+    assert len(provider._client.messages.calls) == 2, "the failed attempt was not retried"
+    # Each attempt is a fresh request -- a partly-consumed SSE stream is not resumable, so a retry
+    # re-sends the identical semantic payload rather than continuing from an offset.
+    assert provider._client.messages.calls[0] == provider._client.messages.calls[1]
+
+
+def test_mid_stream_failure_gives_up_after_the_retry_budget(monkeypatch):
+    """The budget is finite and the LAST attempt's exception is re-raised unchanged, so the
+    caller's existing `[llm] ... FAILED after Ns` logging still reports the real cause."""
+    provider = _make_provider(monkeypatch)
+    _install_stream_sequence(
+        provider, [anthropic.APIConnectionError(request=None)] * 20, monkeypatch
+    )
+
+    with pytest.raises(anthropic.APIConnectionError):
+        provider.generate("sys", [{"role": "user", "content": "hi"}])
+
+    assert len(provider._client.messages.calls) == _STREAM_MAX_RETRIES + 1
+
+
+def test_a_deterministic_mid_stream_error_is_not_retried(monkeypatch):
+    """Retrying a 400/401/404 six times with backoff would spend minutes arriving at the identical
+    failure. Only the categories the SDK itself retries (connection, timeout, 429, 5xx) qualify."""
+    provider = _make_provider(monkeypatch)
+
+    class _BadRequest(Exception):
+        status_code = 400
+
+    _install_stream_sequence(provider, [_BadRequest("bad model")], monkeypatch)
+
+    with pytest.raises(_BadRequest):
+        provider.generate("sys", [{"role": "user", "content": "hi"}])
+
+    assert len(provider._client.messages.calls) == 1
+
+
+def test_retryable_status_codes_cover_429_and_5xx(monkeypatch):
+    provider = _make_provider(monkeypatch)
+
+    class _Status(Exception):
+        def __init__(self, code):
+            super().__init__(str(code))
+            self.status_code = code
+
+    assert _is_retryable_stream_error(_Status(429))
+    assert _is_retryable_stream_error(_Status(503))
+    assert not _is_retryable_stream_error(_Status(401))
+    assert not _is_retryable_stream_error(_Status(404))
+    assert _is_retryable_stream_error(anthropic.APITimeoutError(request=None))
+    del provider
+
+
+def test_the_stream_context_manager_is_still_exited_on_a_mid_stream_failure(monkeypatch):
+    """A retry must not leak the failed attempt's connection: `get_final_message()` raises inside
+    the `with`, so `__exit__` has to run for that attempt too."""
+    provider = _make_provider(monkeypatch)
+    _install_stream_sequence(
+        provider, [anthropic.APIConnectionError(request=None), None], monkeypatch
+    )
+
+    provider.generate("sys", [{"role": "user", "content": "hi"}])
+
+    assert [s.exited for s in provider._client.messages.streams] == [True, True]
