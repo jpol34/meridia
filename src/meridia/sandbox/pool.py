@@ -286,9 +286,22 @@ class CandidateWorkerPool:
                     pending.future.set_result(None)
                 continue
 
-            npz_path, is_shared = self._materialize_npz(
-                slot, pending.item, time_arr, case_flux, flux_err
-            )
+            try:
+                npz_path, is_shared = self._materialize_npz(
+                    slot, pending.item, time_arr, case_flux, flux_err
+                )
+            except Exception:  # noqa: BLE001 -- infra failure, skip this item (matches above)
+                # This runs in a dispatcher thread with no enclosing try/except at its call site,
+                # and `pending.future` is only resolved AFTER materialization succeeds -- so an
+                # uncaught raise here kills the thread and hangs whoever called `future.result()`
+                # on it, forever. Exactly the failure mode the DetectionResult validation guard
+                # further down this file was added to prevent; the same protection belongs here.
+                # _materialize_npz already degrades a shared-cache OSError to a private file, so
+                # reaching this point means the private write failed too (a genuinely broken
+                # scratch dir) or numpy refused the payload outright.
+                if not pending.future.done():
+                    pending.future.set_result(None)
+                continue
 
             with slot.lock:
                 slot.current = pending
@@ -352,11 +365,15 @@ class CandidateWorkerPool:
         try:
             np.savez(tmp_path, **payload)
             os.replace(tmp_path, shared_path)
-        except OSError:
+        except Exception:  # noqa: BLE001 -- ANY shared-path failure degrades to the private path
             # Fall back to a private file rather than failing the evaluation. A shared-cache
             # problem (full disk, a permissions surprise, a racing rename on a filesystem that
             # dislikes it) must degrade to today's behavior, not lose an item -- a lost item
-            # becomes a crashed row that feeds the promotion statistics.
+            # becomes a crashed row that feeds the promotion statistics. Deliberately broader
+            # than OSError: the point of the dial is that turning it ON can only cost time, never
+            # items, so a non-OSError serialization surprise unique to this path (it writes to a
+            # temp name and renames, which the private path does not) must land on the private
+            # write too, not escape into the dispatcher thread.
             tmp_path.unlink(missing_ok=True)
             npz_path = self._scratch_dir / f"item_{slot.index}_{uuid.uuid4().hex}.npz"
             np.savez(npz_path, **payload)

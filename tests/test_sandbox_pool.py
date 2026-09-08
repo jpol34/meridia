@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import time as time_module
+from unittest import mock
 
 import numpy as np
 import psutil
@@ -330,3 +332,58 @@ def test_shared_npz_key_cannot_escape_the_directory(tmp_path):
     key = CandidateWorkerPool._shared_npz_key(_item("../../etc/passwd", "../..", 1))
     assert "/" not in key and "\\" not in key and ".." not in key
     assert len(key) == 32
+
+
+def test_non_oserror_materialization_failure_fails_the_item_instead_of_hanging(
+    tmp_path, monkeypatch
+):
+    """`_materialize_npz` runs in a dispatcher thread with no try/except at its call site, and
+    `pending.future` is only resolved AFTER it returns -- so an uncaught exception there kills the
+    thread and hangs `future.result()` forever. The write path previously caught only OSError, so
+    anything else (a numpy serialization surprise on an unusual payload) escaped. Same failure
+    class the DetectionResult-validation guard already defends against; this pins the same
+    protection for the materialization step.
+
+    The `timeout=` on result() is the assertion: without the fix this call never returns."""
+
+    def _explode(*_args, **_kwargs):
+        raise ValueError("simulated non-OSError savez failure")
+
+    monkeypatch.setattr("meridia.sandbox.pool.np.savez", _explode)
+
+    with CandidateWorkerPool(_VALID_CANDIDATE_SOURCE, n_workers=1, tmp_dir_root=tmp_path) as pool:
+        future = pool.submit(_item("tic1", "weak", 42), _prepare_ok, timeout_seconds=20.0)
+        # None is this pool's established "infra failure, skip this item" resolution -- the same
+        # value a prepare_fn failure produces (see test_pool_prepare_failure_resolves_to_none).
+        assert future.result(timeout=30.0) is None
+
+
+def test_shared_npz_non_oserror_failure_degrades_to_a_private_file(tmp_path):
+    """The shared path must be able to COST time but never items. It writes to a temp name and
+    renames, which the private path does not -- so a failure unique to that sequence has to fall
+    back to a private write rather than escape, and the fallback catch is deliberately broader
+    than OSError for that reason."""
+    shared = tmp_path / "shared"
+    shared.mkdir(parents=True)
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def _flaky_replace(src, dst):
+        calls["n"] += 1
+        raise ValueError("simulated non-OSError rename failure")
+
+    with CandidateWorkerPool(
+        _VALID_CANDIDATE_SOURCE, n_workers=1, tmp_dir_root=tmp_path, shared_npz_dir=shared
+    ) as pool:
+        with mock.patch("meridia.sandbox.pool.os.replace", _flaky_replace):
+            result = pool.submit(
+                _item("tic1", "weak", 42), _prepare_ok, timeout_seconds=20.0
+            ).result(timeout=30.0)
+
+    assert calls["n"] == 1
+    assert result is not None  # the item completed, via the private-file fallback
+    _entry, _case, _sd, _true_period, sandbox_result = result
+    assert sandbox_result.error is None
+    assert sorted(shared.glob("*.npz")) == []  # nothing landed in the shared dir
+    assert not list(shared.glob(".tmp_*"))  # and the temp file was cleaned up
+    assert real_replace is os.replace  # patch was scoped, not global
