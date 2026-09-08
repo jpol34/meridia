@@ -43,6 +43,7 @@ packages = ["src/meridia"]
 testpaths = ["tests"]
 markers = [
     "slow: statistical simulations that take ~10s+; deselect with -m 'not slow'",
+    "live: makes real, billed Anthropic API calls; opt in with MERIDIA_LIVE_LLM_TESTS=1 (an API key alone does NOT opt in) and select with -m live",
 ]
 
 [tool.ruff]

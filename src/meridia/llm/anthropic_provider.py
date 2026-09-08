@@ -37,7 +37,8 @@ class AnthropicProvider:
         # exact APITimeoutError-after-max_retries pattern RESEARCH_LOG's Phase 1 gate also hit) to
         # have been calibrated for this constructor's `max_output_tokens=4000` DEFAULT and never
         # revisited when `configs/budgets.railway.yaml` bumped the production value to
-        # `llm_max_output_tokens: 20000` -- 5x larger, with no corresponding timeout change. A
+        # `llm_max_output_tokens` (20000 at the time of that incident, 30000 today -- 7.5x the
+        # constructor default), with no corresponding timeout change. A
         # call generating anywhere near that cap plausibly needs more than 180s even without
         # anything actually being wrong (observed successful calls in the same run already ran
         # 1000s+ under the old flat timeout, showing real headroom exists once the response starts
@@ -45,10 +46,30 @@ class AnthropicProvider:
         # arriving, that a too-tight timeout kills prematurely on a large-output config). Scaled
         # linearly from that original 180s-at-4000-tokens calibration point (so a caller still on
         # the small default gets exactly the original 180s -- no behavior change there), floored
-        # at 180s for anything smaller. At the actual production value (20000), this comes out to
-        # 900s (15 min), comfortably above every successful call duration observed in the run that
-        # surfaced this. A call that still exceeds this now raises (retried up to max_retries
-        # times) instead of hanging indefinitely.
+        # at 180s for anything smaller.
+        #
+        # WORKED EXAMPLE, KEPT CURRENT: the production value is `llm_max_output_tokens: 30000`
+        # (configs/budgets.railway.yaml), which derives 180 * 30000/4000 = **1350s (22.5 min)**.
+        # This paragraph previously worked the example through 20000 -> 900s; that number expired
+        # when commit 458486e raised the config 20000 -> 30000. The derivation is
+        # config-dependent by construction, so re-check it against
+        # `configs/budgets.railway.yaml` rather than trusting the number written here whenever
+        # that config moves. (The companion assertions in tests/test_anthropic_provider.py pin the
+        # FORMULA at two points, not the production config value, so they stay green across such a
+        # bump -- which is exactly why this comment, and not a test, is what goes stale.)
+        #
+        # The old claim that 1350s is "comfortably above every successful call duration observed"
+        # is likewise not something this file can vouch for: those observations were made under
+        # the previous 900s derivation and were never re-measured after the bump. Nothing in the
+        # DB recorded call durations at all until `llm_calls.duration_seconds` was added, so the
+        # honest statement is that this timeout is derived, not calibrated. Retuning it toward a
+        # measured p99 is deliberately deferred until that column has real data (see
+        # ~/.claude/plans/meridia-gate-perf.md P4-3) -- abandoning a call that would have succeeded
+        # turns its slot into a no-candidate, so this is a correctness dial, not just a speed one.
+        #
+        # A call that still exceeds this raises (retried up to max_retries times) instead of
+        # hanging indefinitely. Note that under the streaming call in generate() the read timeout
+        # is refreshed as stream events arrive, rather than being one silent end-to-end budget.
         timeout_seconds = max(180.0, 180.0 * max_output_tokens / 4000.0)
         self._client = anthropic.Anthropic(api_key=api_key, max_retries=6, timeout=timeout_seconds)
 
@@ -61,8 +82,31 @@ class AnthropicProvider:
         assignment (llm/directions.py) is the diversity lever instead. Do not reintroduce a
         `temperature` kwarg here without re-deriving why this was rejected -- see
         `tests/test_anthropic_provider.py::test_generate_never_sends_temperature`, a regression
-        guard against exactly that."""
-        response = self._client.messages.create(
+        guard against exactly that.
+
+        Uses `messages.stream(...).get_final_message()` rather than a blocking `messages.create`.
+        This is NOT a byte-identical request -- the SDK adds `"stream": true` to the payload -- but
+        it is a semantically identical one: same model, same max_tokens, same system blocks (same
+        cache_control), same messages, still no temperature. What changes is the failure mode, and
+        that is the point: a blocking create at the production `llm_max_output_tokens: 30000`
+        spends its whole derived per-attempt timeout (1350s) as ONE silent read budget, so a long
+        generation that is progressing normally is indistinguishable from a stalled connection and
+        can be killed after the fact -- the observed `[llm] gen=1 slot=1 attempt=0 FAILED after
+        1280.5s` class of failure, which costs a whole generation slot and, because the generation
+        barrier waits on every future, stalls the run. Streaming refreshes the read timeout as
+        events arrive, so the timeout goes back to meaning "nothing is coming back" instead of
+        "this took a while".
+
+        Output distribution is unaffected: sampling is unchanged (temperature is still unset, i.e.
+        1.0) and `get_final_message()` returns the same accumulated `Message` shape the blocking
+        call returns, including `usage`. That last part is the one thing a mock cannot prove -- the
+        usage fields below are read through defensive `getattr(..., 0) or 0` chains, so if the
+        accumulated usage object ever exposed them differently they would silently read 0 for
+        BOTH arms of a gate, and `compare_runs.py`'s `cache_hit_rate` guardrail would pass
+        vacuously rather than fail loudly. See
+        `tests/test_anthropic_provider.py::test_live_streaming_usage_fields_are_populated`, an
+        opt-in live check (skipped without an API key) to re-run whenever the SDK is bumped."""
+        with self._client.messages.stream(
             model=self.model,
             max_tokens=self.max_output_tokens,
             system=[
@@ -73,7 +117,8 @@ class AnthropicProvider:
                 }
             ],
             messages=messages,
-        )
+        ) as stream:
+            response = stream.get_final_message()
         text = "".join(block.text for block in response.content if block.type == "text")
         # Defensive getattr chain: `cache_creation` (the 1h/5m breakdown) is Optional on the SDK's
         # Usage type and may be absent entirely on an older/mocked response.
