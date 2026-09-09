@@ -19,6 +19,14 @@ from meridia.evaluation.baseline_benchmark import recall_by_case
 from meridia.evaluation.benchmark import DEFAULT_CASES, BenchmarkCase
 from meridia.evaluation.controls import control_realization_seeds, scramble_control_flux
 from meridia.evaluation.recovery import RecoveryStatus, classify_recovery
+from meridia.evolution.property_checks import (
+    PropertyCheckConfig,
+    PropertyViolation,
+    check_constant_score,
+    check_determinism,
+    check_time_shift,
+    format_property_violations,
+)
 from meridia.injection.inject import inject_transit
 from meridia.injection.sampling import (
     _transit_duration_days,
@@ -399,6 +407,13 @@ class CandidateFunnelResult:
     # single failing invocation to attribute output to.
     error_stdout: str | None = None
     error_stderr: str | None = None
+    # Phase 3 (docs/ROADMAP.md item 3.2): kinds of any property-check violations
+    # (`property_checks.py::PropertyViolation.kind`) that rejected this candidate at stage1. None
+    # for every other rejection reason (including a stage1 rejection for a different reason), and
+    # None whenever property checks are disabled/absent -- a strict superset-free field, never
+    # populated alongside `error_stdout`/`error_stderr` (property violations have no single
+    # sandbox invocation's captured output to attribute).
+    property_violations: list[str] | None = None
 
 
 def recall_score_from_recall_by_case(recall_df: pd.DataFrame) -> float:
@@ -828,6 +843,171 @@ def _run_stage(
     return StageOutcome(rows, elapsed_added, False, False, None)
 
 
+def _run_property_probes(
+    pool: CandidateWorkerPool | _InlineSandboxPool,
+    star_cache: _PreparedStarCache,
+    cache_dir: Path,
+    seed: int,
+    stage1_stars: list[DatasetStarEntry],
+    cases: tuple[BenchmarkCase, ...],
+    funnel_config: FunnelConfig,
+    property_config: PropertyCheckConfig,
+    stage1_rows: list[dict],
+    remaining_budget_seconds: float,
+) -> tuple[list[PropertyViolation], float]:
+    """Phase 3 (docs/ROADMAP.md item 3.2). Returns `(violations, elapsed_seconds_added)`. At most
+    TWO extra sandbox calls per candidate (a time-shift probe and a determinism/repeat probe), both
+    submitted to `pool` together and awaited via `Future.result()` -- called only once per
+    candidate (right after stage1), so there is no dispatch-overlap benefit to gain from
+    `as_completed` here the way `_run_stage` needs it across dozens/hundreds of items.
+
+    Deliberately never emits an `EvaluationEvent` and never appends to any row list that becomes
+    part of stage1's persisted results (`stage1_rows` is read-only input here, not mutated) --
+    these two synthetic probe items have no place in `evaluation_events`: a resumed run
+    reconstructs `completed_rows` from that table keyed by `(tic_id, case_label, seed)`, and a
+    persisted probe row would be replayed as phantom completed stage1 work on the next resume
+    attempt. The accepted cost of NOT persisting them: probes re-run on every `--resume` of a
+    candidate that reaches this point, a small permanent per-resume cost, judged worth it to avoid
+    corrupting the stage1 resume-reconstruction contract.
+
+    Probe target is the first entry of `stage1_stars` that actually has an "easy"-case row in
+    `stage1_rows` (NOT unconditionally `stage1_stars[0]` -- if that star's row is missing, e.g. a
+    download/clean-infra skip, falling back to the next star instead of silently giving up avoids
+    disabling both probes for every candidate in the whole run over one bad star). The strongest
+    injected signal ("easy", least ambiguous period) is used specifically so a violation is
+    maximally unlikely to be a false positive from a hard, weak, or coincidentally-poorly-phased
+    case.
+
+    `remaining_budget_seconds` (`max_candidate_runtime_seconds - cumulative_seconds` as of right
+    after stage1): if `<= 0`, the probes are skipped entirely (no sandbox calls submitted) rather
+    than dispatched anyway -- dispatching into an already-exhausted budget would let the overshoot
+    get folded into `cumulative_seconds` and then misattributed to STAGE2's own budget check (which
+    runs next and has no way to know the overshoot actually happened during stage1's property
+    probes). The caller additionally re-checks the budget after this call returns and attributes
+    any overshoot from the probes themselves to stage1 explicitly -- see `_run_funnel_stages`.
+
+    A probe that errors, times out, or resolves `None` (prepare failure or pool cancellation) is
+    SKIPPED, not treated as a violation -- `check_time_shift`'s "shifted is None" violation branch
+    is reserved for a probe that ran the sandbox successfully and the detector legitimately
+    reported nothing, which is a real signal; an infra failure carries none."""
+    violations: list[PropertyViolation] = []
+    elapsed_added = 0.0
+
+    if property_config.constant_score_enabled:
+        constant_violation = check_constant_score(stage1_rows, property_config)
+        if constant_violation is not None:
+            violations.append(constant_violation)
+
+    if not stage1_stars:
+        return violations, elapsed_added
+    easy_case = next((c for c in cases if c.label == "easy"), None)
+    if easy_case is None:
+        return violations, elapsed_added
+    if not property_config.time_shift_enabled and not property_config.determinism_enabled:
+        return violations, elapsed_added
+    if remaining_budget_seconds <= 0:
+        # Budget is already exhausted from stage1 alone -- don't dispatch anything that would
+        # overshoot further and get misattributed to stage2's budget check.
+        return violations, elapsed_added
+
+    target_entry: DatasetStarEntry | None = None
+    baseline_row: dict | None = None
+    for entry in stage1_stars:
+        row = next(
+            (
+                r
+                for r in stage1_rows
+                if r["tic_id"] == entry.tic_id and r["case"] == "easy" and r["seed"] == seed
+            ),
+            None,
+        )
+        if row is not None:
+            target_entry = entry
+            baseline_row = row
+            break
+    if baseline_row is None or target_entry is None:
+        # No stage1 star has an "easy" row at all (e.g. every star hit a crash-tolerant infra skip,
+        # or a resumed stage1 didn't cover this exact seed) -- nothing to compare a probe against.
+        return violations, elapsed_added
+
+    # Synthetic case labels embed the actual shift value / a distinct suffix -- NOT bare constant
+    # strings -- so the shared-.npz cache (sandbox/pool.py's `_shared_npz_key`, keyed on
+    # `(tic_id, resolved_sector, case.label, seed)`, NOT array contents) can never serve a stale
+    # array under a key that survived a config change to `time_shift_days`.
+    shift_case = replace(easy_case, label=f"easy__propshift_{property_config.time_shift_days:g}")
+    repeat_case = replace(easy_case, label="easy__proprepeat")
+
+    def _prepare_shift(item: tuple) -> tuple:
+        entry, _case, sd = item
+        time_arr, case_flux, flux_err, result = star_cache.get_or_prepare_case_flux(
+            entry, easy_case, seed, seed, cache_dir, None
+        )
+        # Reuses the real cached "easy" case flux (cache hit, no re-injection) -- only the time
+        # axis handed to the sandbox is shifted; the underlying array in the star cache is
+        # untouched (a fresh array is returned here, never mutated in place).
+        return time_arr + property_config.time_shift_days, case_flux, flux_err, result
+
+    def _prepare_repeat(item: tuple) -> tuple:
+        entry, _case, sd = item
+        return star_cache.get_or_prepare_case_flux(entry, easy_case, seed, seed, cache_dir, None)
+
+    futures: dict[str, object] = {}
+    if property_config.time_shift_enabled:
+        futures["shift"] = pool.submit(
+            (target_entry, shift_case, seed),
+            _prepare_shift,
+            funnel_config.per_star_timeout_seconds,
+        )
+    if property_config.determinism_enabled:
+        futures["repeat"] = pool.submit(
+            (target_entry, repeat_case, seed),
+            _prepare_repeat,
+            funnel_config.per_star_timeout_seconds,
+        )
+
+    results: dict[str, tuple | None] = {}
+    for key, future in futures.items():
+        result = future.result()
+        results[key] = result
+        if result is not None:
+            _entry, _case, _sd, _case_flux_result, sandbox_result = result
+            if not sandbox_result.killed_by_shutdown:
+                elapsed_added += sandbox_result.elapsed_seconds
+
+    if property_config.time_shift_enabled:
+        shift_result = results.get("shift")
+        if shift_result is not None:
+            _entry, _case, _sd, _case_flux_result, sandbox_result = shift_result
+            if sandbox_result.error is None:
+                candidates = sandbox_result.detection_result.candidates
+                top = candidates[0] if candidates else None
+                shifted_period = top.period_days if top else None
+                time_shift_violation = check_time_shift(
+                    baseline_row.get("recovered_period_days"), shifted_period, property_config
+                )
+                if time_shift_violation is not None:
+                    violations.append(time_shift_violation)
+
+    if property_config.determinism_enabled:
+        repeat_result = results.get("repeat")
+        if repeat_result is not None:
+            _entry, _case, _sd, _case_flux_result, sandbox_result = repeat_result
+            if sandbox_result.error is None:
+                candidates = sandbox_result.detection_result.candidates
+                top = candidates[0] if candidates else None
+                repeat_period = top.period_days if top else None
+                repeat_score = top.score if top else None
+                determinism_violation = check_determinism(
+                    (baseline_row.get("recovered_period_days"), baseline_row.get("top_score")),
+                    (repeat_period, repeat_score),
+                    property_config,
+                )
+                if determinism_violation is not None:
+                    violations.append(determinism_violation)
+
+    return violations, elapsed_added
+
+
 def run_funnel(
     candidate_source: str,
     manifest: DatasetManifest,
@@ -841,6 +1021,7 @@ def run_funnel(
     on_evaluation: Callable[[EvaluationEvent], None] | None = None,
     completed_by_stage: dict[str, dict[tuple[str, str, int], dict]] | None = None,
     pool: CandidateWorkerPool | _InlineSandboxPool | None = None,
+    property_config: PropertyCheckConfig | None = None,
 ) -> CandidateFunnelResult:
     """Stage 0-3 staged funnel. Only ever reads `manifest.stars_in_split(SplitName.DEV)` /
     `(SplitName.VALIDATION)` -- no parameter here accepts or can express SplitName.HOLDOUT, so
@@ -873,7 +1054,15 @@ def run_funnel(
     name, so existing `monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", ...)` tests keep
     working unmodified). Real subprocess-pool concurrency -- the actual performance win this whole
     mechanism exists for -- only happens when a caller explicitly passes a real
-    `CandidateWorkerPool`; `evolution/loop.py` and `scripts/benchmark_eval_throughput.py` both do."""
+    `CandidateWorkerPool`; `evolution/loop.py` and `scripts/benchmark_eval_throughput.py` both do.
+
+    `property_config` (Phase 3, docs/ROADMAP.md item 3.2): property/invariant checks run cheaply
+    right after stage1 -- constant-score rejection, time-shift invariance, determinism (see
+    `property_checks.py` and `_run_property_probes`). Defaults to a fresh, DISABLED
+    `PropertyCheckConfig()` when omitted, making every existing caller/test a byte-for-byte no-op:
+    zero extra sandbox calls, `CandidateFunnelResult.property_violations` stays `None`. Deliberately
+    NOT wired into `evolution/loop.py::run_evolution` or `cli/main.py` by this same change -- that
+    wiring is a follow-up PR (see this PR's description)."""
     violations = validate_candidate_source(candidate_source)
     if violations:
         return CandidateFunnelResult(
@@ -882,6 +1071,9 @@ def run_funnel(
 
     if star_cache is None:
         star_cache = _PreparedStarCache()
+    effective_property_config = (
+        property_config if property_config is not None else PropertyCheckConfig()
+    )
 
     # Dedicated scratch dir for sandbox invocations (2026-08-23), instead of the OS temp root --
     # lets a targeted antivirus path exclusion cover exactly where untrusted LLM-generated
@@ -904,6 +1096,7 @@ def run_funnel(
             star_cache,
             on_evaluation,
             completed_by_stage,
+            effective_property_config,
         )
 
     with _InlineSandboxPool(
@@ -924,6 +1117,7 @@ def run_funnel(
             star_cache,
             on_evaluation,
             completed_by_stage,
+            effective_property_config,
         )
 
 
@@ -939,6 +1133,7 @@ def _run_funnel_stages(
     star_cache: _PreparedStarCache,
     on_evaluation: Callable[[EvaluationEvent], None] | None,
     completed_by_stage: dict[str, dict[tuple[str, str, int], dict]] | None,
+    property_config: PropertyCheckConfig | None = None,
 ) -> CandidateFunnelResult:
     """Stage 1-3 body, extracted from `run_funnel` so both the real-pool and fallback-pool paths
     share it verbatim -- `pool` is always live/entered by the time this runs. Stage0's static
@@ -999,6 +1194,51 @@ def _run_funnel_stages(
             error_stdout=stage1_outcome.crash_stdout,
             error_stderr=stage1_outcome.crash_stderr,
         )
+
+    effective_property_config = (
+        property_config if property_config is not None else PropertyCheckConfig()
+    )
+    if effective_property_config.enabled:
+        property_violations, probe_seconds = _run_property_probes(
+            pool,
+            star_cache,
+            cache_dir,
+            seed,
+            stage1_stars,
+            pre_stage3_cases,
+            funnel_config,
+            effective_property_config,
+            stage1_outcome.rows,
+            max_candidate_runtime_seconds - cumulative_seconds,
+        )
+        cumulative_seconds += probe_seconds
+        stage_runtimes["stage1"] = stage_runtimes["stage1"] + probe_seconds
+        # Attribute an overshoot caused by the probes themselves to stage1 explicitly -- otherwise
+        # stage2's OWN pre-dispatch budget check (fed a now-negative remaining budget) would trip
+        # first and misreport this as a stage2 rejection, even though the overshoot happened here.
+        if cumulative_seconds >= max_candidate_runtime_seconds:
+            return CandidateFunnelResult(
+                "stage1",
+                False,
+                {},
+                None,
+                "candidate runtime budget exceeded",
+                True,
+                [],
+                stage_runtimes=stage_runtimes,
+            )
+        if property_violations:
+            return CandidateFunnelResult(
+                "stage1",
+                False,
+                {},
+                None,
+                format_property_violations(property_violations),
+                False,
+                [],
+                stage_runtimes=stage_runtimes,
+                property_violations=[v.kind for v in property_violations],
+            )
 
     stage2_outcome = _run_stage(
         candidate_source,

@@ -35,6 +35,11 @@ Kind classification is table-driven from the REAL error strings the sandbox actu
   the error text to classify them as `static_validation`.
 - `rejected_at_stage2` with `error is None` is a dev-recall-vs-gate rejection, not an exception --
   classified as `below_stage2_gate`.
+- `evolution/property_checks.py::format_property_violations` -- "property check failed: ..." --
+  matched on the substring "property check failed" (Phase 3 item 3.2: constant-score/time-shift/
+  determinism checks run cheaply at stage1). Prepended FIRST in `_ERROR_KIND_MATCHERS` since it's
+  the most specific string here and, unlike the others, is produced entirely by this codebase (not
+  the sandbox), so there's no ambiguity worth deprioritizing it for.
 """
 
 from __future__ import annotations
@@ -51,6 +56,7 @@ FailureKind = Literal[
     "crash_rate",
     "crash",
     "below_stage2_gate",
+    "property_violation",
 ]
 
 # Statuses that never get a failure artifact: `llm_invalid_output` (never reached the sandbox at
@@ -64,6 +70,7 @@ _EXCLUDED_STATUSES = frozenset({"llm_invalid_output", "skipped_duplicate"})
 # first anyway in case a future error string composes them). See module docstring for the exact
 # source lines each string comes from.
 _ERROR_KIND_MATCHERS: list[tuple[str, FailureKind]] = [
+    ("property check failed", "property_violation"),
     ("exceeded max_crash_fraction", "crash_rate"),
     ("candidate runtime budget exceeded", "runtime_budget"),
     ("sandbox timed out", "timeout"),
@@ -175,6 +182,7 @@ _KIND_LABELS: dict[str, str] = {
     "crash_rate": "CRASH RATE EXCEEDED",
     "crash": "CRASH",
     "below_stage2_gate": "BELOW STAGE2 GATE",
+    "property_violation": "PROPERTY CHECK FAILED",
 }
 
 

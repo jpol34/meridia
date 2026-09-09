@@ -13,6 +13,7 @@ from meridia.detectors.base import Candidate, DetectionResult
 from meridia.evaluation.benchmark import DEFAULT_CASES
 from meridia.evolution import funnel as fn_module
 from meridia.evolution.funnel import FunnelConfig, _PreparedStarCache, run_funnel
+from meridia.evolution.property_checks import PropertyCheckConfig
 from meridia.injection.inject import InjectionParams
 from meridia.preprocessing.clean import CleaningReport
 from meridia.sandbox.runner import SandboxResult
@@ -1611,3 +1612,456 @@ def test_run_funnel_crash_tolerant_stage3_row_carries_marker_and_replay_still_wo
     # Downstream consumers index by name -- must tolerate the extra key without error.
     assert control_scores(result.stage3_raw_rows) is not None
     assert partial_auc(result.stage3_raw_rows, 0.5) is not None
+
+
+# --- Phase 3 (docs/ROADMAP.md item 3.2): property/invariant checks ---------------------------
+
+
+def _fake_sandbox_constant_score(source, time, flux, flux_err, timeout_seconds, **kwargs):
+    candidate = Candidate(
+        period_days=_FIXED_PERIOD,
+        epoch_btjd=0.0,
+        duration_days=0.1,
+        depth_ppm=100.0,
+        score=0.5,
+        rank=1,
+    )
+    result = DetectionResult(
+        detector_name="fake",
+        detector_version="0.1",
+        candidates=[candidate],
+        runtime_seconds=0.0,
+        metadata={},
+    )
+    return SandboxResult(result, None, False, False, 0.01)
+
+
+def _fake_sandbox_period_depends_on_time0(source, time, flux, flux_err, timeout_seconds, **kwargs):
+    candidate = Candidate(
+        period_days=_FIXED_PERIOD + float(time[0]),
+        epoch_btjd=0.0,
+        duration_days=0.1,
+        depth_ppm=100.0,
+        score=0.9,
+        rank=1,
+    )
+    result = DetectionResult(
+        detector_name="fake",
+        detector_version="0.1",
+        candidates=[candidate],
+        runtime_seconds=0.0,
+        metadata={},
+    )
+    return SandboxResult(result, None, False, False, 0.01)
+
+
+def _fake_sandbox_nondeterministic_score(source, time, flux, flux_err, timeout_seconds, **kwargs):
+    import random as _random
+
+    candidate = Candidate(
+        period_days=_FIXED_PERIOD,
+        epoch_btjd=0.0,
+        duration_days=0.1,
+        depth_ppm=100.0,
+        score=_random.random(),
+        rank=1,
+    )
+    result = DetectionResult(
+        detector_name="fake",
+        detector_version="0.1",
+        candidates=[candidate],
+        runtime_seconds=0.0,
+        metadata={},
+    )
+    return SandboxResult(result, None, False, False, 0.01)
+
+
+def _fake_sandbox_well_behaved(source, time, flux, flux_err, timeout_seconds, **kwargs):
+    """Deterministic, time-shift-invariant, and genuinely varying by case (score derives from the
+    injected transit depth via the flux array's minimum, which differs meaningfully across
+    easy/moderate/weak -- unlike `_fake_sandbox_always_correct`'s flat score=1.0, which would
+    itself trip `check_constant_score`)."""
+    depth_signal = float(np.min(flux))
+    score = max(0.05, min(1.0, 1.0 - (1.0 - depth_signal) * 2.0))
+    candidate = Candidate(
+        period_days=_FIXED_PERIOD,
+        epoch_btjd=0.0,
+        duration_days=0.1,
+        depth_ppm=100.0,
+        score=score,
+        rank=1,
+    )
+    result = DetectionResult(
+        detector_name="fake",
+        detector_version="0.1",
+        candidates=[candidate],
+        runtime_seconds=0.0,
+        metadata={},
+    )
+    return SandboxResult(result, None, False, False, 0.01)
+
+
+def test_property_config_none_is_a_byte_identical_noop(monkeypatch, make_synthetic_light_curve):
+    """Default (`property_config` omitted) vs. an explicit `property_config=None`: not just the
+    same sandbox call count, but a bit-for-bit identical `CandidateFunnelResult` (compared via
+    `dataclasses.asdict`) -- proving no field anywhere on the result silently differs, not only the
+    call-count proxy."""
+    import dataclasses
+
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+
+    fake, count = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2),
+        300.0,
+        champion_recall_score=0.5,
+    )
+    assert count["n"] == 43  # same total as test_skip_control_before_stage3_reduces_eval_count...
+
+    fake2, count2 = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake2)
+    result2 = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2),
+        300.0,
+        champion_recall_score=0.5,
+        property_config=None,
+    )
+    assert count2["n"] == 43
+    assert dataclasses.asdict(result) == dataclasses.asdict(result2)
+    assert result.property_violations is None
+
+
+def test_property_check_disabled_config_is_also_a_noop(monkeypatch, make_synthetic_light_curve):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    fake, count = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2),
+        300.0,
+        champion_recall_score=0.5,
+        property_config=PropertyCheckConfig(enabled=False),
+    )
+    assert count["n"] == 43
+
+
+def test_constant_score_rejects_at_stage1_and_stage2_never_invoked(
+    monkeypatch, make_synthetic_light_curve
+):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    fake, count = _counting_sandbox_always_correct()
+
+    def _counting_constant(source, time, flux, flux_err, timeout_seconds, **kwargs):
+        count["n"] += 1
+        return _fake_sandbox_constant_score(source, time, flux, flux_err, timeout_seconds)
+
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _counting_constant)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=3),
+        300.0,
+        champion_recall_score=None,
+        property_config=PropertyCheckConfig(enabled=True),
+    )
+
+    assert result.stage_reached == "stage1"
+    assert result.passed is False
+    assert result.property_violations == ["constant_score"]
+    assert "property check failed" in result.error
+    # stage1 (3 stars x 3 injected cases) + exactly 2 probe calls (shift + repeat); stage2 (which
+    # would add 3 more stars x 3 cases) never runs.
+    assert count["n"] == 9 + 2
+
+
+def test_time_shift_variance_detected_when_period_depends_on_time_offset(
+    monkeypatch, make_synthetic_light_curve
+):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(
+        fn_module, "run_candidate_in_sandbox", _fake_sandbox_period_depends_on_time0
+    )
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=3),
+        300.0,
+        champion_recall_score=None,
+        property_config=PropertyCheckConfig(
+            enabled=True, constant_score_enabled=False, determinism_enabled=False
+        ),
+    )
+
+    assert result.stage_reached == "stage1"
+    assert result.passed is False
+    assert result.property_violations == ["time_shift_variance"]
+
+
+def test_nondeterminism_detected_for_unseeded_random_score(monkeypatch, make_synthetic_light_curve):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_nondeterministic_score)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=3),
+        300.0,
+        champion_recall_score=None,
+        property_config=PropertyCheckConfig(
+            enabled=True, constant_score_enabled=False, time_shift_enabled=False
+        ),
+    )
+
+    assert result.stage_reached == "stage1"
+    assert result.passed is False
+    assert result.property_violations == ["nondeterministic"]
+
+
+def test_well_behaved_candidate_passes_property_checks_unchanged(
+    monkeypatch, make_synthetic_light_curve
+):
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_well_behaved)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=3),
+        300.0,
+        champion_recall_score=0.0,
+        property_config=PropertyCheckConfig(enabled=True),
+    )
+
+    assert result.stage_reached == "stage3"
+    assert result.passed is True
+    assert result.property_violations is None
+
+
+def test_shift_probe_npz_cache_key_differs_from_real_easy_case_key():
+    """The shift probe's synthetic case label must produce a distinct shared-.npz cache key from
+    the real 'easy' case's key (sandbox/pool.py's `_shared_npz_key`, keyed on
+    `(tic_id, resolved_sector, case.label, seed)`, NOT array contents) -- otherwise a future
+    config change to `time_shift_days` could silently serve a stale cached array."""
+    from dataclasses import replace as _dc_replace
+
+    from meridia.data.dataset_manifest import DatasetStarEntry
+    from meridia.sandbox.pool import CandidateWorkerPool
+
+    entry = DatasetStarEntry(
+        tic_id="d1", sector=1, resolved_sector=1, split=SplitName.DEV, status="ok"
+    )
+    easy_case = next(c for c in DEFAULT_CASES if c.label == "easy")
+    cfg = PropertyCheckConfig()
+    shift_case = _dc_replace(easy_case, label=f"easy__propshift_{cfg.time_shift_days:g}")
+    repeat_case = _dc_replace(easy_case, label="easy__proprepeat")
+
+    real_key = CandidateWorkerPool._shared_npz_key((entry, easy_case, 1))
+    shift_key = CandidateWorkerPool._shared_npz_key((entry, shift_case, 1))
+    repeat_key = CandidateWorkerPool._shared_npz_key((entry, repeat_case, 1))
+
+    assert len({real_key, shift_key, repeat_key}) == 3
+
+
+def test_property_probes_emit_no_evaluation_event_or_completed_row(
+    monkeypatch, make_synthetic_light_curve
+):
+    """The two synthetic probe items must never appear in the `on_evaluation` event stream -- a
+    resumed run reconstructs `completed_rows` from persisted `evaluation_events` keyed by
+    `(tic_id, case_label, seed)`, and a persisted probe row would be replayed as phantom stage1
+    work on the next resume attempt."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_well_behaved)
+
+    events = []
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=3),
+        300.0,
+        champion_recall_score=0.0,
+        property_config=PropertyCheckConfig(enabled=True),
+        on_evaluation=events.append,
+    )
+
+    assert events  # sanity: normal stage1/2/3 events were emitted
+    assert not any("__prop" in e.case for e in events)
+
+
+class _RecordingProbePool:
+    """Records every item submitted to it (so a test can assert WHICH star/case a probe actually
+    targeted) and resolves each with a fixed successful sandbox result, without touching a real
+    sandbox/pool.py implementation."""
+
+    def __init__(self):
+        self.submitted_items: list[tuple] = []
+
+    def submit(self, item, prepare_fn, timeout_seconds):
+        self.submitted_items.append(item)
+        entry, case, sd = item
+        _time_arr, _case_flux, _flux_err, case_flux_result = prepare_fn(item)
+        candidate = Candidate(
+            period_days=_FIXED_PERIOD,
+            epoch_btjd=0.0,
+            duration_days=0.1,
+            depth_ppm=100.0,
+            score=0.9,
+            rank=1,
+        )
+        detection = DetectionResult(
+            detector_name="fake",
+            detector_version="0.1",
+            candidates=[candidate],
+            runtime_seconds=0.0,
+            metadata={},
+        )
+        future: Future = Future()
+        future.set_result(
+            (entry, case, sd, case_flux_result, SandboxResult(detection, None, False, False, 0.01))
+        )
+        return future
+
+    def cancel_pending(self) -> None:
+        pass
+
+
+def test_probe_falls_back_to_first_stage1_star_with_an_easy_row(
+    monkeypatch, make_synthetic_light_curve
+):
+    """If `stage1_stars[0]`'s "easy" row is missing from `stage1_rows` (e.g. a download/clean
+    infra skip), the probe must fall back to the next stage1 star that DOES have one, instead of
+    silently giving up on both probes for the whole run."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    manifest = _manifest(["d1", "d2"], [])
+    star_cache = fn_module._PreparedStarCache()
+    stage1_stars = manifest.stars_in_split(SplitName.DEV)
+
+    # d1 has no "easy" row at all (simulating an infra skip); d2 does.
+    stage1_rows = [
+        {
+            "tic_id": "d2",
+            "case": "easy",
+            "seed": 1,
+            "recovered_period_days": _FIXED_PERIOD,
+            "top_score": 0.9,
+            "injected_rp_rs": 0.12,
+        },
+    ]
+
+    pool = _RecordingProbePool()
+    violations, elapsed = fn_module._run_property_probes(
+        pool,
+        star_cache,
+        ".",
+        1,
+        stage1_stars,
+        DEFAULT_CASES,
+        FunnelConfig(),
+        PropertyCheckConfig(enabled=True, constant_score_enabled=False),
+        stage1_rows,
+        300.0,
+    )
+
+    assert violations == []
+    assert elapsed > 0.0
+    assert pool.submitted_items  # probes were actually dispatched, not silently skipped
+    assert all(item[0].tic_id == "d2" for item in pool.submitted_items)
+
+
+def test_probes_skipped_entirely_when_no_remaining_budget(monkeypatch, make_synthetic_light_curve):
+    """`remaining_budget_seconds <= 0` must skip probe dispatch entirely (zero sandbox calls) --
+    dispatching anyway would let the overshoot get misattributed to stage2's own budget check."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    manifest = _manifest(["d1"], [])
+    star_cache = fn_module._PreparedStarCache()
+    stage1_stars = manifest.stars_in_split(SplitName.DEV)
+    stage1_rows = [
+        {
+            "tic_id": "d1",
+            "case": "easy",
+            "seed": 1,
+            "recovered_period_days": _FIXED_PERIOD,
+            "top_score": 0.9,
+            "injected_rp_rs": 0.12,
+        },
+    ]
+
+    pool = _RecordingProbePool()
+    violations, elapsed = fn_module._run_property_probes(
+        pool,
+        star_cache,
+        ".",
+        1,
+        stage1_stars,
+        DEFAULT_CASES,
+        FunnelConfig(),
+        PropertyCheckConfig(enabled=True, constant_score_enabled=False),
+        stage1_rows,
+        0.0,  # no budget left
+    )
+
+    assert violations == []
+    assert elapsed == 0.0
+    assert pool.submitted_items == []
+
+
+def test_property_probe_overshoot_attributed_to_stage1_not_stage2(
+    monkeypatch, make_synthetic_light_curve
+):
+    """A candidate whose stage1 evaluations already consumed almost the entire runtime budget,
+    such that the property probes' own elapsed time pushes it over, must be rejected as a STAGE1
+    runtime-budget-exceeded result -- not fall through to stage2's own pre-dispatch budget check
+    (which would misreport the SAME overshoot as a stage2 rejection)."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2"], ["v1"])
+    # Stage1 (2 stars x 3 pre-stage3 cases, each fake call reporting elapsed_seconds=0.01) uses
+    # exactly 0.06s, leaving 0.005s of budget -- not enough for the two 0.01s probes without
+    # overshooting.
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2),
+        0.065,
+        champion_recall_score=None,
+        property_config=PropertyCheckConfig(enabled=True),
+    )
+
+    assert result.stage_reached == "stage1"
+    assert result.passed is False
+    assert result.runtime_exceeded is True
+    assert result.error == "candidate runtime budget exceeded"

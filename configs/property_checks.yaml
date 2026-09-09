@@ -1,0 +1,34 @@
+# Phase 3 (docs/ROADMAP.md item 3.2): property/invariant checks run cheaply at stage1, beyond the
+# fitness/recall score -- constant-score rejection, time-shift invariance, determinism. Converts a
+# silent "wrong idea" outcome (a candidate that always returns the same score, or whose result
+# depends on unseeded randomness) into a typed, actionable "broken code" outcome surfaced to the
+# next generation's prompt (evolution/failure_artifacts.py's existing mechanism).
+#
+# Landed fully functional but INERT by default (`enabled: false`) -- wiring this into
+# `meridia evolve`/the CLI is a deliberately deferred follow-up PR (see the PR that introduced this
+# file for why). Until that follow-up lands and flips `enabled: true` somewhere real, this file has
+# no effect on any live run.
+enabled: false
+
+constant_score_enabled: true
+# Stage1 (configs/funnel.yaml's stage1_n_dev_stars: 3) runs 3 dev stars x 3 injected pre-stage3
+# cases (easy/moderate/weak) = 9 injected rows by default -- comfortably above this floor, so the
+# default has real headroom before this check would ever be starved of items to compare.
+constant_score_min_items: 4
+# Relative to max(1, |median|). 1e-9 catches genuinely constant (bit-identical or
+# floating-point-noise-around-one-value) output without flagging scores that legitimately cluster.
+constant_score_rel_spread: 1.0e-9
+
+time_shift_enabled: true
+# Days to ADDITIVELY shift the probe's time axis by (every sample moves by the same amount) --
+# this does NOT change relative phase, sampling, or curve shape, and no data leaves the observing
+# baseline. What it actually tests: (1) a detector that (bug-prone) keys its recovered period off
+# ABSOLUTE epoch/BTJD rather than relative timing -- a genuine detector's recovered period should
+# be invariant to where the time axis starts; (2) RNG-seed sensitivity, since the sandbox's
+# per-item seed is derived from the time array's bytes (sandbox/worker.py::_seed_rng_for_item), so
+# shifting time also changes that seed. 13.7 (~half a TESS sector) is just a substantial,
+# arbitrary offset -- large enough that an epoch-dependent bug's effect isn't dismissible as noise.
+time_shift_days: 13.7
+time_shift_period_rel_tolerance: 0.05
+
+determinism_enabled: true
