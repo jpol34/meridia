@@ -1,0 +1,24 @@
+# Arm A of Phase 3's B1 re-gate (2026-09-09) -- identical to configs/selection.yaml except
+# novelty_mode: signature_exact instead of grid. Main's own configs/selection.yaml IS the current
+# arm B (novelty_mode: grid, the explicit 2026-09-08 user override) -- this temporary file exists
+# so main's shipped default isn't touched mid-gate, per this project's usual clean-arm protocol.
+# See RESEARCH_LOG.md's 2026-09-08 B1 NO-GO/confound-addendum/override entries and the 2026-09-09
+# re-gate entry for why this re-run exists: the original B1 gate's grid arm ran with only
+# 4 x 3 = 12 admission cells (no <approach> axis, Phase 3 hadn't landed) and was independently
+# confounded by an unrelated B4c racing-near-tie veto blocking a legitimate promotion. Phase 3's
+# <approach> axis (archive.py::Archive._approach_axis, llm/directions.py::APPROACH_AXES) now gives
+# the grid a real 6th dimension (72 cells, up from 12) -- this re-gate is the first live test of
+# grid admission with that axis actually populated.
+q: 0.10
+rank_softmax_temperature: 2.0
+archive_capacity: 32
+
+novelty_mode: signature_exact
+novelty_grid_pauc_bins: 4
+novelty_grid_easy_recall_bins: 3
+novelty_grid_knn_k: 3
+
+champion_reeval_enabled: true
+racing_near_tie_enabled: true
+racing_near_tie_se_multiple: 2.0
+racing_max_extra_seed_fraction: 0.5
