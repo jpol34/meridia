@@ -79,6 +79,77 @@ _ERROR_KIND_MATCHERS: list[tuple[str, FailureKind]] = [
 
 _HYPOTHESIS_CAP_CHARS = 160
 
+# Phase 4.2: `stderr_tail` used to forward whatever the candidate subprocess printed to stderr,
+# verbatim, into the NEXT generation's prompt (see `render_failure_artifacts` below) -- a real
+# prompt-injection-into-the-LLM-context channel, structurally at odds with this project's "never
+# expose raw evaluation/injection code to the LLM" mandate. Combined with any file-read capability
+# a candidate has (worker.py's read-allowed file-access policy, or the separately-documented,
+# still-accepted `typing.sys.modules["_io"].open` residual -- see sandbox/validate.py's module
+# docstring), a candidate could read forbidden source and print() it to stderr, which would then be
+# echoed straight into the next generation's prompt.
+#
+# Fix, scoped deliberately narrow: only pass stderr through if it actually LOOKS like a Python
+# traceback/exception -- the genuine "help the LLM debug a real crash" use case this field exists
+# for (see docs/phase1_plan_draft.md section 1.3) -- anything else is replaced with a short,
+# generic marker. This preserves real crash-debugging value while closing the arbitrary-print
+# exfiltration channel; it does not attempt to detect a *disguised* traceback (e.g. suspicious text
+# formatted to merely resemble one), which is out of scope for this pass.
+#
+# Code review regression (Phase 4.2): the original version of this check only tested
+# `collapsed_stderr.startswith(_TRACEBACK_HEADER)` and never validated anything after it, so a
+# candidate could smuggle arbitrary content by simply prefixing the exact header string, e.g.
+# `print("Traceback (most recent call last):\n" + secret_payload, file=sys.stderr)` -- a much
+# cruder bypass than "disguising" a fake traceback, since it needs the real header, verbatim, with
+# nothing else looking traceback-like about the payload. Fixed by requiring the rest of the content
+# to actually have real-traceback SHAPE: after the header, at least one `File "...", line N, in
+# <name>` frame line, and a final non-empty line that looks like an exception type[: message] line.
+# This must run on the RAW (pre-whitespace-collapse) stderr, not the already-collapsed text --
+# `_tail_stderr` used to collapse first and check second, which destroys the newline-delimited
+# frame/exception-line structure being validated here before this function ever sees it.
+_TRACEBACK_HEADER = "Traceback (most recent call last):"
+# A real traceback frame line, e.g. `  File "candidate.py", line 12, in detect` (worker.py itself
+# never prints one -- see `_run_detection`'s blanket `except Exception` -- but this stays realistic
+# to Python's own `traceback` module output, the shape any genuine library-printed traceback would
+# take too).
+_FRAME_LINE_RE = re.compile(r'File "[^"\n]+", line \d+, in \S+')
+# The final line of a real traceback: an exception type name (dotted attribute access allowed,
+# e.g. `numpy.linalg.LinAlgError`), optionally followed by ": <message>". Deliberately broader than
+# `_EXCEPTION_LINE_RE` below (no required Error/Exception/Warning suffix) -- by the time this is
+# checked, the header + a real frame line have already been confirmed, so the false-positive risk
+# a bare short line would otherwise carry doesn't apply here.
+_TRACEBACK_FINAL_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?::.*)?$")
+# A short, single-line exception summary with NO header/frames at all -- e.g. "ValueError: array
+# must not contain infs or NaNs" -- the other real shape stderr commonly takes here (worker.py's
+# own uncaught-exception handling mostly returns these via the `error` field rather than printing
+# to stderr, but library-level warnings/exceptions printed directly can still take this shape).
+# Capped at a generous length so an attacker can't smuggle a long exfiltration payload merely by
+# prefixing it with "Error: " -- kept narrow (must end in Error/Exception/Warning) since, unlike
+# the traceback-final-line case above, there's no preceding header+frame to rule out false
+# positives on ordinary short text.
+_EXCEPTION_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning)\b(?::.*)?$")
+_MAX_BARE_EXCEPTION_LINE_CHARS = 200
+_SUPPRESSED_STDERR_MARKER = "[stderr output suppressed - not a standard traceback]"
+
+
+def _looks_like_traceback(stderr: str) -> bool:
+    """Takes the RAW stderr (before whitespace-collapsing) so line boundaries are still intact --
+    the traceback-shape check below depends on them."""
+    if stderr.startswith(_TRACEBACK_HEADER):
+        body_lines = [line.strip() for line in stderr.splitlines()[1:] if line.strip()]
+        if not body_lines:
+            return False  # header with nothing after it -- the bare-prefix bypass this fixes
+        has_frame = any(_FRAME_LINE_RE.search(line) for line in body_lines)
+        if not has_frame:
+            return False
+        return _TRACEBACK_FINAL_LINE_RE.match(body_lines[-1]) is not None
+    stripped = stderr.strip()
+    if (
+        len(stripped) <= _MAX_BARE_EXCEPTION_LINE_CHARS
+        and _EXCEPTION_LINE_RE.match(stripped) is not None
+    ):
+        return True
+    return False
+
 
 def classify_failure_kind(status: str, stage: str, error: str | None) -> FailureKind:
     """Pure function on `(status, stage, error)` -- no I/O, table-driven against the real sandbox
@@ -134,6 +205,11 @@ def _cap_error(error: str | None, error_chars: int) -> str | None:
 def _tail_stderr(stderr: str | None, stderr_tail_chars: int) -> str | None:
     if not stderr:
         return None
+    # Shape-check the RAW text first -- `_looks_like_traceback` needs real newlines to tell a
+    # header line from a frame line from the final exception line. Collapsing before checking
+    # would erase exactly the structure being validated.
+    if not _looks_like_traceback(stderr):
+        return _SUPPRESSED_STDERR_MARKER
     collapsed = _collapse_whitespace(stderr)
     if not collapsed:
         return None

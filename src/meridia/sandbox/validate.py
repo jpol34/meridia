@@ -73,8 +73,39 @@ THIRD_PARTY_ALLOWED = {
     # `typing.sys`/`warnings.sys`/`dataclasses.sys` -- not a bz2-class bypass (bz2's capture was
     # of the actual `open` function, before neutering could touch it).
     "pywt",
-    "meridia",
+    # NOTE: "meridia" is deliberately NOT listed here, unlike every other entry above -- see
+    # MERIDIA_ALLOWED_MODULES below. Every other root in this set is checked by top-level package
+    # name only (root-only matching); "meridia" gets its own full-dotted-path check instead,
+    # because root-only matching would let `import meridia.sandbox.worker` straight through (the
+    # confirmed sandbox escape this file's Stage 0 check failed to catch -- see worker.py's module
+    # docstring and MERIDIA_ALLOWED_MODULES's comment for the full story).
 }
+
+# Candidates only ever legitimately need the small `Candidate`/`DetectionResult` contract types
+# from `meridia.detectors.base` (see llm/prompts.py's system prompt template and every candidate
+# fixture in tests/ -- none references any other `meridia.*` submodule). Every other `meridia.*`
+# submodule is either the sandbox boundary itself (`meridia.sandbox.*` -- how the confirmed
+# `import meridia.sandbox.worker as w; w._REAL_OPEN(...)` escape was reached) or reveals
+# evaluation/injection internals that must never be importable directly by candidate code
+# (`meridia.injection.*`, `meridia.evolution.*`, `meridia.evaluation.*`, ...), per this phase's
+# "never expose raw evaluation/injection code to the LLM" mandate. Checked against the FULL dotted
+# module path, not just the top-level "meridia" root, unlike THIRD_PARTY_ALLOWED/_STDLIB_ALLOWED
+# above -- root-only matching is what let the original escape's import line pass Stage 0 at all.
+#
+# This is real defense-in-depth, but on its own it does NOT close the escape: the same
+# `_REAL_OPEN`/`_REAL_OS_OPEN` reference is also reachable with no `import meridia...` line at
+# all, via `typing.sys.modules["__main__"]._REAL_OPEN(...)` (the worker subprocess's own module IS
+# `sys.modules["__main__"]`, since it's launched via `python -m meridia.sandbox.worker`) -- an
+# attribute chain through an already-allowed import (`typing`), not an import of anything
+# forbidden. That bypass is closed in worker.py, by making `_REAL_OPEN`/`_REAL_OS_OPEN` closure-
+# captured instead of module-level globals, so they are never reachable as an attribute of ANY
+# module object in the first place. Both fixes are needed; this one alone is not sufficient.
+MERIDIA_ALLOWED_MODULES = {"meridia", "meridia.detectors", "meridia.detectors.base"}
+
+
+def _meridia_import_allowed(module_name: str) -> bool:
+    return module_name in MERIDIA_ALLOWED_MODULES or module_name.startswith("meridia.detectors.")
+
 
 # Stdlib modules denied even though `sys.stdlib_module_names - {names starting with "_"}` would
 # otherwise allow them (see ALLOWED_IMPORT_ROOTS below) -- each either has an obvious dangerous
@@ -254,6 +285,18 @@ FORBIDDEN_DUNDER_ATTRS = {
     "__base__",
     "__reduce__",
     "__reduce_ex__",
+    # Phase 4.2: closure-cell introspection. Once worker.py stops exposing `_REAL_OPEN`/
+    # `_REAL_OS_OPEN` as module-level globals (closure-captured instead, see that module), the
+    # next-cheapest way to reach the same hidden reference is walking `<func>.__closure__[i].
+    # cell_contents` on some already-reachable function object that closes over it (e.g.
+    # `_guarded_open`/`_guarded_os_open` themselves). `cell_contents` is not itself a dunder name,
+    # but it's the load-bearing half of that specific attack shape, so it's listed here alongside
+    # `__closure__` rather than left for a future static check to catch. Not claimed as complete:
+    # this file's own docstring already documents that full closure of attribute-chain introspection
+    # requires real OS-level isolation, not more Stage-0 AST rules -- this is one more cheap,
+    # high-value rule in that spirit, not an attempt at exhaustive static coverage.
+    "__closure__",
+    "cell_contents",
 }
 # NOTE: bare `.__class__` access is deliberately NOT in this set -- a live evolve run found it's
 # a common, harmless idiom (e.g. `self.__class__.__name__`, `type(x) == y.__class__`) that a
@@ -281,12 +324,34 @@ def validate_candidate_source(source: str) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = _import_root(alias.name)
-                if root not in ALLOWED_IMPORT_ROOTS:
+                if root == "meridia":
+                    if not _meridia_import_allowed(alias.name):
+                        violations.append(f"forbidden import: {alias.name}")
+                elif root not in ALLOWED_IMPORT_ROOTS:
                     violations.append(f"forbidden import: {alias.name}")
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             root = _import_root(module)
-            if root not in ALLOWED_IMPORT_ROOTS:
+            if root == "meridia":
+                # Bug (Phase 4.2 code review): checking only `module` here misses `node.names`
+                # entirely. `from meridia import injection` has `module == "meridia"` -- and bare
+                # "meridia" is itself in MERIDIA_ALLOWED_MODULES (needed for legitimate top-level
+                # references), so `_meridia_import_allowed("meridia")` was True and the import was
+                # never flagged, even though it binds the real `meridia.injection` submodule at
+                # runtime -- exactly the full-dotted-path escape this file exists to catch (see
+                # MERIDIA_ALLOWED_MODULES's comment). `node.module` alone can't disambiguate
+                # `from meridia import injection` from `from meridia import detectors`, so each
+                # imported name must be joined onto `module` and checked as its own full dotted
+                # path, the same way the `ast.Import` branch above already checks `alias.name`.
+                # (`node.module` is only ever "" here for a relative `from . import x` -- `root`
+                # is then "" too, so `root == "meridia"` is already False and that case is caught
+                # by the `elif root not in ALLOWED_IMPORT_ROOTS` branch below instead, same as any
+                # other unrecognized root.)
+                for alias in node.names:
+                    full_path = f"{module}.{alias.name}"
+                    if not _meridia_import_allowed(full_path):
+                        violations.append(f"forbidden import: {full_path}")
+            elif root not in ALLOWED_IMPORT_ROOTS:
                 violations.append(f"forbidden import: {module}")
         elif isinstance(node, ast.Call):
             func = node.func
@@ -300,7 +365,14 @@ def validate_candidate_source(source: str) -> list[str]:
                 and len(node.args) >= 2
                 and isinstance(node.args[1], ast.Constant)
                 and isinstance(node.args[1].value, str)
-                and node.args[1].value.startswith("__")
+                and (
+                    node.args[1].value.startswith("__")
+                    # Also block non-dunder names in FORBIDDEN_DUNDER_ATTRS (e.g. "cell_contents",
+                    # Phase 4.2) reached via getattr's string-literal form -- the ast.Attribute
+                    # check below only sees literal `.attr` syntax, not `getattr(x, "attr")`, so
+                    # closure-cell introspection via getattr would otherwise slip past both checks.
+                    or node.args[1].value in FORBIDDEN_DUNDER_ATTRS
+                )
             ):
                 violations.append(f"forbidden call: getattr(..., {node.args[1].value!r})")
         elif isinstance(node, ast.Attribute):
