@@ -21,6 +21,11 @@ from meridia.detectors.base import TransitDetector
 from meridia.detectors.baseline.bls import BLSDetector
 from meridia.evaluation.baseline_benchmark import recall_by_case, run_baseline_benchmark
 from meridia.evaluation.controls import control_realization_seeds, scramble_control_flux
+from meridia.evaluation.reliability_check import (
+    format_reliability_report,
+    persist_reliability_check,
+    run_reliability_check,
+)
 from meridia.evolution.archive import (
     ACTIVE_STATUS,
     REFERENCE_STATUS,
@@ -2488,6 +2493,40 @@ def _run_evolution_locked(
         stop_reason,
         champion_score,
     )
+
+    # Phase 4.3 (docs/ROADMAP.md): the held-out DR25-style reliability check
+    # (evaluation/reliability_check.py), run ONCE here -- after `store.finish_run` above, before
+    # constructing `EvolutionSummary` below. This point is shared by both a fresh `evolve` run and
+    # a `--resume` completion (every exit from the generation loop above is a `break`, never a
+    # skip of `finish_run` -- see that loop's own comment), and is reached even for a
+    # cost-capped/budget-stopped run; only a hard kill/uncaught exception skips it, which is
+    # acceptable (see SelectionConfig.reliability_check_enabled's docstring). Wrapped broad and
+    # non-fatal: this measurement must never fail or block a run's completion. Off by default
+    # (`selection.reliability_check_enabled`); resolves "the champion" via `Archive(...).best()`
+    # off the live store (same rule `evaluation/holdout.py::select_entrant` uses), NOT this
+    # function's own `champion_candidate_id`/`champion_source` locals, so this call site and the
+    # manual `meridia reliability-check` CLI command always agree on what "the champion" means.
+    if selection.reliability_check_enabled:
+        try:
+            reliability_report = run_reliability_check(
+                store,
+                scope_key,
+                selection,
+                manifest,
+                cache_dir,
+                seed,
+                selection.q,
+                funnel_config.per_star_timeout_seconds,
+                budgets.max_generation_runtime_minutes * 60.0,
+                star_cache=star_cache,
+            )
+            if reliability_report is not None:
+                persist_reliability_check(store, run_id, reliability_report)
+                _log(format_reliability_report(reliability_report))
+            else:
+                _log("Reliability check: archive has no sampleable entries yet -- skipped.")
+        except Exception as exc:  # noqa: BLE001 -- measurement-only, must never fail the run
+            _log(f"Reliability check failed (non-fatal): {exc}")
 
     return EvolutionSummary(
         generations_run=generations_run,

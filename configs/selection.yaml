@@ -65,3 +65,9 @@ champion_reeval_enabled: true
 racing_near_tie_enabled: true
 racing_near_tie_se_multiple: 2.0
 racing_max_extra_seed_fraction: 0.5
+
+# Phase 4.3 (docs/ROADMAP.md): the held-out DR25-style reliability check
+# (evaluation/reliability_check.py), scored once at the end of `run_evolution`, never
+# per-generation, and never fed back into any prompt-facing content. Off by default -- see
+# SelectionConfig.reliability_check_enabled's own docstring for the cost/isolation rationale.
+reliability_check_enabled: false
