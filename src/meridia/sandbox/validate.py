@@ -333,8 +333,24 @@ def validate_candidate_source(source: str) -> list[str]:
             module = node.module or ""
             root = _import_root(module)
             if root == "meridia":
-                if not _meridia_import_allowed(module):
-                    violations.append(f"forbidden import: {module}")
+                # Bug (Phase 4.2 code review): checking only `module` here misses `node.names`
+                # entirely. `from meridia import injection` has `module == "meridia"` -- and bare
+                # "meridia" is itself in MERIDIA_ALLOWED_MODULES (needed for legitimate top-level
+                # references), so `_meridia_import_allowed("meridia")` was True and the import was
+                # never flagged, even though it binds the real `meridia.injection` submodule at
+                # runtime -- exactly the full-dotted-path escape this file exists to catch (see
+                # MERIDIA_ALLOWED_MODULES's comment). `node.module` alone can't disambiguate
+                # `from meridia import injection` from `from meridia import detectors`, so each
+                # imported name must be joined onto `module` and checked as its own full dotted
+                # path, the same way the `ast.Import` branch above already checks `alias.name`.
+                # (`node.module` is only ever "" here for a relative `from . import x` -- `root`
+                # is then "" too, so `root == "meridia"` is already False and that case is caught
+                # by the `elif root not in ALLOWED_IMPORT_ROOTS` branch below instead, same as any
+                # other unrecognized root.)
+                for alias in node.names:
+                    full_path = f"{module}.{alias.name}"
+                    if not _meridia_import_allowed(full_path):
+                        violations.append(f"forbidden import: {full_path}")
             elif root not in ALLOWED_IMPORT_ROOTS:
                 violations.append(f"forbidden import: {module}")
         elif isinstance(node, ast.Call):

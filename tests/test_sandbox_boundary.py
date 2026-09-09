@@ -213,6 +213,36 @@ def test_meridia_detectors_base_still_allowed_at_stage0():
     assert validate_candidate_source(_VALID_NUMPY_CANDIDATE_SOURCE) == []
 
 
+@pytest.mark.parametrize("submodule", ["injection", "sandbox", "evolution", "evaluation"])
+def test_from_meridia_import_submodule_rejected_at_stage0(submodule):
+    """Code review regression: `validate_candidate_source`'s `ast.ImportFrom` branch used to check
+    only `node.module`, never `node.names`. `from meridia import injection` has
+    `node.module == "meridia"`, and bare "meridia" is itself in MERIDIA_ALLOWED_MODULES (needed for
+    other legitimate top-level references), so `_meridia_import_allowed("meridia")` returned True
+    and the import was never flagged -- even though it binds the real `meridia.injection`/
+    `meridia.sandbox`/etc. submodule at runtime, exactly the escape this file exists to catch. The
+    `ast.Import` branch never had this gap (there, `alias.name` is always the full dotted path)."""
+    source = f"from meridia import {submodule}\nDETECTOR = None\n"
+    violations = validate_candidate_source(source)
+    assert violations, f"from meridia import {submodule} must be rejected, got no violations"
+    assert any(f"meridia.{submodule}" in v for v in violations)
+
+
+def test_from_meridia_import_detectors_still_allowed_at_stage0():
+    """`from meridia import detectors` must stay allowed -- "meridia.detectors" is itself in
+    MERIDIA_ALLOWED_MODULES, and the fix for the ImportFrom `node.names` gap must not
+    over-restrict this legitimate case."""
+    assert validate_candidate_source("from meridia import detectors\nDETECTOR = None\n") == []
+
+
+def test_from_meridia_detectors_base_import_names_still_allowed_at_stage0():
+    """`from meridia.detectors.base import Candidate, DetectionResult` -- the pattern every real
+    candidate needs (see llm/prompts.py's system prompt template) -- must still pass after the
+    `node.names` fix, including when multiple names are imported in one statement."""
+    source = "from meridia.detectors.base import Candidate, DetectionResult\nDETECTOR = None\n"
+    assert validate_candidate_source(source) == []
+
+
 # --- Fix 2: the real fix -- _REAL_OPEN/_REAL_OS_OPEN are no longer reachable at all ------------
 
 
