@@ -12,7 +12,13 @@ The original goal was "beat BLS, then TLS, on the synthetic injection-recovery b
 goal is: **build a detector capable of finding a real, previously unknown exoplanet in real TESS
 data.** This changes what "done" looks like at every phase below — a detector that maximizes F(q) on
 synthetic injections but fails on real transits, or that never gets pointed at real data at all, does
-not satisfy the actual goal. Three concrete implications threaded through this roadmap:
+not satisfy the actual goal. **Updated 2026-09-09: `docs/ENDPOINT.md`'s preregistered confirmatory
+comparison now targets real TLS directly, not BLS-then-TLS.** Real TESS search pipelines already use
+TLS-grade methods, so "beats BLS" alone would not support a claim that the evolved detector found
+something a real search would have missed — see `docs/ENDPOINT.md`'s 2026-09-09 amendment for the
+full reasoning and the swap from the hand-rolled `tls_like.py` approximation to the real
+`transitleastsquares` package as the reference detector. Three concrete implications threaded through
+this roadmap:
 
 1. Synthetic injection-recovery is a *means*, not the end — it must be kept honest (Phase 2) and
    eventually supplemented with real confirmed-planet validation (Phase 5).
@@ -212,6 +218,22 @@ artifacts that would silently corrupt any of the later phases if left in place.
   See the comment above `THIRD_PARTY_ALLOWED` in `sandbox/validate.py` for the full reasoning and revisit
   trigger. Current allowlist is already stricter than FunSearch/AlphaEvolve/OpenEvolve's philosophy —
   that's fine as a starting posture, not as a permanent ceiling.
+  **Not contradicted by `transitleastsquares` (added 2026-09-09, `docs/ENDPOINT.md`'s new primary
+  endpoint comparator).** That package pulls `numba` in as a transitive dependency, but only on the
+  *trusted, non-sandboxed* reference path (`detectors/reference/tls_reference.py`, run by
+  `benchmark-reference`/`evaluate-holdout`). None of the three reasons above applies there: (a) nothing
+  seeds per-item RNG on that path — the TLS search is deterministic and uses no RNG, verified live
+  (repeat calls on identical input return bit-identical period/T0/SDE), so numba's unreachable
+  per-thread RNG state is irrelevant; (b) the wrapper pins `use_threads=1` — not merely for
+  determinism but because TLS's own `use_threads>1` path spawns a `multiprocessing.Pool`, which would
+  raise (not just oversubscribe) inside the `ProcessPoolExecutor` worker `stage3_rows_for_trusted_
+  detector` already runs under, since a daemonic process cannot itself have children; (c) JIT
+  compile/dispatch cost is paid per `detect()` call against no per-item sandbox timeout at all (this
+  path never touches `sandbox/`), not per-item against `configs/funnel.yaml`'s 20.0s cap — measured
+  live at ~20-70s/call, a real but disclosed one-time reference-computation cost
+  (`tls_reference.py`'s module docstring), not a sandboxed-candidate cost. `numba` remains **absent
+  from `sandbox/validate.py`'s `THIRD_PARTY_ALLOWED`** and candidates still cannot import it. The
+  deferral above stands unchanged.
 - **3.4 Schema/infra is explicitly open for expansion**: new archive/candidate columns, new tables
   (per-stage source hashes, failure-artifact storage, real-planet validation results — see Phase 5),
   larger `population`/`max_concurrent_candidates`/`generations` configs, whatever the above phases
@@ -308,7 +330,10 @@ items are not superseded, just relocated:
   in sequencing — irreversible per `docs/ENDPOINT.md`'s own rule (running it starts the holdout
   window) and only worth spending once a champion and scoring methodology have survived the phases
   above, not a champion that happened to survive a plateaued, narrow-injection, unverified-metric
-  search. Should land after Phase 5 (real-planet validation), not before.
+  search. Should land after Phase 5 (real-planet validation), not before. **As of 2026-09-09, this
+  is now a real-TLS comparison** (`docs/ENDPOINT.md`'s primary comparator), costing roughly 1-1.5h
+  of one-time trusted compute (not per-candidate) rather than the old hand-rolled approximation's
+  near-instant pass — budget for that when actually scheduling this run.
 
 ## Sequencing notes
 

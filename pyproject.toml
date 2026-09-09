@@ -23,6 +23,7 @@ dependencies = [
   "python-dotenv",
   "httpx",
   "PyWavelets",
+  "transitleastsquares",
 ]
 
 [project.optional-dependencies]

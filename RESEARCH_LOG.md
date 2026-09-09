@@ -2567,3 +2567,90 @@ per-item). Revisit trigger stated in `evolution/timeout_scaling.py`'s module doc
 `docs/ROADMAP.md`'s Phase 3.5 entry. This PR ships the mechanism only, inert, and was built and
 reviewed while the B1 re-gate itself was still in flight -- held for merge until that gate completes,
 per this project's standing "no code lands between arm A and arm B" rule.
+
+## 2026-09-09 — Preregistered endpoint comparator swapped from BLS to real TLS
+
+**Decision, user-directed.** `docs/ENDPOINT.md`'s primary confirmatory comparison now targets
+real Transit Least Squares (the `transitleastsquares` package, Hippke & Heller 2019) instead of
+BLS. BLS is retained as disclosed secondary context -- the mirror image of how TLS-like was
+treated before this change. Full reasoning recorded in `docs/ENDPOINT.md`'s 2026-09-09 amendment
+(the document's own rule requires amend-with-date, not silent rewrite; the pre-amendment text is
+preserved verbatim there under "Superseded text"): the project's actual objective is finding a
+real, previously undiscovered planet, real search pipelines already use TLS-grade methods, and
+"beats BLS" alone doesn't support a claim of finding something a real search would have missed.
+
+**Real package, not the hand-rolled `tls_like.py` approximation.** The approximation was built to
+fit a per-candidate time budget a one-time reference pass doesn't have, and had already needed one
+real fix during validation (an early version's thresholding bug silently tied it to BLS -- see
+this log's 2026-08-22 entry). Not a foundation for a one-shot irreversible claim. `tls_like.py` is
+retained (not deleted) for provenance of prior benchmark runs and as a fast (~0.7s/star) local
+sanity control -- `detectors/reference/tls_reference.py` is the new primary reference.
+
+**Dependency risk, checked and clean.** `transitleastsquares` pulls in `numba`, `llvmlite`,
+`tqdm`, `configparser` as new transitive dependencies. The one real risk -- `numba` historically
+lags numpy by 1-2 minors and could have forced a downgrade of the pinned `numpy==2.5.3` -- did
+NOT materialize: `git diff uv.lock` after a plain `uv lock` (never `--upgrade`) shows only the
+four new packages added; numpy stayed at 2.5.3. Had it moved, the plan was to fall back to a
+separate requirements file / dedicated venv rather than accept a numpy change that would silently
+alter every detector's numerics -- not needed here.
+
+**Real-package measurement (2026-09-09, this session).** Live-measured on a full 27-day
+2-minute-cadence synthetic sector (~19,440 points), single-threaded: cold call ~67.5s; warm calls
+~48-70s -- NOT dominated by JIT warm-up (repeat calls in the same process cost about the same),
+this is genuine compute from TLS's finer period/duration grid. At the module's chosen defaults
+(`oversampling_factor=2`, `duration_grid_step=1.3` vs TLS's own suggested 3/1.1) this drops to
+~20s/call while still correctly recovering an injected test signal (period 3.4988d vs true 3.5d,
+depth_ppm within range) -- a legitimate resolution tradeoff within the full 0.5-15 day search
+range, not a narrowing of it. Determinism confirmed bit-exact across repeat calls (`period`, `T0`,
+`SDE` all `==`, not merely close). At 48 `detect()` calls/star (8 seeds x 4 cases + 16 controls,
+`evolution/loop.py::stage3_rows_for_trusted_detector`) and the corrected 46-star validation split
+(27 was a stale figure from an earlier draft of `docs/ENDPOINT.md`, now fixed), the full
+validation or holdout (31 stars) battery is roughly 1-1.5h of one-time reference compute even
+parallelized -- real, but fine for a computation that never runs per-candidate or per-generation.
+
+**Two real bugs found and fixed during an adversarial plan review before any code was written:**
+1. The initial design put the package version into the cached `source_code` string for
+   staleness-detection on a future TLS upgrade. That does nothing -- `run_reference_benchmark`'s
+   row-cache key (`reference_cache`, distinct from the archive-insert dedup check `source_code`
+   feeds) is `f"{manifest_hash}:{seed}:{funnel_config_hash}:{detector.name}:{detector.version}:
+   {params_hash}"`, `params_hash = repr(sorted(vars(detector).items()))` -- an upgrade would have
+   silently kept reusing stale rows. Fixed: the package version is now a plain instance attribute
+   set in `__init__`, so it's part of `vars(detector)` and busts the row cache correctly.
+2. The injected/per-seed evaluation path (`baseline_benchmark.py`) catches a per-star exception
+   and silently drops that star from the result set rather than failing the whole pass -- so a
+   TLS no-fit/exception on one star wouldn't crash anything, it would just quietly remove that
+   star from TLS's row set while the entrant/BLS kept it, and nothing previously asserted the two
+   sides covered the same items before scoring. Fixed: `evaluation/holdout.py::
+   _assert_item_parity` now raises loudly, naming the exact missing items, before either the
+   primary (entrant vs TLS) or secondary (entrant vs BLS) comparison is scored.
+
+**Also verified, not just assumed, during implementation:**
+- TLS's `depth` result is a flux LEVEL at transit bottom (e.g. 0.9944 for a ~0.56% transit), not
+  the depth fraction -- confirmed live against the published docs' ambiguous wording, handled by a
+  tolerant `_depth_ppm` mapping (feeds no gate; reporting metadata only).
+- TLS's no-fit signal is a NaN `period`, not a NaN `SDE` -- its internal no-fit branch sets
+  `SDE=0.0`, confirmed live. An SDE-only guard would have silently accepted a fabricated
+  `period=NaN, SDE=0.0, score=0.0` candidate (`Candidate.score` forbids NaN, `period_days` does
+  not), so the wrapper checks `period` explicitly.
+- A genuinely degenerate/too-short input causes TLS to fall back to a DEFAULT stellar-radius grid
+  (ignoring the requested period range entirely) with only a `UserWarning`, not an exception --
+  confirmed live. The wrapper catches this via `warnings.catch_warnings` and treats it as a failed
+  call (empty candidates), since silently searching the wrong period range would break the
+  equal-search-range fairness the whole comparison depends on.
+- `use_threads=1` is a correctness requirement, not a perf knob: TLS's `use_threads>1` path spawns
+  its own `multiprocessing.Pool`, which raises (not just oversubscribes) inside the
+  `ProcessPoolExecutor` worker `stage3_rows_for_trusted_detector` already runs under, since a
+  daemonic process cannot itself have children.
+
+**Not built, deliberately.** The live `evaluate-holdout --allow-holdout` run itself (still gated,
+still last-in-sequencing per `docs/ENDPOINT.md`'s own irreversibility rule); a real
+`benchmark-reference --detector tls` pass over the full 46-star validation split (the ~1-1.5h cost
+makes this a "run when actually needed" task, not a build-verification step -- a small synthetic
+integration check stands in for CI). This PR only wires the mechanism.
+
+**Built and reviewed while the Phase 3 B1 re-gate was still in flight** -- held for merge until
+that gate completes, per this project's standing "no code lands between arm A and arm B" rule.
+`uv.lock`/`pyproject.toml` changes have zero effect on the gate's already-deployed containers
+either way (`Dockerfile.evolve` documents `uv.lock` as part of the deployed artifact, built once
+per deploy), but the hold stands regardless, consistent with every other Phase-3-adjacent PR this
+session.

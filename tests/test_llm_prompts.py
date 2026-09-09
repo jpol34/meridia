@@ -356,6 +356,14 @@ def test_allowlist_sentence_matches_validate_py():
 # 12 intervening characters instead of a tight character class. `trapezoid` and
 # `flat[\s-]*model` are added because tls_like.py's actual delta over BLS is a "smoothed-trapezoid
 # ... Delta-chi-squared against a flat model" (tls_like.py's own module docstring).
+#
+# 2026-09-09: docs/ENDPOINT.md's primary reference is now the REAL transitleastsquares package
+# (detectors/reference/tls_reference.py), not just tls_like.py's hand-rolled approximation -- the
+# list below also covers the real package's own terminology and authors, not only the technique
+# tls_like.py happens to approximate. Confirmed via grep against src/meridia/llm/ (2026-09-09):
+# none of SDE/"signal detection efficiency"/Heller/Ofir/transitleastsquares appear in any current
+# prompt string, so these additions pass immediately and are pinned here as a tripwire against a
+# future prompt edit reintroducing them.
 _TLS_TRIPWIRE = [
     re.compile(r"\bTLS\b", re.IGNORECASE),
     re.compile(r"transit[\s-]*least[\s-]*squares", re.IGNORECASE),
@@ -371,6 +379,12 @@ _TLS_TRIPWIRE = [
     re.compile(r"template[\s-]*(fit|refit|bank)", re.IGNORECASE),
     re.compile(r"trapezoid", re.IGNORECASE),
     re.compile(r"flat[\s-]*model", re.IGNORECASE),
+    # Real-TLS-specific additions (2026-09-09):
+    re.compile(r"\bSDE\b"),  # case-SENSITIVE deliberately -- lowercase "sde" is not a term of art
+    re.compile(r"signal[\s-]*detection[\s-]*efficiency", re.IGNORECASE),
+    re.compile(r"\bHeller\b", re.IGNORECASE),  # Hippke & Heller 2019, co-author
+    re.compile(r"transitleastsquares", re.IGNORECASE),  # the package/import name itself
+    re.compile(r"\bOfir\b", re.IGNORECASE),  # TLS's optimal period-grid method citation
 ]
 
 

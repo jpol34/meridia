@@ -580,17 +580,46 @@ def benchmark_reference(
         help="Per-star process pool size for the BLS baseline + reference benchmark passes "
         "(each star is independent; pass 1 for the original serial behavior)",
     ),
+    detector: str = typer.Option(
+        "tls",
+        "--detector",
+        help="Which trusted reference detector to benchmark: 'tls' (real transitleastsquares -- "
+        "docs/ENDPOINT.md's primary comparator, ~1-1.5h for the full validation split at "
+        "--workers 1, the default) or 'tls-like' (the fast hand-written approximation, retained "
+        "as a cheap local control, ~0.7s/star).",
+    ),
 ) -> None:
-    """Benchmark the hand-written TLS-like reference detector under the exact stage3 protocol
-    the BLS baseline gets and insert it into the behavioral archive as a quarantined
-    positive-control entry (status='reference': displayed on the dashboard, never sampled as a
-    parent, never shown to the LLM -- see docs/ENDPOINT.md). No LLM calls; runs the detector
-    in-process over the validation split, which can take a few hours cold (or minutes with
-    --workers > 1 once light curves are disk-cached)."""
+    """Benchmark a trusted reference detector under the exact stage3 protocol the BLS baseline
+    gets and insert it into the behavioral archive as a quarantined entry (status='reference':
+    displayed on the dashboard, never sampled as a parent, never shown to the LLM -- see
+    docs/ENDPOINT.md). No LLM calls; runs the detector in-process over the validation split."""
     import inspect
 
-    from meridia.detectors.reference import tls_like
     from meridia.evolution.loop import run_reference_benchmark
+
+    if detector == "tls":
+        from meridia.detectors.reference import tls_reference
+
+        chosen_detector = tls_reference.TLSReferenceDetector()
+        source_code = inspect.getsource(tls_reference)
+        hypothesis = (
+            f"Real Transit Least Squares (transitleastsquares {chosen_detector.package_version}, "
+            "Hippke & Heller 2019) reference detector -- docs/ENDPOINT.md's primary comparator."
+        )
+    elif detector == "tls-like":
+        from meridia.detectors.reference import tls_like
+
+        chosen_detector = tls_like.TLSLikeDetector()
+        source_code = inspect.getsource(tls_like)
+        hypothesis = (
+            "Hand-written TLS-like reference control: BLS-seeded period search + "
+            "smoothed-trapezoid refit of the top peaks, scored by delta-chi2 vs a flat model. "
+            "Retained as a fast local sanity control -- docs/ENDPOINT.md's primary comparator "
+            "is real TLS (--detector tls)."
+        )
+    else:
+        typer.echo(f"Unknown --detector {detector!r}: expected 'tls' or 'tls-like'.", err=True)
+        raise typer.Exit(code=1)
 
     funnel_config = load_funnel_config(funnel_config_path)
     selection_config = (
@@ -603,10 +632,9 @@ def benchmark_reference(
     store.init_schema()
 
     report = run_reference_benchmark(
-        tls_like.TLSLikeDetector(),
-        inspect.getsource(tls_like),
-        "Hand-written TLS-like reference control: BLS-seeded period search + smoothed-trapezoid "
-        "refit of the top peaks, scored by delta-chi2 vs a flat model.",
+        chosen_detector,
+        source_code,
+        hypothesis,
         store,
         manifest,
         cache_dir,
@@ -635,11 +663,22 @@ def benchmark_reference(
             f"[{b.ci_lower:+.3f}, {b.ci_upper:+.3f}] 95% CI, p={b.p_value:.4f}, "
             f"n_stars={b.n_stars}, B={b.n_resamples}"
         )
-    typer.echo(
-        "\nInterpretation (docs/ENDPOINT.md, diagnostic on the VALIDATION split, not a result): "
-        "reference beating baseline validates the measurement pipeline; reference losing indicts "
-        "the hand-rolled reference, not the metric."
-    )
+    if detector == "tls":
+        typer.echo(
+            "\nInterpretation (docs/ENDPOINT.md, diagnostic on the VALIDATION split, not a "
+            "result): the real TLS reference is now the preregistered PRIMARY comparator, so "
+            "this is a genuine wiring/calibration check, not the old hand-rolled-approximation "
+            "framing -- if the reference loses to BLS here, that is a wiring alarm (grid bounds, "
+            "normalization, thresholding) that should be resolved BEFORE trusting the endpoint, "
+            "not dismissed as 'indicts the reference, not the metric'."
+        )
+    else:
+        typer.echo(
+            "\nInterpretation (docs/ENDPOINT.md, diagnostic on the VALIDATION split, not a "
+            "result): this is the fast LOCAL sanity control, not the endpoint's primary "
+            "comparator (real TLS, --detector tls) -- it beating BLS is a quick pipeline sanity "
+            "check; it losing indicts this hand-rolled approximation, not the metric."
+        )
 
 
 @app.command(name="evaluate-holdout")
@@ -669,13 +708,12 @@ def evaluate_holdout(
         "--workers",
         help="Per-star process pool size for the trusted-detector passes",
     ),
-    include_secondary_tls_like: bool = typer.Option(
+    include_secondary_bls: bool = typer.Option(
         True,
-        "--include-secondary-tls-like/--exclude-secondary-tls-like",
-        help="Also compute the non-primary entrant-vs-TLS-like contextual number. On by default "
-        "per docs/ENDPOINT.md's Amendments entry disclosing it as default context (not a gating "
-        "claim -- the primary decision is unaffected). Pass --exclude-secondary-tls-like to omit "
-        "it.",
+        "--include-secondary-bls/--exclude-secondary-bls",
+        help="Also compute the non-primary entrant-vs-BLS contextual number. On by default per "
+        "docs/ENDPOINT.md's 'Secondary, disclosed context' section (not a gating claim -- the "
+        "primary decision is unaffected). Pass --exclude-secondary-bls to omit it.",
     ),
     allow_holdout: bool = typer.Option(
         False,
@@ -686,9 +724,13 @@ def evaluate_holdout(
     ),
 ) -> None:
     """Run docs/ENDPOINT.md's preregistered confirmatory analysis: select the entrant (highest-
-    F(q) active archive representative, excluding reference entries), evaluate it and BLSDetector
-    on identical holdout items, and report the primary paired-bootstrap decision. Refuses to run
-    without --allow-holdout. No archive/store mutation."""
+    F(q) active archive representative, excluding reference entries), evaluate it and the real
+    TLS reference detector on identical holdout items, and report the primary paired-bootstrap
+    decision. Refuses to run without --allow-holdout. No archive/store mutation.
+
+    Cost warning: the TLS reference pass is ~48 detect() calls per holdout star (31 stars), each
+    ~20s -- roughly ~1-1.5h even at a handful of --workers. This is a one-time preregistered
+    endpoint run, not something to repeat casually; budget accordingly."""
     from meridia.evaluation.holdout import holdout_funnel_config, run_holdout_evaluation
 
     if not allow_holdout:
@@ -698,6 +740,11 @@ def evaluate_holdout(
             err=True,
         )
         raise typer.Exit(code=1)
+
+    typer.echo(
+        "Note: the TLS reference pass is the primary comparator and is the slow part of this "
+        "command (~1-1.5h even parallelized) -- see docs/ENDPOINT.md.",
+    )
 
     funnel_config = load_funnel_config(funnel_config_path)
     selection_config = (
@@ -722,14 +769,16 @@ def evaluate_holdout(
         holdout_funnel_config(funnel_config),
         budgets.max_candidate_runtime_seconds,
         max_workers=workers,
-        include_secondary_tls_like=include_secondary_tls_like,
+        include_secondary_bls=include_secondary_bls,
     )
     store.close()
 
     if report.no_candidate:
         typer.echo(
             "No candidate to evaluate: the best active archive cluster is still the BLS "
-            "baseline itself. Reported as a negative result, not BLS-vs-BLS."
+            "baseline itself (BLS still seeds the archive at generation 0, even though the "
+            "endpoint's comparator is now TLS). Reported as a negative result -- the search "
+            "produced nothing to compare."
         )
         return
 
@@ -738,28 +787,30 @@ def evaluate_holdout(
         f"({report.n_holdout_stars} holdout stars, q={report.q}) ..."
     )
     f_ent = f"{report.fitness_entrant:.3f}" if report.fitness_entrant is not None else "n/a"
-    f_bls = f"{report.fitness_bls:.3f}" if report.fitness_bls is not None else "n/a"
-    typer.echo(f"F(q={report.q}) -- entrant: {f_ent} | BLS baseline: {f_bls}")
+    f_tls = (
+        f"{report.fitness_reference_tls:.3f}" if report.fitness_reference_tls is not None else "n/a"
+    )
+    typer.echo(f"F(q={report.q}) -- entrant: {f_ent} | TLS reference: {f_tls}")
     if report.bootstrap is not None:
         b = report.bootstrap
         typer.echo(
-            f"Paired star bootstrap dF (entrant - BLS): {b.delta_observed:+.3f} "
+            f"Paired star bootstrap dF (entrant - TLS): {b.delta_observed:+.3f} "
             f"[{b.ci_lower:+.3f}, {b.ci_upper:+.3f}] 95% CI, p={b.p_value:.4f}, "
             f"n_stars={b.n_stars}, B={b.n_resamples}"
         )
     typer.echo(f"\nDecision (docs/ENDPOINT.md): {report.decision}")
 
     if report.secondary is not None:
-        f_tls = (
-            f"{report.secondary.fitness_tls_like:.3f}"
-            if report.secondary.fitness_tls_like is not None
+        f_bls = (
+            f"{report.secondary.fitness_bls:.3f}"
+            if report.secondary.fitness_bls is not None
             else "n/a"
         )
-        typer.echo(f"\n[Non-primary, contextual] F(q={report.q}) -- TLS-like: {f_tls}")
-        if report.secondary.bootstrap_vs_tls_like is not None:
-            b2 = report.secondary.bootstrap_vs_tls_like
+        typer.echo(f"\n[Non-primary, contextual] F(q={report.q}) -- BLS baseline: {f_bls}")
+        if report.secondary.bootstrap_vs_bls is not None:
+            b2 = report.secondary.bootstrap_vs_bls
             typer.echo(
-                f"[Non-primary] Paired star bootstrap dF (entrant - TLS-like): "
+                f"[Non-primary] Paired star bootstrap dF (entrant - BLS): "
                 f"{b2.delta_observed:+.3f} [{b2.ci_lower:+.3f}, {b2.ci_upper:+.3f}] 95% CI, "
                 f"p={b2.p_value:.4f}"
             )

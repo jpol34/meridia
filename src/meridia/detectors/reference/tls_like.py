@@ -1,22 +1,37 @@
 """TLS-like reference detector: BLS-seeded period search + template refit of the top peaks.
 
-Positive control for the F(q) measurement pipeline (Phase 5 of the archive-selection redesign).
-Deliberately NOT a full Transit Least Squares grid -- a whole-grid template search does not fit
-the funnel's per-star time target. Instead: the standard astropy BLS scan proposes peaks, and
-each surviving peak is (a) period-refined on a fine local BLS grid and (b) re-scored by a
-smoothed-trapezoid transit fit whose Delta-chi-squared against a flat model is the detection
-statistic. The refit both re-ranks peaks (a true transit fits the template far better than a
-same-power noise dip, so a rank-3 BLS peak can become the top candidate) and yields scores that
-are near zero on transit-free control curves, which is exactly what matched-FPR thresholding
+**Demoted 2026-09-09** -- this is no longer docs/ENDPOINT.md's reference detector. That role now
+belongs to `detectors/reference/tls_reference.py`, wrapping the REAL `transitleastsquares`
+package. This module is RETAINED for two reasons: (1) provenance -- existing `archive`/
+`reference_cache` rows from completed benchmark runs store `inspect.getsource(tls_like)`, and
+deleting the module would orphan that source; (2) it remains genuinely useful as a fast
+(~0.7s/star), in-budget, hand-rolled local sanity control, distinct from the real package's
+~20s/call cost -- see `tests/test_tls_like.py`.
+
+Originally built as a positive control for the F(q) measurement pipeline (Phase 5 of the
+archive-selection redesign), when the real package was deliberately excluded from a per-candidate
+time budget it was never designed for (see the "Do not import transitleastsquares" note below --
+that constraint is FILE-SCOPED, about staying in-budget for a per-candidate comparison; it does
+not apply project-wide, and the real package is now used, non-sandboxed, one-time, in
+`tls_reference.py`). Deliberately NOT a full Transit Least Squares grid -- a whole-grid template
+search does not fit the funnel's per-star time target. Instead: the standard astropy BLS scan
+proposes peaks, and each surviving peak is (a) period-refined on a fine local BLS grid and (b)
+re-scored by a smoothed-trapezoid transit fit whose Delta-chi-squared against a flat model is the
+detection statistic. The refit both re-ranks peaks (a true transit fits the template far better
+than a same-power noise dip, so a rank-3 BLS peak can become the top candidate) and yields scores
+that are near zero on transit-free control curves, which is exactly what matched-FPR thresholding
 rewards.
 
-Interpretation contract (docs/ENDPOINT.md): this detector beating BLS under F(q) validates the
-pipeline; it failing indicts this hand-rolled reference, not the metric. Its code must never
-reach an LLM prompt.
+Interpretation contract, as a LOCAL sanity control (not the endpoint): this detector beating BLS
+under F(q) is a quick pipeline sanity check; it failing indicts this hand-rolled reference, not
+the metric. Its code must never reach an LLM prompt -- same quarantine as `tls_reference.py`, see
+that module's docstring.
 
 Allowed dependencies mirror the candidate sandbox allowlist (numpy/scipy/astropy) even though
 this runs trusted and in-process -- the control is only an honest comparison if it plays by the
-same rules. Do not import transitleastsquares.
+same rules. Do not import transitleastsquares INTO THIS FILE specifically -- it stays a pure
+BLS/scipy approximation so its ~0.7s/star cost profile (and its role as an independent check on
+the real-package reference) doesn't change.
 """
 
 from __future__ import annotations
