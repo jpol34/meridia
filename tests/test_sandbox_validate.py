@@ -157,6 +157,40 @@ def test_widened_stdlib_denylist_rejects_dangerous_modules():
         assert violations, f"{module} should be rejected"
 
 
+def test_scipy_submodules_are_allowed():
+    """Regression test: scipy's whole namespace (including submodules like scipy.optimize) is
+    already in THIRD_PARTY_ALLOWED, and _pre_import_candidate_modules (sandbox/worker.py) already
+    pre-imports whatever dotted path a candidate references generically -- so a dotted submodule
+    import needs no special-casing in the allowlist itself. Pins Phase 3.3's confirmation of this."""
+    for source in (
+        "import scipy.optimize\nDETECTOR = None\n",
+        "from scipy.optimize import minimize\nDETECTOR = None\n",
+    ):
+        assert validate_candidate_source(source) == []
+
+
+def test_pywt_is_allowed():
+    """Phase 3.3: pywt (PyWavelets) added to THIRD_PARTY_ALLOWED as the natural detrending/
+    whitening axis the allowlist previously blocked outright -- same pure-compute risk profile as
+    scipy/sklearn."""
+    for source in (
+        "import pywt\nDETECTOR = None\n",
+        "from pywt import wavedec\nDETECTOR = None\n",
+    ):
+        assert validate_candidate_source(source) == []
+
+
+def test_numba_is_still_rejected():
+    """Phase 3.3: numba was considered and deliberately deferred, not added -- see the comment
+    block above THIRD_PARTY_ALLOWED in sandbox/validate.py for the reasoning (determinism: numba's
+    nopython-mode np.random keeps separate per-thread state unreachable from the sandbox's
+    per-item RNG seeding; parallel=True/prange nondeterminism; repeated per-item JIT compile cost
+    against a tight per-item timeout). This test pins that a future change to allow it is
+    deliberate, not accidental."""
+    violations = validate_candidate_source("import numba\nDETECTOR = None\n")
+    assert any("numba" in v for v in violations)
+
+
 def test_bare_name_reference_check_stays_scoped_to_small_set():
     """The bare-Name-reference check must only fire for the small, explicit
     FORBIDDEN_NAME_REFERENCES set, NOT the ~100-name STDLIB_DENYLIST -- otherwise a candidate with

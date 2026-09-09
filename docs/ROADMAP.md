@@ -185,11 +185,22 @@ artifacts that would silently corrupt any of the later phases if left in place.
   invariance (same period recovered under a time-shifted input), determinism (identical output on
   identical input called twice). Converts several silent "wrong idea" outcomes into typed, actionable
   "broken code" outcomes.
-- **3.3 Widen the sandbox allowlist deliberately**, not just the stdlib fix in 0.5 — add `scipy.optimize`
-  (already technically allowed, confirm), consider `pywt` (wavelets) and `numba` (JIT, if the
-  determinism/sandboxing implications are worked through) as candidates get more numerically ambitious.
-  Current allowlist is already stricter than FunSearch/AlphaEvolve/OpenEvolve's philosophy — that's fine
-  as a starting posture, not as a permanent ceiling.
+- **3.3 Widen the sandbox allowlist deliberately**, not just the stdlib fix in 0.5 — `scipy.optimize` was
+  confirmed already allowed (no code change needed; `scipy`'s whole namespace, including submodules like
+  `scipy.optimize`, was already in `THIRD_PARTY_ALLOWED`, and `_pre_import_candidate_modules` already
+  pre-imports whatever dotted path a candidate references, so no per-submodule special-casing was ever
+  needed). `pywt` (PyWavelets) has been added to `THIRD_PARTY_ALLOWED` and `pyproject.toml` — same
+  pure-compute risk profile as scipy/sklearn, no process/network/filesystem primitive reachable through
+  it, giving candidates the detrending/whitening axis wavelets provide. `numba` (JIT) was considered and
+  deliberately deferred, not added: its nopython-mode `np.random` keeps separate per-thread state
+  unreachable from `sandbox/worker.py`'s per-item RNG seeding, breaking the determinism contract several
+  downstream mechanisms rely on; `parallel=True`/`prange` is separately nondeterministic by construction;
+  and the sandbox execs each candidate fresh per work item, so JIT compile cost would be paid repeatedly
+  against `configs/funnel.yaml`'s 20.0s per-item timeout, a budget `configs/budgets.railway.yaml` already
+  documents as tight (114/10,020 evals hit that timeout in one real arm under concurrency contention).
+  See the comment above `THIRD_PARTY_ALLOWED` in `sandbox/validate.py` for the full reasoning and revisit
+  trigger. Current allowlist is already stricter than FunSearch/AlphaEvolve/OpenEvolve's philosophy —
+  that's fine as a starting posture, not as a permanent ceiling.
 - **3.4 Schema/infra is explicitly open for expansion**: new archive/candidate columns, new tables
   (per-stage source hashes, failure-artifact storage, real-planet validation results — see Phase 5),
   larger `population`/`max_concurrent_candidates`/`generations` configs, whatever the above phases
