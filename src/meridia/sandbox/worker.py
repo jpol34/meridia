@@ -23,8 +23,28 @@ like `pandas.io.common.os`), the function it calls is already neutered.
 
 Import order matters: everything this worker itself legitimately needs (numpy/scipy/pandas/
 astropy, reading the candidate source, loading the input npz) happens BEFORE neutering, using a
-captured reference to the real `open` builtin so the worker's own final output write still works
-after the patch is applied.
+reference to the real `open` builtin so the worker's own final output write still works after the
+patch is applied.
+
+Phase 4.2 (confirmed live sandbox escape, fixed here): the real `open`/`os.open` references used
+to be plain module-level globals (`_REAL_OPEN`/`_REAL_OS_OPEN`). That is a real, working escape --
+reachable NOT only via `import meridia.sandbox.worker as w; w._REAL_OPEN(...)` (closed by
+`sandbox/validate.py`'s tightened `meridia.*` import allowlist), but also via
+`typing.sys.modules["__main__"]._REAL_OPEN(...)`, with no forbidden import at all: this worker is
+launched via `python -m meridia.sandbox.worker`, so it IS `sys.modules["__main__"]`, and
+`typing.sys` is an already-allowed attribute chain no import-allowlist check can see (it's not an
+`ast.Import`/`ast.ImportFrom` node). Fixed by never binding the real `open`/`os.open` to ANY
+module-level name in the first place: `_make_file_guards()` below captures them as closure-local
+variables of a single factory call made once, from inside `main()`, and hands back only (a) the
+write-guarded wrappers actually installed onto `os`/`builtins`, and (b) two narrowly-scoped
+closures (`read_candidate_source`, `write_json_result`) that stay local to `main()`'s own stack
+frame and are threaded through `_run`/`_run_persistent` as explicit parameters -- never assigned
+to a module or `__main__` attribute. `dir()`/`vars()`/`getattr()` on this module (or on
+`sys.modules["__main__"]`) cannot find the real open/os.open by any name, before or after
+`_neuter_dangerous_callables` runs. (The remaining, much narrower closure-cell-introspection route
+to the same functions -- reading `__closure__[i].cell_contents` off `guarded_open`/`guarded_os_
+open` once *those* are reachable -- is blocked at Stage 0 by `sandbox/validate.py`'s
+`FORBIDDEN_DUNDER_ATTRS`, not eliminated at the language level; see that module's comment.)
 """
 
 from __future__ import annotations
@@ -42,9 +62,6 @@ import socket
 import subprocess
 import sys
 import time as time_module
-
-_REAL_OPEN = builtins.open
-_REAL_OS_OPEN = os.open
 
 _MAX_METADATA_BYTES = 2048
 
@@ -77,28 +94,67 @@ def _blocked(*_args, **_kwargs):
     raise SandboxViolation("blocked call inside sandboxed candidate code")
 
 
-def _guarded_os_open(path, flags, *args, **kwargs):
-    if flags & _OS_WRITE_FLAGS:
-        from meridia.sandbox.errors import SandboxViolation
+def _make_file_guards():
+    """Factory, called exactly ONCE per process, from inside `main()` (see module docstring's
+    "Phase 4.2" section for why). Captures the real, unguarded `open`/`os.open` as closure-local
+    variables of THIS function only -- they are never assigned to a module-level name here or
+    anywhere else, so no `getattr(meridia.sandbox.worker, ...)` / `getattr(sys.modules["__main__"],
+    ...)` lookup, by any name, can retrieve them.
 
-        raise SandboxViolation("blocked write-mode os.open inside sandboxed candidate code")
-    return _REAL_OS_OPEN(path, flags, *args, **kwargs)
+    Returns `(guarded_open, guarded_os_open, read_candidate_source, write_json_result)`:
+      - `guarded_open`/`guarded_os_open`: installed onto `builtins.open`/`io.open`/`os.open` by
+        `_neuter_dangerous_callables` below. Safe to be reachable there -- that's their intended,
+        public role -- since they enforce the write-mode block on every call, not just when called
+        through a particular name.
+      - `read_candidate_source`/`write_json_result`: narrow, single-purpose closures over the real
+        open, kept local to `main()`'s own call frame and threaded through `_run`/`_run_persistent`
+        as explicit parameters -- never bound to a module attribute. These are the only two
+        legitimate uses of the raw, unguarded open in this file: loading candidate source before
+        neutering, and writing the final one-shot-mode result after it.
+
+    Calling this factory a second time (e.g. if candidate code somehow reached it, which it
+    cannot -- `_make_file_guards` itself is not in `_restricted_builtins()`'s namespace and is only
+    invoked from `main()`, before any candidate code runs) would be harmless even so: by the time
+    candidate code executes, `_neuter_dangerous_callables` has already run, so `builtins.open`/
+    `os.open` are already the guarded wrappers from the FIRST call -- a fresh call would only
+    recapture those already-guarded wrappers as its own "real_open"/"real_os_open", not the
+    original pristine functions, since `builtins.open` and `os.open` are read fresh at call time
+    from the (by-then-patched) module objects.
+    """
+    real_open = builtins.open
+    real_os_open = os.open
+
+    def guarded_os_open(path, flags, *args, **kwargs):
+        if flags & _OS_WRITE_FLAGS:
+            from meridia.sandbox.errors import SandboxViolation
+
+            raise SandboxViolation("blocked write-mode os.open inside sandboxed candidate code")
+        return real_os_open(path, flags, *args, **kwargs)
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        mode_str = mode if isinstance(mode, str) else "rb"
+        stripped = mode_str.replace("b", "").replace("t", "").replace("U", "")
+        if any(ch in _WRITE_MODE_CHARS for ch in stripped):
+            from meridia.sandbox.errors import SandboxViolation
+
+            raise SandboxViolation("blocked write-mode open() inside sandboxed candidate code")
+        return real_open(file, mode, *args, **kwargs)
+
+    def read_candidate_source(path: str) -> str:
+        with real_open(path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    def write_json_result(path: str, data: dict) -> None:
+        with real_open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    return guarded_open, guarded_os_open, read_candidate_source, write_json_result
 
 
-def _guarded_open(file, mode="r", *args, **kwargs):
-    mode_str = mode if isinstance(mode, str) else "rb"
-    stripped = mode_str.replace("b", "").replace("t", "").replace("U", "")
-    if any(ch in _WRITE_MODE_CHARS for ch in stripped):
-        from meridia.sandbox.errors import SandboxViolation
-
-        raise SandboxViolation("blocked write-mode open() inside sandboxed candidate code")
-    return _REAL_OPEN(file, mode, *args, **kwargs)
-
-
-def _neuter_dangerous_callables() -> None:
+def _neuter_dangerous_callables(guarded_open, guarded_os_open) -> None:
     os.system = _blocked
     os.popen = _blocked
-    os.open = _guarded_os_open
+    os.open = guarded_os_open
     os.remove = _blocked
     os.unlink = _blocked
     os.rename = _blocked
@@ -138,8 +194,8 @@ def _neuter_dangerous_callables() -> None:
     shutil.copyfile = _blocked
     shutil.move = _blocked
 
-    io.open = _guarded_open
-    builtins.open = _guarded_open
+    io.open = guarded_open
+    builtins.open = guarded_open
 
 
 def _sanitize_metadata(metadata: dict) -> tuple[dict, bool]:
@@ -254,17 +310,28 @@ def _load_npz(input_path: str):
     return time, flux, flux_err
 
 
-def _run(candidate_path: str, input_path: str) -> dict:
+def _run(
+    candidate_path: str,
+    input_path: str,
+    *,
+    read_candidate_source,
+    guarded_open,
+    guarded_os_open,
+) -> dict:
     """One-shot mode body: read candidate + input, neuter, run once. Untouched by the persistent-
-    mode addition below -- this is still exactly what `run_candidate_in_sandbox` invokes."""
+    mode addition below -- this is still exactly what `run_candidate_in_sandbox` invokes.
+
+    `read_candidate_source`/`guarded_open`/`guarded_os_open` come from `main()`'s single
+    `_make_file_guards()` call (Phase 4.2) -- passed explicitly rather than read off a module
+    global so the real open/os.open are never reachable as a module attribute. See module
+    docstring."""
     import meridia.detectors.base  # noqa: F401 -- always needed for the DETECTOR contract
 
-    with _REAL_OPEN(candidate_path, "r", encoding="utf-8") as f:
-        candidate_source = f.read()
+    candidate_source = read_candidate_source(candidate_path)
 
     _pre_import_candidate_modules(candidate_source)
     time, flux, flux_err = _load_npz(input_path)
-    _neuter_dangerous_callables()
+    _neuter_dangerous_callables(guarded_open, guarded_os_open)
     return _run_detection(candidate_source, time, flux, flux_err)
 
 
@@ -281,7 +348,13 @@ def _cap_captured(data: bytes) -> tuple[str, bool]:
     return text, truncated
 
 
-def _run_persistent(candidate_path: str) -> None:
+def _run_persistent(
+    candidate_path: str,
+    *,
+    read_candidate_source,
+    guarded_open,
+    guarded_os_open,
+) -> None:
     """Persistent-mode main loop (2026-08-23, pool-per-candidate work). See module docstring.
 
     fd-level stdout/stderr redirection, not `contextlib.redirect_stdout` -- that only swaps
@@ -296,8 +369,7 @@ def _run_persistent(candidate_path: str) -> None:
     """
     import meridia.detectors.base  # noqa: F401 -- always needed for the DETECTOR contract
 
-    with _REAL_OPEN(candidate_path, "r", encoding="utf-8") as f:
-        candidate_source = f.read()
+    candidate_source = read_candidate_source(candidate_path)
     _pre_import_candidate_modules(candidate_source)
 
     import tempfile
@@ -309,7 +381,7 @@ def _run_persistent(candidate_path: str) -> None:
     os.dup2(capture_stdout.fileno(), 1)
     os.dup2(capture_stderr.fileno(), 2)
 
-    _neuter_dangerous_callables()
+    _neuter_dangerous_callables(guarded_open, guarded_os_open)
 
     while True:
         line = sys.stdin.readline()
@@ -365,8 +437,18 @@ def _run_persistent(candidate_path: str) -> None:
 
 
 def main() -> None:
+    # Phase 4.2: the ONE place `_make_file_guards()` is called. Its return values -- including the
+    # real, unguarded open/os.open, captured only in the closures below -- live as locals of THIS
+    # function only; nothing here is assigned to a module-level name. See module docstring.
+    guarded_open, guarded_os_open, read_candidate_source, write_json_result = _make_file_guards()
+
     if len(sys.argv) >= 3 and sys.argv[1] == "--persistent":
-        _run_persistent(sys.argv[2])
+        _run_persistent(
+            sys.argv[2],
+            read_candidate_source=read_candidate_source,
+            guarded_open=guarded_open,
+            guarded_os_open=guarded_os_open,
+        )
         return
 
     if len(sys.argv) != 4:
@@ -374,9 +456,14 @@ def main() -> None:
         sys.exit(2)
 
     candidate_path, input_path, output_path = sys.argv[1:4]
-    result = _run(candidate_path, input_path)
-    with _REAL_OPEN(output_path, "w", encoding="utf-8") as f:
-        json.dump(result, f)
+    result = _run(
+        candidate_path,
+        input_path,
+        read_candidate_source=read_candidate_source,
+        guarded_open=guarded_open,
+        guarded_os_open=guarded_os_open,
+    )
+    write_json_result(output_path, result)
 
 
 if __name__ == "__main__":

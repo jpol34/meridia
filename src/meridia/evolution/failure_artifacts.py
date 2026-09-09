@@ -79,6 +79,42 @@ _ERROR_KIND_MATCHERS: list[tuple[str, FailureKind]] = [
 
 _HYPOTHESIS_CAP_CHARS = 160
 
+# Phase 4.2: `stderr_tail` used to forward whatever the candidate subprocess printed to stderr,
+# verbatim, into the NEXT generation's prompt (see `render_failure_artifacts` below) -- a real
+# prompt-injection-into-the-LLM-context channel, structurally at odds with this project's "never
+# expose raw evaluation/injection code to the LLM" mandate. Combined with any file-read capability
+# a candidate has (worker.py's read-allowed file-access policy, or the separately-documented,
+# still-accepted `typing.sys.modules["_io"].open` residual -- see sandbox/validate.py's module
+# docstring), a candidate could read forbidden source and print() it to stderr, which would then be
+# echoed straight into the next generation's prompt.
+#
+# Fix, scoped deliberately narrow: only pass stderr through if it actually LOOKS like a Python
+# traceback/exception -- the genuine "help the LLM debug a real crash" use case this field exists
+# for (see docs/phase1_plan_draft.md section 1.3) -- anything else is replaced with a short,
+# generic marker. This preserves real crash-debugging value while closing the arbitrary-print
+# exfiltration channel; it does not attempt to detect a *disguised* traceback (e.g. suspicious text
+# formatted to merely resemble one), which is out of scope for this pass.
+_TRACEBACK_HEADER = "Traceback (most recent call last):"
+# A short, single-line exception summary -- e.g. "ValueError: array must not contain infs or NaNs"
+# -- the other real shape stderr commonly takes here (worker.py's own uncaught-exception handling
+# mostly returns these via the `error` field rather than printing to stderr, but library-level
+# warnings/exceptions printed directly can still take this shape). Capped at a generous length so
+# an attacker can't smuggle a long exfiltration payload merely by prefixing it with "Error: ".
+_EXCEPTION_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning)\b(?::.*)?$")
+_MAX_BARE_EXCEPTION_LINE_CHARS = 200
+_SUPPRESSED_STDERR_MARKER = "[stderr output suppressed - not a standard traceback]"
+
+
+def _looks_like_traceback(collapsed_stderr: str) -> bool:
+    if collapsed_stderr.startswith(_TRACEBACK_HEADER):
+        return True
+    if (
+        len(collapsed_stderr) <= _MAX_BARE_EXCEPTION_LINE_CHARS
+        and _EXCEPTION_LINE_RE.match(collapsed_stderr) is not None
+    ):
+        return True
+    return False
+
 
 def classify_failure_kind(status: str, stage: str, error: str | None) -> FailureKind:
     """Pure function on `(status, stage, error)` -- no I/O, table-driven against the real sandbox
@@ -137,6 +173,8 @@ def _tail_stderr(stderr: str | None, stderr_tail_chars: int) -> str | None:
     collapsed = _collapse_whitespace(stderr)
     if not collapsed:
         return None
+    if not _looks_like_traceback(collapsed):
+        return _SUPPRESSED_STDERR_MARKER
     return collapsed[-stderr_tail_chars:] if stderr_tail_chars > 0 else ""
 
 

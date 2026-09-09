@@ -16,7 +16,12 @@ from meridia.llm.prompts import (
     extract_approach,
     extract_hypothesis_and_code,
 )
-from meridia.sandbox.validate import ALLOWED_IMPORT_ROOTS, STDLIB_DENYLIST, THIRD_PARTY_ALLOWED
+from meridia.sandbox.validate import (
+    ALLOWED_IMPORT_ROOTS,
+    STDLIB_DENYLIST,
+    THIRD_PARTY_ALLOWED,
+    validate_candidate_source,
+)
 
 
 def test_build_program_block_includes_pauc_gate_note_when_provided():
@@ -324,7 +329,13 @@ _SENTENCE_NAMES_DENIED = {
 
 
 def test_allowlist_sentence_matches_validate_py():
-    for name in _SENTENCE_NAMES_ALLOWED:
+    # "meridia" is checked separately below -- Phase 4.2 gave it its own full-dotted-path check
+    # (MERIDIA_ALLOWED_MODULES/_meridia_import_allowed in validate.py) instead of root-only
+    # ALLOWED_IMPORT_ROOTS/THIRD_PARTY_ALLOWED membership, precisely because root-only matching for
+    # "meridia" was the confirmed sandbox escape this phase fixed (`import meridia.sandbox.worker`
+    # passing Stage 0). It's still named in the SYSTEM_PROMPT sentence (candidates do legitimately
+    # import `meridia.detectors.base`), just verified through a different mechanism now.
+    for name in _SENTENCE_NAMES_ALLOWED - {"meridia"}:
         assert name in ALLOWED_IMPORT_ROOTS, (
             f"SYSTEM_PROMPT names {name!r} as allowed but it is not in "
             "sandbox.validate.ALLOWED_IMPORT_ROOTS"
@@ -337,9 +348,20 @@ def test_allowlist_sentence_matches_validate_py():
         assert name not in ALLOWED_IMPORT_ROOTS
 
     # The named third-party libraries are literally covered by THIRD_PARTY_ALLOWED (not merely
-    # importable stdlib roots of the same name).
-    for name in ("numpy", "scipy", "astropy", "sklearn", "pandas", "meridia"):
+    # importable stdlib roots of the same name). "meridia" is deliberately NOT in
+    # THIRD_PARTY_ALLOWED (see above) -- instead confirm the one import candidates actually need
+    # (`meridia.detectors.base`, per the sentence's own promise) passes Stage 0, while the module
+    # that produced the confirmed escape does not.
+    for name in ("numpy", "scipy", "astropy", "sklearn", "pandas"):
         assert name in THIRD_PARTY_ALLOWED
+    assert "meridia" not in THIRD_PARTY_ALLOWED
+    assert (
+        validate_candidate_source(
+            "from meridia.detectors.base import Candidate, DetectionResult\nDETECTOR = None\n"
+        )
+        == []
+    )
+    assert validate_candidate_source("import meridia.sandbox.worker\nDETECTOR = None\n") != []
 
     # Every named-allowed module is actually named in the sentence text, and vice versa for a
     # representative sample -- catches a copy/paste edit that changes the prose but not this list.
