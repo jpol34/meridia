@@ -501,6 +501,72 @@ a real safeguard, it's a trap for whoever forgets. Land a signal here only once 
   xfail on PR #95) — no MAST download or full 100-star run was triggered by any test, only small
   local fixtures/mocks, matching this project's cost discipline for agent-driven work.
 
+## Phase 5.5 — Promotion-gate hardening against real-data degeneracy (found by Phase 5.0's live run)
+
+Phase 5.0's first real live `reliability-check` run (2026-09-09) found the then-current champion
+(`candidate_id=245`, `RedNoiseCorrectedBLSDetector`, promoted 2026-08-25) is completely degenerate
+on real, non-injected light curves: `scr_variant_far`/`inverted_far`/`inverted_scrambled_far` all
+1.000 against a target of 0.10, while the paired BLS baseline correctly landed at ~0.101 in the same
+run. Root cause (confirmed by reading the actual candidate source and archive row, not inferred):
+the detector has a fallback path that hardcodes `score=0.01` whenever its red-noise-corrected SNR
+computation fails to produce a usable value for every candidate period — a case that triggers on
+almost every real/scrambled/inverted light curve (no coherent periodic dip to find) but rarely on
+synthetic injections (which have one by construction). The archive's stage3-derived detection
+threshold landed on that exact same 0.01 fallback value, and the reliability-check's independently
+re-derived threshold landed on it too — a massive tie between "threshold" and "the value nearly
+every real-noise realization scores," which is why FAR came back at ~1.0 instead of ~q. Recall on
+synthetic weak/moderate/easy tiers (0.266/0.745/1.0) was good enough for a fitness score of 0.505 to
+promote it anyway.
+
+**This is not just a bug in one candidate — it's a real gap in the promotion pipeline**: nothing in
+`fitness.py::matched_fpr_threshold`/`fitness()` checks whether the derived threshold sits on a
+degenerate tied mass in the candidate's own score distribution, so any future candidate with a
+similar "silently degrade to a constant when the real analysis is inconclusive" pattern would clear
+promotion the same way. `champion_reeval` (Phase 4.1) would not have caught this either — it only
+re-scores under a fresh *synthetic* seed, which is exactly the domain this failure doesn't show up
+in. External research (LLM-evolutionary program search: AlphaEvolve/OpenEvolve-style reward-hacking
+reports, GenProg's classic "return an empty list" exploit of a technicality in how test cases are
+constructed; astronomy: Vio et al.'s series on matched-filter false-alarm-probability
+misestimation under non-Gaussian noise, and the Kepler DR25 reliability methodology this project
+already mirrors) confirms this is a well-documented, recurring failure class in both fields, not an
+unusual one-off — see this session's research for full citations.
+
+**Does not fix candidate 245 itself** — demoting/replacing the currently-promoted degenerate
+champion is a separate, one-time action, not part of this phase's scope (this phase is about
+preventing recurrence).
+
+- **5.5-A: cheap early per-candidate real-noise degeneracy tripwire.** Extend the roadmap's
+  already-planned-but-unbuilt Phase 3.2 "constant-score rejection" property check from "detector
+  always returns the exact same score" to "detector's score distribution has an anomalous tied mass
+  at any single value" (the actual failure mode found here — not fully constant, just a dominant
+  tie). Run this against a small, locally-cached sample of real (unlabeled, no injection needed)
+  light curves at the cheapest point in the pipeline that's practical (stage1-ish), so it costs
+  near-nothing per candidate and never touches MAST in the hot loop. Also surface the sandbox's
+  existing `meta["fallback"]`-style diagnostic metadata (already computed by some detectors,
+  currently discarded) wherever it's cheap to do so — this specific bug would have been visible
+  immediately if that flag reached anywhere a human or the fitness function could see it.
+- **5.5-B: gate promotion on a real-data sanity check, not just an end-of-run report.** Both
+  Phase 4.3's reliability-check (real-noise false-alarm rate) and Phase 5.1's `real-planet-recall`
+  (real confirmed-TOI recall) already exist and already check against real, non-injected/non-
+  synthetic data — the user's own instinct here (independently arrived at) is already built, the
+  gap is that neither runs until a milestone/end-of-run, well after a bad candidate has already been
+  promoted. Move (or add a cheaper subset-based version of) a real-data sanity gate to run *before*
+  a promotion is finalized, not just after. Cost-aware: promotions are far rarer than per-candidate
+  evaluations, so the existing ~636s/46-star reliability-check cost is plausibly affordable per
+  promotion event even unchanged; a cheaper subset (e.g. the open real-planet-set split, or a
+  smaller VALIDATION sample) is the fallback if it isn't.
+- **5.5-C: reset, don't surgically fix, the existing archive.** No real search has run under
+  production stakes yet — this is a pre-production system finding a real gap in itself, which is
+  the point of Phase 5. Once 5.5-A/B's guardrails land, wipe the archive DB (`evolve.db` and its
+  `archive`/`candidates`/`generations` tables — the whole thing, not a targeted delete of just
+  candidate 245's row) and start a fresh `evolve` run under the hardened gate, rather than trying to
+  carefully demote/replace one contaminated champion inside state that predates the fix. Simpler and
+  lower-risk than surgical cleanup, and avoids leaving other not-yet-discovered rot in the same
+  archive from before this gap was known about.
+- Sequencing: needs its own plan + adversarial `plan-review` pass before building (this is a real
+  change to the promotion gate, not a small fix) — do not build directly from this roadmap entry
+  alone.
+
 ## Phase 6 — Beyond evolution: actually searching for a real exoplanet (the point of all of this)
 
 Not previously part of any plan — added because of the reframed goal.
