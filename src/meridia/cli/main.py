@@ -917,6 +917,117 @@ def reliability_check_command(
     typer.echo(format_reliability_report(report))
 
 
+@app.command(name="real-planet-recall")
+def real_planet_recall_command(
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/meridia/datasets/smoke.json"),
+        help="Manifest produced by prepare-data. Must be the SAME manifest the campaign being "
+        "checked was searched on -- champion selection resolves the archive scope from "
+        "(manifest, funnel-config, seed), so a different manifest silently finds no candidate. "
+        "Also used for the real-planet set's manifest-disjointness check.",
+    ),
+    real_planet_set_path: Path = typer.Option(
+        Path("datasets/real_planets.json"),
+        "--real-planet-set",
+        help="Phase 5.1-A frozen real-confirmed-planet validation set (data/real_planet_set.py).",
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"),
+        "--funnel-config",
+        help="The SEARCH-time funnel config the campaign used (for archive-scope resolution and "
+        "per_star_timeout_seconds only).",
+    ),
+    selection_config_path: Path = typer.Option(
+        Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
+    ),
+    seed: int = typer.Option(42, help="Must match the campaign's --seed"),
+    allow_sealed: bool = typer.Option(
+        False,
+        "--allow-sealed",
+        help="Required to score against the sealed majority subset of the real-planet set "
+        "(mirrors --allow-holdout / RealPlanetSet.sealed_stars's own gate). Without this, only "
+        "the small 'open' dev-iteration subset is scored.",
+    ),
+    scope_key_override: str | None = typer.Option(
+        None,
+        "--scope-key",
+        help="Advanced override of the derived scope key, same validation as "
+        "reliability-check's --scope-key: its manifest_hash component must match "
+        "_hash_manifest(manifest) for the manifest actually loaded via --dataset-manifest.",
+    ),
+) -> None:
+    """Phase 5.2 (docs/ROADMAP.md): score a scope's current archive champion against the real
+    confirmed-planet validation set (Phase 5.1), stratified by observed-event-count, reporting
+    each stratum's recall with a Wilson CI and banded against the field's ~50-60% few-transit
+    completeness ceiling (5.2-A/B) -- plus each star's real-vs-synthetic-twin divergence (5.1-D),
+    surfaced in this same report rather than as separate work. Real (open-set) light curves are
+    downloaded via `download_light_curve`/`clean_light_curve`, the same path `prepare-data` uses.
+    Sealed stars require --allow-sealed."""
+    from meridia.data.real_planet_set import load_real_planet_set
+    from meridia.evaluation.real_planet_recall import (
+        format_real_planet_recall_report,
+        run_real_planet_recall,
+    )
+    from meridia.evolution.loop import _hash_manifest
+    from meridia.preprocessing.clean import clean_light_curve
+
+    funnel_config = load_funnel_config(funnel_config_path)
+    selection_config = (
+        load_selection_config(selection_config_path)
+        if selection_config_path.exists()
+        else SelectionConfig()
+    )
+    manifest = DatasetManifest.load(dataset_manifest)
+    real_planet_set = load_real_planet_set(real_planet_set_path, manifest)
+
+    if scope_key_override is not None:
+        override_manifest_hash = scope_key_override.split(":", 1)[0]
+        actual_manifest_hash = _hash_manifest(manifest)
+        if override_manifest_hash != actual_manifest_hash:
+            typer.echo(
+                f"--scope-key {scope_key_override!r}: its manifest_hash component "
+                f"({override_manifest_hash}) does not match _hash_manifest(manifest) for the "
+                f"manifest loaded from {dataset_manifest} ({actual_manifest_hash}). Refusing to "
+                "proceed -- see reliability-check's identical guard.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        scope_key = scope_key_override
+    else:
+        scope_key = scope_key_for(manifest, funnel_config, seed)
+    typer.echo(f"Scope: {scope_key}")
+
+    def _light_curve_provider(star):
+        lc = download_light_curve(star.tic_id, cache_dir)
+        time_arr, flux_arr, flux_err, _report = clean_light_curve(lc)
+        return time_arr, flux_arr, flux_err
+
+    store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
+    store.init_schema()
+    report = run_real_planet_recall(
+        store,
+        scope_key,
+        selection_config,
+        seed,
+        real_planet_set,
+        _light_curve_provider,
+        funnel_config.per_star_timeout_seconds,
+        allow_sealed=allow_sealed,
+        tmp_dir_root=Path(cache_dir) / "sandbox_tmp",
+    )
+    store.close()
+
+    if report is None:
+        typer.echo(
+            "No candidate to check: this scope's archive has no sampleable entries at all "
+            "(nothing has ever been seeded into it)."
+        )
+        return
+
+    typer.echo(format_real_planet_recall_report(report))
+
+
 @app.command(name="replay-candidate")
 def replay_candidate(
     candidate_id: int = typer.Argument(
