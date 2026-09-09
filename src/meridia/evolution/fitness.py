@@ -9,8 +9,9 @@ Why F(q) exists: the legacy `recall_score` counts a row recovered whenever the t
 candidate's period matches ground truth, with NO score threshold -- so a detector that always
 returns its best guess "detects" everything it can, and nothing in selection rewards score
 contrast between real signals and signal-free curves (the axis on which TLS-style improvements
-actually live). F(q) thresholds each candidate's detections at the (1-q) quantile of its OWN
-control-case score distribution -- the Hippke & Heller (2019) matched-FPR protocol -- so recall
+actually live). F(q) thresholds each candidate's detections against its OWN control-case score
+distribution, at the smallest observed control score whose strict exceedance rate is <= q (see
+`matched_fpr_threshold`) -- the Hippke & Heller (2019) matched-FPR protocol -- so recall
 is only claimed at a controlled false-alarm rate RELATIVE TO THAT CANDIDATE, resisting the
 specific gaming vector of a candidate that inflates recall by scoring everything highly.
 
@@ -177,21 +178,73 @@ def partial_auc(stage3_raw_rows: list[dict], q: float) -> float | None:
 
 
 def matched_fpr_threshold(rows: list[dict], q: float) -> float | None:
-    """tau_q = the (1-q) quantile of this candidate's own control-score distribution, using the
-    "higher" interpolation (deterministic, conservative: the realized control false-alarm rate is
-    <= q, never above it). Returns None when there are no control rows at all -- fitness is then
-    undefined rather than silently unthresholded."""
+    """tau_q = the SMALLEST observed control score `v` such that `mean(s > v for s in controls)`
+    is `<= q`. Detections are counted with a STRICT comparison (`score > tau_q`, see
+    `_row_recovered`), so this construction makes the realized control false-alarm rate `<= q`
+    *by construction* rather than by a quantile approximation.
+
+    Why not a quantile. This used to be `np.quantile(controls, 1 - q, method="higher")` paired
+    with a non-strict `score >= tau`, described as "conservative: the realized false-alarm rate is
+    <= q". That claim was false whenever the control distribution carries a tied point-mass at the
+    selected quantile: `>=` admits the ENTIRE tied mass as "detections", so a detector that
+    degrades to a constant fallback score on real/signal-free data reads a realized FAR of ~1.0
+    while nominally being thresholded at q. That is not hypothetical -- it is exactly how
+    candidate 245 was promoted with `scr_variant_far == 1.000` (docs/ROADMAP.md Phase 5.5). The
+    tie is the whole failure mode, so the fix has to be stated in terms of the realized rate, not
+    an interpolation rule.
+
+    Algorithm (O(n log n), one sort -- no scan over unique values). Sort the `n` control scores
+    DESCENDING and take `tau = sorted_desc[k]` where `k = floor(q * n)` (clamped to `n - 1`):
+      * at most `k` scores are strictly greater than `sorted_desc[k]` (only the entries ahead of
+        it can be, and entries tied with it never are), so `mean(s > tau) <= k / n <= q`; and
+      * for any observed `v < sorted_desc[k]`, at least `k + 1` scores are strictly greater, and
+        `k + 1 > q * n`, so no smaller observed value satisfies the bound.
+    `k = floor(q * n)` is computed in floating point; if the product rounds down across an
+    integer boundary the chosen `k` is one lower than ideal, which only ever makes `tau` larger,
+    i.e. errs on the conservative side of the bound. `v = max(controls)` always satisfies the
+    condition (`mean(s > max) == 0`), so a valid threshold always exists.
+
+    What is and is not guaranteed. The bound is EXACT on the control set it was fit to: for the
+    returned tau, `mean(s > tau for s in control_scores(rows)) <= q` holds identically, for any
+    distribution shape including a fully-tied one. It is NOT a statistical promise about held-out
+    data -- a fresh draw of controls from the same detector can realize a higher false-alarm rate,
+    and no finite-sample threshold can rule that out. It is also not a claim about the injected
+    rows, which are scored against this same tau but play no part in deriving it.
+
+    Edge cases. No control rows at all -> None (fitness undefined, never silently unthresholded).
+    A single control row -> tau is that row's score (k = 0), so its realized FAR is 0. All
+    controls tied -> tau is the tied value and NOTHING at that value counts as a detection (the
+    degenerate case above, now scoring 0 recall instead of 1.0). `control_scores` maps a null
+    top_score to -inf (a correct non-detection), which participates normally; if every control is
+    -inf then tau is -inf and any finite score clears it, while the -inf controls themselves do
+    not (`-inf > -inf` is False), so the bound still holds. NaN control scores (never produced by
+    `control_scores` itself, which only maps None -> -inf and otherwise takes the row's float, but
+    reachable if a detector emits a NaN top_score) are treated as +inf: an unusable score is
+    counted as an exceedance rather than silently ordered arbitrarily by the sort, which biases
+    tau upward -- conservative, and loud if a detector starts emitting NaNs."""
     scores = control_scores(rows)
     if not scores:
         return None
-    return float(np.quantile(np.asarray(scores, dtype=float), 1.0 - q, method="higher"))
+    arr = np.asarray(scores, dtype=float)
+    # NaN -> +inf: conservative, and keeps the sort total (NaN has no order).
+    arr = np.where(np.isnan(arr), np.inf, arr)
+    n = arr.size
+    k = min(int(math.floor(q * n)), n - 1)
+    if k < 0:  # q < 0 is nonsense input; fall back to the strictest possible threshold.
+        k = 0
+    desc = np.sort(arr)[::-1]
+    return float(desc[k])
 
 
 def _row_recovered(row: dict, tau: float) -> bool:
+    """A row counts as a detection only on a STRICT `top_score > tau`. Strictness is load-bearing,
+    not stylistic: with `>=`, a control-score point-mass sitting exactly at tau (the degenerate
+    constant-fallback failure mode in docs/ROADMAP.md Phase 5.5) would be admitted wholesale and
+    the realized false-alarm rate `matched_fpr_threshold` constructs would not hold."""
     return (
         row["status"] in _RECOVERED_STATUSES
         and row["top_score"] is not None
-        and float(row["top_score"]) >= tau
+        and float(row["top_score"]) > tau
     )
 
 
@@ -389,9 +442,12 @@ def classify_miss(row: dict, tau: float) -> MissKind | None:
        misses from `stage3_raw_rows` alone; fixing it would mean sourcing crash info from
        `evaluation_events` instead (a bigger change, out of scope for this PR per the review).
     2. `top_score is None` -> "no_candidate": the candidate returned no detection at all.
-    3. `status` in the recovered statuses and `top_score < tau` -> "below_own_threshold": found it,
-       but its own score didn't clear its own detection threshold.
-    4. Otherwise, if `status` is in the recovered statuses (so top_score >= tau): this is a real
+    3. `status` in the recovered statuses and `top_score <= tau` -> "below_own_threshold": found
+       it, but its own score didn't clear its own detection threshold. The comparison is
+       non-strict on purpose -- it is the exact complement of `_row_recovered`'s strict
+       `top_score > tau`, so a row sitting exactly ON tau is classified as a miss here, matching
+       how it is scored in fitness.
+    4. Otherwise, if `status` is in the recovered statuses (so top_score > tau): this is a real
        recovery, not a miss -- returns None.
     5. Otherwise -> "wrong_period" (covers `status == "not_recovered"` with any top_score,
        including a recovered_period_days that happens to be a rational multiple of true_period_days
@@ -403,7 +459,7 @@ def classify_miss(row: dict, tau: float) -> MissKind | None:
         return "no_candidate"
     status = row.get("status")
     if status in _RECOVERED_STATUSES:
-        if float(top_score) < tau:
+        if float(top_score) <= tau:
             return "below_own_threshold"
         return None  # genuinely recovered above its own threshold -- not a miss
     return "wrong_period"
