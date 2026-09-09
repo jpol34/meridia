@@ -1821,8 +1821,9 @@ def _run_evolution_locked(
         f"{baseline_scored.fitness:.3f} (tau={baseline_scored.threshold:.4g})"
     )
 
-    # Auto-carry-over (docs/ROADMAP.md's "Scope stability" note): if this run's own scope has no
-    # active archive entries yet (a genuinely cold target -- baseline-only is still cold) and this
+    # Auto-carry-over (docs/ROADMAP.md's "Cross-run continuity / Scope stability rule" section):
+    # if this run's own scope has no active archive entries yet (a genuinely cold target --
+    # baseline-only is still cold) and this
     # isn't a resume/fresh-start/--no-carry-over invocation, look for the most recent OTHER-scope
     # run and re-seed this scope's archive from its surviving representatives rather than starting
     # cold. Gating on "target scope is cold" (not "scope differs from the last run") is what makes
