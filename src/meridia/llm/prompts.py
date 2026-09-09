@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from meridia.evolution.fitness import ConcreteMiss
 
 from meridia.evolution.failure_artifacts import FailureArtifact, render_failure_artifacts
+from meridia.evolution.fitness import MISS_KIND_STAGE_HINT
 
 SYSTEM_PROMPT = """\
 You are an algorithm researcher improving a transit-detection pipeline for TESS light curves.
@@ -17,6 +18,11 @@ You must respond with exactly this format, nothing else:
 One or two sentences: what you think is wrong with the current approach, and what you're
 changing.
 </hypothesis>
+
+<approach>
+One word, the single pipeline stage your change primarily targets:
+detrend | search | combine | veto | calibrate
+</approach>
 
 ```python
 <a single, complete, self-contained Python module>
@@ -54,7 +60,7 @@ Rules for the Python module:
 - The evaluator compares your top candidate's `period_days` to hidden ground truth -- you do
   not receive ground truth, and must not try to access it.
 - `metadata` values must be plain bool/int/float/str only (no lists/dicts/arrays), and small.
-- You may import numpy, scipy, astropy, sklearn, pandas (and any of their submodules),
+- You may import numpy, scipy, astropy, sklearn, pandas, pywt (and any of their submodules),
   `meridia.detectors.base`, and most of the Python standard library (e.g. math, itertools,
   collections, functools, dataclasses, typing, time, random, heapq, statistics, bisect,
   enum, warnings, array). Process/filesystem/network modules -- os, sys, subprocess, socket,
@@ -78,7 +84,10 @@ Rules for the Python module:
   a detection only counts if its score clears a high quantile of your own scores on signal-free
   data. Scores must therefore be meaningful detection statistics that separate real signals from
   noise -- not ranks, not constants. A detector that scores everything highly gains nothing.
-- Do not add explanatory prose outside the <hypothesis> tag and the code block.
+- Do not add explanatory prose outside the <hypothesis> tag, the <approach> tag, and the code
+  block.
+- The `<approach>` tag is a one-word self-classification used for bookkeeping only; it never
+  affects your score. If your change genuinely spans stages, name the one it changes most.
 """
 
 # Realistic-expectations note (docs/phase1_plan_draft.md Section 1.5, review items A.3/C): at a
@@ -167,21 +176,84 @@ starting point; a more elaborate dip shape is not what closes the gap on this be
 """
 
 
-_REPAIR_SUFFIX = """
-Your previous response could not be parsed. Reply again with EXACTLY the format:
-<hypothesis>...</hypothesis> followed by a single ```python ... ``` fenced code block, and
-nothing else.
+# Phase 3 (docs/ROADMAP.md 3.1): a recommended (not enforced) named-stage class skeleton, gated
+# behind `PromptingConfig.include_pipeline_skeleton_block` -- see `build_system_prompt`. Framed
+# explicitly as optional structure, not a requirement, and deliberately kept far from the excluded
+# reference detector's own limb-darkened-template/chi-squared-landscape technique (docs/ENDPOINT.md
+# quarantine) -- see `tests/test_llm_prompts.py::test_prompt_scaffolding_never_names_tls`, extended
+# to cover this block.
+PIPELINE_SKELETON_BLOCK = """\
+Recommended detector shape (optional)
+
+This is a recommended shape, not a requirement -- collapsing stages together, skipping some
+entirely, or writing one plain `detect()` function are all still completely fine. But if you DO
+structure your code into named stages, keep these method names: a future version of this system
+can then recombine a good `_search` from one program with a good `_veto` from another, which it
+can only do if independently-identifiable stages actually exist to recombine.
+
+class MyDetector:
+    name = "my_detector"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        clean_time, clean_flux, clean_err = self._detrend(time, flux, flux_err)
+        raw_events = self._search(clean_time, clean_flux, clean_err)
+        candidates = self._combine(raw_events)
+        candidates = self._veto(candidates, clean_time, clean_flux, clean_err)
+        candidates = self._calibrate(candidates, clean_time, clean_flux, clean_err)
+        # ... build and return a DetectionResult from `candidates`
+        ...
+
+    def _detrend(self, time, flux, flux_err):
+        \"\"\"Remove stellar/instrumental trends before any transit search runs.\"\"\"
+        ...
+
+    def _search(self, time, flux, flux_err):
+        \"\"\"Find candidate periodic dip events across a period/duration grid.\"\"\"
+        ...
+
+    def _combine(self, raw_events):
+        \"\"\"Combine per-event evidence into one periodic-candidate score.\"\"\"
+        ...
+
+    def _veto(self, candidates, time, flux, flux_err):
+        \"\"\"Apply N-aware consistency checks; reject likely false alarms.\"\"\"
+        ...
+
+    def _calibrate(self, candidates, time, flux, flux_err):
+        \"\"\"Calibrate scores against the transit-free control distribution.\"\"\"
+        ...
+
+DETECTOR = MyDetector()
 """
 
 
-def build_system_prompt(include_domain_science_block: bool = False) -> str:
+_REPAIR_SUFFIX = """
+Your previous response could not be parsed. Reply again with EXACTLY the format:
+<hypothesis>...</hypothesis> followed by <approach>...</approach> followed by a single
+```python ... ``` fenced code block, and nothing else.
+"""
+
+
+def build_system_prompt(
+    include_domain_science_block: bool = False,
+    *,
+    include_pipeline_skeleton_block: bool = False,
+) -> str:
     """`SYSTEM_PROMPT` unchanged (default) or `SYSTEM_PROMPT` plus `DOMAIN_SCIENCE_BLOCK` when
     the caller's `PromptingConfig.include_domain_science_block` is on (docs/phase1_plan_draft.md
-    Section 1.5.1). Both are static text -- the whole thing is still cacheable as one 1h-TTL
-    system block (`anthropic_provider.py`); this function does not change that."""
-    if not include_domain_science_block:
-        return SYSTEM_PROMPT
-    return SYSTEM_PROMPT + "\n" + DOMAIN_SCIENCE_BLOCK
+    Section 1.5.1), plus `PIPELINE_SKELETON_BLOCK` when `include_pipeline_skeleton_block` (Phase 3,
+    docs/ROADMAP.md 3.1, `PromptingConfig.include_pipeline_skeleton_block`) is on -- keyword-only
+    and defaulting to False so every existing positional call site (`build_system_prompt(flag)`)
+    and every byte-identity test against flag-off output is unaffected. Both blocks are static
+    text -- the whole thing is still cacheable as one 1h-TTL system block (`anthropic_provider.py`);
+    this function does not change that."""
+    text = SYSTEM_PROMPT
+    if include_domain_science_block:
+        text = text + "\n" + DOMAIN_SCIENCE_BLOCK
+    if include_pipeline_skeleton_block:
+        text = text + "\n" + PIPELINE_SKELETON_BLOCK
+    return text
 
 
 def build_validation_repair_message(violations: list[str]) -> str:
@@ -195,7 +267,8 @@ Your previous response's code failed a static safety check and cannot run. Speci
 {violation_lines}
 
 Fix ALL of the above and reply again with EXACTLY the format: <hypothesis>...</hypothesis>
-followed by a single ```python ... ``` fenced code block, and nothing else. Remove any
+followed by <approach>...</approach> followed by a single ```python ... ``` fenced code block, and
+nothing else. Remove any
 dead/unreachable code that still contains a forbidden construct (e.g. inside an `if False:`
 branch or unused helper) rather than just working around it -- leaving it in place will fail
 the same check again.
@@ -217,6 +290,7 @@ def build_program_block(
     control_score_summary: dict | None = None,
     concrete_misses: list[ConcreteMiss] | None = None,
     failure_artifacts: list[FailureArtifact] | None = None,
+    stage_hints: bool = False,
 ) -> str:
     """One archive program as prompt context: its idea, its thresholded per-case performance,
     the specific items it fails that the best archive member recovers, and its code.
@@ -314,7 +388,7 @@ def build_program_block(
             period_text = f"{miss.true_period_days:.2f} d" if miss.true_period_days else "? d"
             case_text = f"TIC {miss.tic_id} {miss.case} seed {miss.seed}"
             if miss.kind == "below_own_threshold":
-                lines.append(
+                line = (
                     f"- {case_text}: FOUND-BUT-BELOW-THRESHOLD -- score {miss.top_score:.1f} < "
                     f"tau {tau_text} (nominal depth {depth_text}, P={period_text})"
                 )
@@ -325,17 +399,22 @@ def build_program_block(
                     if miss.recovered_period_days is not None
                     else "? d"
                 )
-                lines.append(
+                line = (
                     f"- {case_text}: WRONG PERIOD -- recovered {recovered_text} vs true "
                     f"{period_text} (ratio {ratio_text}), nominal depth {depth_text}"
                 )
             elif miss.kind == "no_candidate":
-                lines.append(
+                line = (
                     f"- {case_text}: NO CANDIDATE returned, nominal depth {depth_text}, "
                     f"P={period_text}"
                 )
             else:  # "crashed"
-                lines.append(f"- {case_text}: CRASHED in the sandbox, nominal depth {depth_text}")
+                line = f"- {case_text}: CRASHED in the sandbox, nominal depth {depth_text}"
+            if stage_hints:
+                hint = MISS_KIND_STAGE_HINT.get(miss.kind)
+                if hint is not None:
+                    line = f"{line} [likely stage: {hint}]"
+            lines.append(line)
     failure_artifacts_block = render_failure_artifacts(failure_artifacts)
     if failure_artifacts_block:
         lines.append(failure_artifacts_block)
@@ -435,6 +514,7 @@ State a clear hypothesis, then write the full detector module.
 
 _HYPOTHESIS_RE = re.compile(r"<hypothesis>(.*?)</hypothesis>", re.DOTALL)
 _CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
+_APPROACH_RE = re.compile(r"<approach>(.*?)</approach>", re.DOTALL | re.IGNORECASE)
 
 
 def extract_hypothesis_and_code(text: str) -> tuple[str, str] | None:
@@ -452,3 +532,18 @@ def extract_hypothesis_and_code(text: str) -> tuple[str, str] | None:
         return None
 
     return hypothesis, source_code
+
+
+def extract_approach(text: str) -> str | None:
+    """Raw `<approach>` body, or None when the tag is absent/empty (whitespace-only counts as
+    empty). Deliberately a separate function/regex from `extract_hypothesis_and_code`, called
+    independently by the caller (`evolution/loop.py`) and never gating the parse-success/repair-
+    retry decision: a missing or garbled approach declaration must never invalidate an otherwise-
+    good candidate. The raw body is not itself validated against `APPROACH_AXES` here -- that's
+    `llm/directions.py::normalize_approach_axis`'s job, kept separate so this function stays a pure
+    string extractor."""
+    match = _APPROACH_RE.search(text)
+    if not match:
+        return None
+    body = match.group(1).strip()
+    return body or None

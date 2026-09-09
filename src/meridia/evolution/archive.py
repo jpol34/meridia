@@ -39,6 +39,7 @@ from pydantic import BaseModel, ConfigDict
 
 from meridia.evolution.fitness import ItemKey, ScoredRows, hamming_distance, partial_auc, score_rows
 from meridia.evolution.store import EvolutionStore
+from meridia.llm.directions import normalize_approach_axis
 
 BASELINE_STATUS = "baseline"
 ACTIVE_STATUS = "active"
@@ -214,6 +215,16 @@ class ArchiveEntry:
     # log's monotonicity_warning. Defaults to None so existing positional/keyword construction
     # sites (including tests predating this field) don't need updating.
     recall_easy: float | None = None
+    # Phase 3 (docs/ROADMAP.md 3.1): the representative candidate's own `<approach>` self-
+    # declaration (llm/prompts.py::extract_approach), already normalized to one of
+    # `llm/directions.py::APPROACH_AXES` (or `UNSPECIFIED_AXIS`) by the time it lands here --
+    # `store.get_active_archive`'s join pulls it straight off `candidates.approach_axis`, so this
+    # field is never independently persisted on the archive row itself, just mirrored from
+    # whichever candidate is currently the representative. None (the default) covers both a legacy
+    # row from before this column existed and the baseline/reference entries, which have no
+    # candidate row at all -- `_approach_axis` folds either case to `UNSPECIFIED_AXIS`, never a
+    # rejection or a crash.
+    approach_axis: str | None = None
     # Phase 2.4 (B4b): the most recent fresh-seed de-biased re-evaluation of THIS entry's
     # representative source, if any (see evolution/champion_reeval.py). Deliberately never fed
     # back into `fitness`/eviction/admission/sampling -- it exists purely for display and for
@@ -325,6 +336,7 @@ class Archive:
         pauc: float | None = None,
         pauc_gated_vs_champion_pauc: float | None = None,
         pauc_gated: bool | None = None,
+        approach_axis: str | None = None,
     ) -> str:
         """Admission per the plan's rules. Returns one of:
         - "new_cluster": behaviorally novel, inserted (evicting the worst cluster if over
@@ -363,7 +375,7 @@ class Archive:
         existing = None
         if status != REFERENCE_STATUS:
             if use_grid:
-                cell = self._grid_cell(pauc, recall_easy)
+                cell = self._grid_cell(pauc, recall_easy, approach_axis)
                 # Deliberately ACTIVE_STATUS only, unlike the signature_exact branch below.
                 # Baseline's coarse (pauc_bin, easy_recall_bin) cell is common ground for many
                 # genuinely distinct candidates -- colliding with it is nowhere near the rare,
@@ -441,6 +453,7 @@ class Archive:
                 existing.source_len = len(source_code)
                 existing.hypothesis = hypothesis
                 existing.source_code = source_code
+                existing.approach_axis = approach_axis
                 if pauc is not None:
                     existing.pauc = pauc
                 if pauc_gated is not None:
@@ -495,6 +508,7 @@ class Archive:
                 pauc_gated_vs_champion_pauc,
                 pauc_gated,
                 recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
+                approach_axis=approach_axis,
             )
         )
         self._evict_if_over_capacity()
@@ -536,14 +550,15 @@ class Archive:
 
     # ---------------------------------------------------------------- novelty grid (B1)
 
-    def _approach_axis(self) -> str:
-        """Phase 3's `<approach>` self-declaration (the plan's intended source for this axis)
-        does not exist anywhere in this codebase as of this PR (grepped for `approach_axis`/
-        `<approach>` across `src/` -- zero hits; Phase 3 hasn't landed). Every candidate falls
-        into a single 'unspecified' bucket until it does -- documented explicitly per the task's
-        instruction not to block B1 on Phase 3. Kept as its own method (not inlined) so wiring in
-        the real declaration later is a one-line change here, not a `novelty_mode` rewrite."""
-        return "unspecified"
+    def _approach_axis(self, raw: str | None) -> str:
+        """Phase 3 (docs/ROADMAP.md 3.1): fold one candidate's raw `<approach>` self-declaration
+        (as stored on `candidates.approach_axis` -- see `ArchiveEntry.approach_axis`'s docstring)
+        onto one of `llm/directions.py::APPROACH_AXES`, via `normalize_approach_axis` (never
+        raises; `None`/garbled/unknown text -> `UNSPECIFIED_AXIS`). Before this PR every candidate
+        fell into a single hardcoded 'unspecified' bucket -- see git blame for that history. Kept
+        as its own method (not inlined) so the call site (`_grid_cell`) doesn't need to know
+        anything about normalization."""
+        return normalize_approach_axis(raw)
 
     @staticmethod
     def _quantile_bin_edges(values: list[float | None], n_bins: int) -> list[float]:
@@ -575,12 +590,20 @@ class Archive:
                 break
         return idx
 
-    def _grid_cell(self, pauc: float | None, recall_easy: float | None) -> tuple[str, int, int]:
+    def _grid_cell(
+        self,
+        pauc: float | None,
+        recall_easy: float | None,
+        approach_axis: str | None = None,
+    ) -> tuple[str, int, int]:
         """`(approach_axis, pauc_bin, easy_recall_bin)` -- the MAP-Elites-style descriptor cell a
-        candidate occupies (Phase 2.4 / B1). Bin edges are recomputed from the CURRENT sampleable
-        pool every call rather than cached -- this is a pure function of already-persisted store
-        state (no RNG, no clock), consistent with this module's determinism contract, and it
-        means the grid tightens/loosens automatically as the archive's own score spread evolves."""
+        candidate occupies (Phase 2.4 / B1; Phase 3 added the real `approach_axis` dimension --
+        previously every candidate folded to a single 'unspecified' bucket here). Bin edges are
+        recomputed from the CURRENT sampleable pool every call rather than cached -- this is a pure
+        function of already-persisted store state (no RNG, no clock), consistent with this
+        module's determinism contract, and it means the grid tightens/loosens automatically as the
+        archive's own score spread evolves. `approach_axis` is the RAW `<approach>` declaration
+        (or None) -- normalized here via `_approach_axis`, not by the caller."""
         pool = [e for e in self.entries if e.status in (ACTIVE_STATUS, BASELINE_STATUS)]
         pauc_edges = self._quantile_bin_edges(
             [e.pauc for e in pool], self.config.novelty_grid_pauc_bins
@@ -589,13 +612,13 @@ class Archive:
             [e.recall_easy for e in pool], self.config.novelty_grid_easy_recall_bins
         )
         return (
-            self._approach_axis(),
+            self._approach_axis(approach_axis),
             self._bin_index(pauc, pauc_edges),
             self._bin_index(recall_easy, recall_edges),
         )
 
     def _entry_cell(self, entry: ArchiveEntry) -> tuple[str, int, int]:
-        return self._grid_cell(entry.pauc, entry.recall_easy)
+        return self._grid_cell(entry.pauc, entry.recall_easy, entry.approach_axis)
 
     def _knn_redundancy(self, entry: ArchiveEntry, pool: list[ArchiveEntry]) -> float:
         """Mean Hamming distance (fitness.py::hamming_distance, over the raw behavioral-signature

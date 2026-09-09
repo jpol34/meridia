@@ -3705,6 +3705,62 @@ def test_archive_digest_shows_pauc_token_when_flag_on():
     assert "F=0.300 pAUC=0.31" in digest
 
 
+def test_archive_digest_appends_axis_suffix_when_not_unspecified():
+    """Phase 3 (docs/ROADMAP.md 3.1): a specified approach axis gets ' [axis]' appended after the
+    digest line's idea text; an unspecified (or None) axis renders exactly as before."""
+    from meridia.evolution.archive import ArchiveEntry
+
+    class _FakeArchive:
+        def sampleable(self):
+            return [
+                ArchiveEntry(
+                    archive_id=1,
+                    signature="sig-a",
+                    candidate_id=5,
+                    fitness=0.3,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=10,
+                    status="active",
+                    hypothesis="a search-focused idea",
+                    approach_axis="search",
+                ),
+                ArchiveEntry(
+                    archive_id=2,
+                    signature="sig-b",
+                    candidate_id=6,
+                    fitness=0.2,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=10,
+                    status="active",
+                    hypothesis="an unspecified-axis idea",
+                    approach_axis="unspecified",
+                ),
+                ArchiveEntry(
+                    archive_id=3,
+                    signature="sig-c",
+                    candidate_id=7,
+                    fitness=0.1,
+                    threshold=None,
+                    recall_weak=None,
+                    recall_moderate=None,
+                    source_len=10,
+                    status="active",
+                    hypothesis="a None-axis idea",
+                    approach_axis=None,
+                ),
+            ]
+
+    digest = loop_module._archive_digest(_FakeArchive().sampleable())
+    lines = digest.splitlines()
+    assert lines[0].endswith("[search]")
+    assert lines[1].endswith("an unspecified-axis idea")
+    assert lines[2].endswith("a None-axis idea")
+
+
 # --- 2.1: contrarian context ----------------------------------------------------------------------
 
 

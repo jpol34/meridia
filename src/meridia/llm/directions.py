@@ -33,6 +33,8 @@ landscape technique (docs/ENDPOINT.md's quarantine, D2 in the linked plan) -- se
 
 from __future__ import annotations
 
+import re
+
 DIRECTION_POOL: tuple[str, ...] = (
     "AXIS: whitening -- Focus your hypothesis on the noise-normalization step of the single-event "
     "statistic itself: how you estimate local noise per cadence or segment (a robust MAD of "
@@ -82,6 +84,66 @@ DIRECTION_POOL: tuple[str, ...] = (
     "your OWN control scores, so a more honest calibration here can move recall at fixed "
     "false-positive rate even with an unchanged search.",
 )
+
+
+# Phase 3 (docs/ROADMAP.md 3.1): the pipeline-stage axis a candidate's <approach> self-declaration
+# (llm/prompts.py::extract_approach) folds onto, independent of -- but deliberately named to line
+# up with -- the design-space axes DIRECTION_POOL rotates over. "search" (not "template-bank") and
+# "combine" (not "combination-statistic") are the Phase 3 canonical spellings; the mapping from the
+# older axis names lives in `normalize_approach_axis` below so a legacy direction string or a model
+# echoing DIRECTION_POOL's own "AXIS: ..." vocabulary both fold onto the same 5 buckets B1's grid
+# novelty (archive.py::Archive._approach_axis) actually bins on.
+APPROACH_AXES: tuple[str, ...] = ("detrend", "search", "combine", "veto", "calibrate")
+UNSPECIFIED_AXIS = "unspecified"
+
+# Parallel to DIRECTION_POOL, index-for-index: the canonical axis each pool entry works. Verified
+# against DIRECTION_POOL's actual text (not assumed): entries 0-1 are "AXIS: whitening" (detrend),
+# 2-3 "AXIS: template-bank" (search), 4-5 "AXIS: combination-statistic" (combine), 6 "AXIS:
+# per-event-veto" (veto), 7 "AXIS: calibration" (calibrate).
+DIRECTION_POOL_AXES: tuple[str, ...] = (
+    "detrend",
+    "detrend",
+    "search",
+    "search",
+    "combine",
+    "combine",
+    "veto",
+    "calibrate",
+)
+
+# Legacy axis-name spellings (the ones DIRECTION_POOL's own "AXIS: ..." prefixes use, and the ones
+# a model might echo back from that vocabulary) folded onto the Phase 3 canonical names. Keys are
+# post-normalization (lowercase, whitespace/underscores collapsed to a single hyphen) so both
+# "template-bank" and "template_bank" match the one "template-bank" key.
+_LEGACY_AXIS_SYNONYMS: dict[str, str] = {
+    "whitening": "detrend",
+    "template-bank": "search",
+    "combination-statistic": "combine",
+    "per-event-veto": "veto",
+    "calibration": "calibrate",
+}
+
+
+def normalize_approach_axis(raw: str | None) -> str:
+    """Fold a raw <approach> declaration to one of `APPROACH_AXES`, else `UNSPECIFIED_AXIS`.
+
+    Case-insensitive, tolerant of surrounding whitespace/punctuation (internal runs of anything
+    that isn't a letter or digit collapse to a single hyphen), and accepts the legacy axis-name
+    synonyms in `_LEGACY_AXIS_SYNONYMS` (the vocabulary DIRECTION_POOL's own "AXIS: ..." prefixes
+    use) in addition to the canonical Phase 3 names. Never raises -- an unknown, garbled, or
+    absent/empty declaration is `UNSPECIFIED_AXIS`, never treated as a rejection (see
+    llm/prompts.py::extract_approach's docstring: a missing/garbled approach tag must never
+    invalidate an otherwise-good candidate)."""
+    if raw is None:
+        return UNSPECIFIED_AXIS
+    cleaned = re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")
+    if not cleaned:
+        return UNSPECIFIED_AXIS
+    if cleaned in APPROACH_AXES:
+        return cleaned
+    if cleaned in _LEGACY_AXIS_SYNONYMS:
+        return _LEGACY_AXIS_SYNONYMS[cleaned]
+    return UNSPECIFIED_AXIS
 
 
 def direction_for(generation: int, slot: int, contrarian_context: str | None = None) -> str:

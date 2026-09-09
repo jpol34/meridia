@@ -7,7 +7,14 @@ from __future__ import annotations
 
 import re
 
-from meridia.llm.directions import DIRECTION_POOL, direction_for
+from meridia.llm.directions import (
+    APPROACH_AXES,
+    DIRECTION_POOL,
+    DIRECTION_POOL_AXES,
+    UNSPECIFIED_AXIS,
+    direction_for,
+    normalize_approach_axis,
+)
 
 # Subset of tests/test_llm_prompts.py's _TLS_TRIPWIRE: the vocabulary that actually identifies the
 # excluded reference detector's technique (limb-darkened profile, chi-squared-landscape
@@ -93,6 +100,56 @@ def test_contrarian_context_appends_content_and_keeps_base_direction():
     assert "CONTRARIAN MODE" in result
     assert "generation 4" in result
     assert "a matched-filter BLS variant; an SES tweak." in result
+
+
+# --- Phase 3: DIRECTION_POOL_AXES / normalize_approach_axis -------------------------------------
+
+
+def test_direction_pool_axes_matches_pool_length_and_order():
+    """DIRECTION_POOL_AXES must line up index-for-index with DIRECTION_POOL's own "AXIS: ..."
+    prefixes -- entries 0-1 whitening (detrend), 2-3 template-bank (search), 4-5
+    combination-statistic (combine), 6 per-event-veto (veto), 7 calibration (calibrate)."""
+    assert len(DIRECTION_POOL_AXES) == len(DIRECTION_POOL)
+    axis_by_prefix = {
+        "AXIS: whitening": "detrend",
+        "AXIS: template-bank": "search",
+        "AXIS: combination-statistic": "combine",
+        "AXIS: per-event-veto": "veto",
+        "AXIS: calibration": "calibrate",
+    }
+    for entry, axis in zip(DIRECTION_POOL, DIRECTION_POOL_AXES, strict=True):
+        prefix = entry.split("--", 1)[0].strip()
+        assert axis_by_prefix[prefix] == axis
+
+
+def test_normalize_approach_axis_canonical_names_round_trip():
+    for axis in APPROACH_AXES:
+        assert normalize_approach_axis(axis) == axis
+        assert normalize_approach_axis(axis.upper()) == axis
+        assert normalize_approach_axis(f"  {axis}.  ") == axis
+
+
+def test_normalize_approach_axis_legacy_synonyms():
+    assert normalize_approach_axis("whitening") == "detrend"
+    assert normalize_approach_axis("Whitening") == "detrend"
+    assert normalize_approach_axis("template-bank") == "search"
+    assert normalize_approach_axis("template_bank") == "search"
+    assert normalize_approach_axis("Template Bank") == "search"
+    assert normalize_approach_axis("combination-statistic") == "combine"
+    assert normalize_approach_axis("combination_statistic") == "combine"
+    assert normalize_approach_axis("per-event-veto") == "veto"
+    assert normalize_approach_axis("per_event_veto") == "veto"
+    assert normalize_approach_axis("calibration") == "calibrate"
+    assert normalize_approach_axis("Calibration!") == "calibrate"
+
+
+def test_normalize_approach_axis_none_and_garbage_and_empty():
+    assert normalize_approach_axis(None) == UNSPECIFIED_AXIS
+    assert normalize_approach_axis("") == UNSPECIFIED_AXIS
+    assert normalize_approach_axis("   ") == UNSPECIFIED_AXIS
+    assert normalize_approach_axis("???") == UNSPECIFIED_AXIS
+    assert normalize_approach_axis("frobnicate") == UNSPECIFIED_AXIS
+    assert normalize_approach_axis("some rambling sentence about nothing") == UNSPECIFIED_AXIS
 
 
 def test_contrarian_context_sourced_content_differs_across_calls():

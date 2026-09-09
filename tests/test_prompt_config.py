@@ -16,6 +16,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 # deliberately frozen as Phase 1's own historical arm-B reference and NOT updated with Track A's
 # dials -- it predates Track A and stays that way.
 _UNGATED_BOOL_FIELDS = {"direction_assignment_enabled"}
+# Phase 3 (docs/ROADMAP.md 3.1): `include_pipeline_skeleton_block` hasn't had its own live gate
+# yet either -- same "not yet gated" exclusion pattern as `direction_assignment_enabled` above,
+# not folded into that set because they gated on separate, unrelated live A/Bs.
+_NOT_YET_GATED_BOOL_FIELDS = _UNGATED_BOOL_FIELDS | {"include_pipeline_skeleton_block"}
 
 
 def _assert_all_flags_on(config: PromptingConfig, *, track_a_on: bool) -> None:
@@ -33,10 +37,12 @@ def _assert_all_flags_on(config: PromptingConfig, *, track_a_on: bool) -> None:
     else:
         assert config.contrarian_every_n_generations == 0
         assert config.digest_sample_k is None
+    # Phase 3: not yet gated by its own live A/B (see _NOT_YET_GATED_BOOL_FIELDS's docstring).
+    assert config.include_pipeline_skeleton_block is False
     # Every bool dial is True and every "limit"-shaped int dial is > 0 -- a generic sweep so this
     # test still catches a future dial that's added to PromptingConfig but forgotten here.
     for name, field in PromptingConfig.model_fields.items():
-        if name in _UNGATED_BOOL_FIELDS:
+        if name in _NOT_YET_GATED_BOOL_FIELDS:
             continue
         value = getattr(config, name)
         if field.annotation is bool:

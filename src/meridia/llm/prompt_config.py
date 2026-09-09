@@ -45,6 +45,20 @@ class PromptingConfig(BaseModel):
     # _contrarian_context_from_archive) -- explicitly steering away from ideas already tried
     # instead of just toward a rotated axis. Only consulted when direction_assignment_enabled.
     contrarian_every_n_generations: int = 0
+    # Phase 3 (docs/ROADMAP.md 3.1): append the recommended named-stage class skeleton
+    # (llm/prompts.py::PIPELINE_SKELETON_BLOCK) to the system prompt, and append a "[likely stage:
+    # ...]" hint (fitness.py::MISS_KIND_STAGE_HINT) to each rendered concrete-miss line
+    # (llm/prompts.py::build_program_block's `stage_hints` param). Deliberately NOT gated behind
+    # its own live A/B like every other dial in this file -- see the <approach> tag itself, which
+    # is ungated for a different reason (llm/prompts.py's SYSTEM_PROMPT docstring/PR notes): grid
+    # novelty (archive.py::SelectionConfig.novelty_mode="grid") is live in production right now
+    # with a degraded, axis-less descriptor grid, and this skeleton block is what actually teaches
+    # the model the stage vocabulary the <approach> tag asks it to self-classify against. Off by
+    # default until its own measurement gate, same convention as every other PromptingConfig bool
+    # -- see test_prompt_config.py's _UNGATED_BOOL_FIELDS for why it's excluded from the
+    # "everything true" configs/prompting.yaml sweep rather than added there.
+    include_pipeline_skeleton_block: bool = False
+
     # Phase 2.2 (archive.py::Archive.digest_sample): None (default) renders every sampleable
     # archive entry in the digest, exactly as every run before this field existed -- a hard
     # byte-identity regression requirement, see test_evolution_archive.py's k=None test. An int

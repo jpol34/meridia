@@ -1025,3 +1025,118 @@ def test_grid_novelty_admits_a_candidate_colliding_with_baselines_cell(tmp_path)
     )
     assert outcome == "new_cluster"
     assert len(archive.sampleable()) == 2
+
+
+# --- Phase 3 (docs/ROADMAP.md 3.1): approach_axis grid dimension --------------------------------
+
+
+def test_grid_cell_separates_identical_pauc_recall_by_approach_axis(tmp_path):
+    """The actual point of Phase 3's grid dimension: two candidates with IDENTICAL (pauc,
+    recall_easy) -- so identical bin indices on every other axis -- must still land in DIFFERENT
+    grid cells when their approach_axis differs, and so both get admitted as their own cluster
+    rather than the second silently merging into the first's."""
+    from meridia.evolution.fitness import partial_auc
+
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+    baseline_rows = _rows(set())
+    universe = item_universe_from_rows([baseline_rows])
+    archive = Archive(
+        store, "scope-axis-grid", universe, SelectionConfig(novelty_mode="grid"), run_seed=42
+    )
+    archive.seed_baseline(baseline_rows, "run-1")
+
+    rows = _rows({0, 1})
+    pauc = partial_auc(rows, SelectionConfig().q)
+
+    cid_a = _insert_candidate(store, "a" * 100)
+    outcome_a = archive.insert(
+        cid_a, archive.score(rows), "a" * 100, "h", 1, "run-1", pauc=pauc, approach_axis="search"
+    )
+    assert outcome_a == "new_cluster"
+
+    cid_b = _insert_candidate(store, "b" * 100)
+    outcome_b = archive.insert(
+        cid_b, archive.score(rows), "b" * 100, "h", 1, "run-1", pauc=pauc, approach_axis="veto"
+    )
+    # Without the axis dimension this would collide with candidate A's cell and be discarded as
+    # a `cluster_member` -- with it, "search" and "veto" are different cells entirely.
+    assert outcome_b == "new_cluster"
+    assert len(archive.sampleable()) == 3  # baseline + both candidates, never merged
+
+
+def test_grid_cell_same_axis_and_bins_still_collides(tmp_path):
+    """Positive control for the above: two candidates with the SAME approach_axis (and identical
+    pauc/recall_easy, hence identical bins) still land in the same cell -- the axis dimension adds
+    separation, it doesn't turn off collision detection entirely."""
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+    baseline_rows = _rows(set())
+    universe = item_universe_from_rows([baseline_rows])
+    archive = Archive(
+        store, "scope-axis-collide", universe, SelectionConfig(novelty_mode="grid"), run_seed=42
+    )
+    archive.seed_baseline(baseline_rows, "run-1")
+
+    from meridia.evolution.fitness import partial_auc
+
+    rows = _rows({0, 1})
+    pauc = partial_auc(rows, SelectionConfig().q)
+
+    cid_a = _insert_candidate(store, "c" * 100)
+    archive.insert(
+        cid_a, archive.score(rows), "c" * 100, "h", 1, "run-1", pauc=pauc, approach_axis="search"
+    )
+    cid_b = _insert_candidate(store, "d" * 200)
+    outcome_b = archive.insert(
+        cid_b, archive.score(rows), "d" * 200, "h", 1, "run-1", pauc=pauc, approach_axis="search"
+    )
+    assert outcome_b == "cluster_member"
+    store.close()
+
+
+def test_archive_entry_constructs_from_real_get_active_archive_row_with_approach_axis(tmp_path):
+    """`ArchiveEntry(**row)` (Archive.__init__) must still construct from a real
+    `store.get_active_archive` row now that its SELECT includes `c.approach_axis` -- this would
+    raise `TypeError: unexpected keyword argument 'approach_axis'` if the dataclass field were
+    missing."""
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+    baseline_rows = _rows(set())
+    universe = item_universe_from_rows([baseline_rows])
+    archive = Archive(store, "scope-row", universe, SelectionConfig(), run_seed=42)
+    archive.seed_baseline(baseline_rows, "run-1")
+
+    cid = store.insert_candidate(
+        1, None, "h", "x" * 100, "stage3", run_id="run-1", approach_axis="search"
+    )
+    archive.insert(cid, archive.score(_rows({0, 1})), "x" * 100, "h", 1, "run-1")
+
+    # Reload a fresh Archive instance purely from persisted store state (not the in-memory one
+    # above) -- this is what actually exercises `ArchiveEntry(**row)` against the real column set.
+    reloaded = Archive(store, "scope-row", universe, SelectionConfig(), run_seed=42)
+    entries = {e.candidate_id: e for e in reloaded.entries}
+    assert entries[cid].approach_axis == "search"
+    store.close()
+
+
+def test_legacy_row_with_null_approach_axis_normalizes_to_unspecified_and_grid_unchanged(tmp_path):
+    """A legacy candidate row predating this column (approach_axis NULL in the DB, so None after
+    the join) must fold to UNSPECIFIED_AXIS -- exactly today's (pre-Phase-3) grid behavior, not a
+    crash or a distinct new bucket."""
+    from meridia.llm.directions import UNSPECIFIED_AXIS
+
+    store = EvolutionStore(tmp_path / "evolve.db")
+    store.init_schema()
+    baseline_rows = _rows(set())
+    universe = item_universe_from_rows([baseline_rows])
+    archive = Archive(
+        store, "scope-legacy", universe, SelectionConfig(novelty_mode="grid"), run_seed=42
+    )
+    archive.seed_baseline(baseline_rows, "run-1")
+
+    _insert_candidate(store, "legacy-source")  # no approach_axis passed -> None
+    assert archive._approach_axis(None) == UNSPECIFIED_AXIS
+    cell = archive._grid_cell(0.5, 0.5, None)
+    assert cell[0] == UNSPECIFIED_AXIS
+    store.close()
