@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -3427,6 +3428,220 @@ def test_resume_with_null_stored_prompting_hash_allows_without_raising(
     assert result.generations_run == 2
 
 
+def test_finalize_candidate_result_persists_property_violations_on_fallback_metrics_row(store):
+    """Phase 3.2 fix (adversarial review of PR #79): a stage1 property-check rejection returns
+    `recall_by_case={}`, so the MAIN per-stage insert_metrics loop in _finalize_candidate_result
+    (which iterates funnel_result.recall_by_case) never executes for it -- only the FALLBACK
+    branch (`stage_reached not in recall_by_case`) fires. Confirms property_violations is threaded
+    through that fallback call, not just the main loop's, or the column stays NULL forever for
+    every property rejection."""
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    funnel_result = CandidateFunnelResult(
+        stage_reached="stage1",
+        passed=False,
+        recall_by_case={},
+        recall_score=None,
+        error="property check failed: constant_score (...)",
+        runtime_exceeded=False,
+        static_violations=[],
+        property_violations=["constant_score"],
+    )
+
+    loop_module._finalize_candidate_result(
+        candidate_id,
+        "code",
+        "hyp",
+        funnel_result,
+        store,
+        baseline_val_recall=[],
+        log=lambda msg: None,
+    )
+
+    row = store._conn.execute(
+        "SELECT property_violations FROM candidate_metrics WHERE candidate_id = ?",
+        (candidate_id,),
+    ).fetchone()
+    assert json.loads(row["property_violations"]) == ["constant_score"]
+
+
+def test_property_check_config_hash_differs_for_different_configs():
+    from meridia.evolution.property_checks import PropertyCheckConfig
+
+    a = loop_module._hash_property_check_config(PropertyCheckConfig())
+    b = loop_module._hash_property_check_config(PropertyCheckConfig(enabled=True))
+    assert a != b
+    assert a == loop_module._hash_property_check_config(PropertyCheckConfig())
+
+
+def test_property_check_config_hash_round_trips_through_runs(monkeypatch, store, tmp_path):
+    from meridia.evolution.property_checks import PropertyCheckConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    property_check = PropertyCheckConfig(enabled=True)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        property_check_config=property_check,
+    )
+    run_id = _only_run_id(store)
+    row = store._conn.execute(
+        "SELECT property_check_config_hash FROM runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    assert row["property_check_config_hash"] == loop_module._hash_property_check_config(
+        property_check
+    )
+
+
+def test_resume_with_matching_property_check_config_succeeds(monkeypatch, store, tmp_path):
+    from meridia.evolution.property_checks import PropertyCheckConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    property_check = PropertyCheckConfig(enabled=True)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        property_check_config=property_check,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    result = run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        property_check_config=property_check,
+        resume=True,
+    )
+    assert result.generations_run == 2
+
+
+def test_resume_with_different_property_check_config_raises_config_mismatch(
+    monkeypatch, store, tmp_path
+):
+    from meridia.evolution.property_checks import PropertyCheckConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        property_check_config=PropertyCheckConfig(enabled=False),
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    with pytest.raises(loop_module.ResumeConfigMismatchError):
+        run_evolution(
+            generations=1,
+            population=1,
+            manifest=manifest,
+            cache_dir=tmp_path,
+            seed=1,
+            llm_provider=FakeLLMProvider(),
+            store=store,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            property_check_config=PropertyCheckConfig(enabled=True),  # differs
+            resume=True,
+        )
+
+
+def test_resume_with_null_stored_property_check_hash_allows_without_raising(
+    monkeypatch, store, tmp_path
+):
+    """A run started before this migration has no property_check_config_hash at all (NULL, not
+    a hash of the all-defaults config) -- resuming it must not raise, since its actual
+    property-check config is genuinely unknown rather than known-and-different."""
+    from meridia.evolution.property_checks import PropertyCheckConfig
+
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+    store._conn.execute(
+        "UPDATE runs SET property_check_config_hash = NULL WHERE run_id = ?", (run_id,)
+    )
+    store._conn.commit()
+
+    result = run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        property_check_config=PropertyCheckConfig(enabled=True),
+        resume=True,
+    )
+    assert result.generations_run == 2
+
+
 def test_every_archived_candidate_gets_a_non_none_pauc(monkeypatch, store):
     """Phase 1.2 (docs/phase1_plan_draft.md section 1.2): candidate_metrics.pauc is now computed
     for EVERY stage3-scored candidate, not just challengers -- covers a non-challenger (score=0.0
@@ -3487,6 +3702,24 @@ def test_prompting_config_does_not_affect_scope_key():
     key_a = loop_module.scope_key_for(manifest, funnel_config, seed=1)
     key_b = loop_module.scope_key_for(manifest, funnel_config, seed=1)
     assert key_a == key_b  # same inputs -> same key regardless of any ambient prompting config
+
+
+def test_property_check_config_does_not_affect_scope_key():
+    """Regression guard, same rationale as test_prompting_config_does_not_affect_scope_key: a
+    property-check dial change only affects which candidates get admitted past stage1, never the
+    signature/fitness universe the archive scope hashes by -- it must not reset the archive on a
+    property-check config change. scope_key_for's signature doesn't accept a PropertyCheckConfig
+    at all, so this is true by construction; assert it directly."""
+    import inspect
+
+    params = inspect.signature(loop_module.scope_key_for).parameters
+    assert "property_check_config" not in params
+
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    key_a = loop_module.scope_key_for(manifest, funnel_config, seed=1)
+    key_b = loop_module.scope_key_for(manifest, funnel_config, seed=1)
+    assert key_a == key_b  # same inputs -> same key regardless of any ambient property-check config
 
 
 def test_identical_seed_produces_identical_persisted_prompts(monkeypatch, tmp_path):

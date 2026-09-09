@@ -52,6 +52,7 @@ from meridia.evolution.funnel import (
     recall_score_from_recall_by_case,
     run_funnel,
 )
+from meridia.evolution.property_checks import PropertyCheckConfig
 from meridia.evolution.racing import resolve_near_tie
 from meridia.evolution.statistics import (
     PairedBootstrapResult,
@@ -235,6 +236,16 @@ def _hash_prompting_config(prompting: PromptingConfig) -> str:
     signature/fitness universe those hash the archive by (see
     test_prompting_config_does_not_affect_scope_key)."""
     return hashlib.sha256(prompting.model_dump_json().encode("utf-8")).hexdigest()
+
+
+def _hash_property_check_config(property_check: PropertyCheckConfig) -> str:
+    """Content fingerprint of Phase 3.2's PropertyCheckConfig, alongside _hash_prompting_config --
+    persisted on `runs.property_check_config_hash` so --resume can detect a mid-run property-check
+    config change. Deliberately NOT part of scope_key_for/_hash_funnel_config: a property-check
+    dial only changes which candidates get admitted past stage1, never the signature/fitness
+    universe the archive scope hashes by, and it must not invalidate baseline_cache/reference_cache
+    or bust an in-flight champion-resume the way a FunnelConfig field would."""
+    return hashlib.sha256(property_check.model_dump_json().encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -506,6 +517,7 @@ def _evaluate_one_candidate(
     seen_source_hashes_lock: threading.Lock,
     run_id: str,
     star_cache: _PreparedStarCache,
+    property_check_config: PropertyCheckConfig | None = None,
 ) -> _CandidateEvalResult:
     """One full candidate lifecycle: build prompt from the slot's sampled (parent, inspiration)
     archive representatives, call the LLM (with bounded repair retries), run the staged funnel,
@@ -810,6 +822,7 @@ def _evaluate_one_candidate(
             star_cache=star_cache,
             on_evaluation=_on_evaluation,
             pool=pool,
+            property_config=property_check_config,
         )
 
     return _finalize_candidate_result(
@@ -878,6 +891,7 @@ def _finalize_candidate_result(
             else None,
             stdout=funnel_result.error_stdout,
             stderr=funnel_result.error_stderr,
+            property_violations=funnel_result.property_violations,
         )
 
     final_status = (
@@ -939,6 +953,7 @@ def _resume_one_candidate(
     log: Callable[[str], None],
     run_id: str,
     star_cache: _PreparedStarCache,
+    property_check_config: PropertyCheckConfig | None = None,
 ) -> _CandidateEvalResult:
     """Resumes an orphaned `status='pending'` candidate left behind by a crashed prior attempt at
     this exact generation: reuses its existing `candidate_id`/`source_code`/`hypothesis` (no new
@@ -1007,6 +1022,7 @@ def _resume_one_candidate(
             on_evaluation=_on_evaluation,
             completed_by_stage=completed_by_stage,
             pool=pool,
+            property_config=property_check_config,
         )
 
     return _finalize_candidate_result(
@@ -1498,6 +1514,7 @@ def run_evolution(
     pricing: dict,
     selection_config: SelectionConfig | None = None,
     prompting_config: PromptingConfig | None = None,
+    property_check_config: PropertyCheckConfig | None = None,
     on_progress: Callable[[str], None] | None = None,
     fresh_start: bool = False,
     resume: bool = False,
@@ -1531,6 +1548,8 @@ def run_evolution(
     selection_config_hash = _hash_selection_config(selection_config or SelectionConfig())
     prompting_config = prompting_config or PromptingConfig()
     prompting_config_hash = _hash_prompting_config(prompting_config)
+    property_check_config = property_check_config or PropertyCheckConfig()
+    property_check_config_hash = _hash_property_check_config(property_check_config)
 
     if resume:
         resume_target = store.get_last_completed_generation(manifest_hash, seed, funnel_config_hash)
@@ -1542,7 +1561,12 @@ def run_evolution(
         run_id, start_generation = resume_target
         original_config = store.get_run_config(run_id)
         if original_config is not None:
-            original_population, original_model, original_prompting_hash = original_config
+            (
+                original_population,
+                original_model,
+                original_prompting_hash,
+                original_property_check_hash,
+            ) = original_config
             if original_population != population or original_model != llm_provider.model:
                 raise ResumeConfigMismatchError(
                     f"--resume: run {run_id} was started with population={original_population} "
@@ -1573,6 +1597,25 @@ def run_evolution(
                         f"Resuming run {run_id}: original prompting_config_hash is unknown "
                         "(started before Phase 1 PR-1) -- proceeding without a mismatch check."
                     )
+            # Same "NULL = unknown, allow" rule as prompting_config_hash above -- NULL means
+            # run_id predates the property_check_config_hash column (before Phase 3's PR-3b).
+            if (
+                original_property_check_hash is not None
+                and original_property_check_hash != property_check_config_hash
+            ):
+                raise ResumeConfigMismatchError(
+                    f"--resume: run {run_id} was started with a different --property-check-config "
+                    "(property_check_config_hash mismatch) -- resuming with a different "
+                    "property-check regime would silently mix which candidates get admitted past "
+                    "stage1 within one run. Re-run with the original --property-check-config, or "
+                    "start fresh."
+                )
+            elif original_property_check_hash is None and on_progress:
+                with contextlib.suppress(Exception):
+                    on_progress(
+                        f"Resuming run {run_id}: original property_check_config_hash is unknown "
+                        "(started before Phase 3 PR-3b) -- proceeding without a mismatch check."
+                    )
         if on_progress:
             try:
                 on_progress(f"Resuming run {run_id} from generation {start_generation}")
@@ -1598,6 +1641,7 @@ def run_evolution(
             funnel_config_hash,
             selection_config_hash,
             prompting_config_hash=prompting_config_hash,
+            property_check_config_hash=property_check_config_hash,
         )
 
     with _run_lock(cache_dir, run_id):
@@ -1614,6 +1658,7 @@ def run_evolution(
             pricing=pricing,
             selection_config=selection_config,
             prompting_config=prompting_config,
+            property_check_config=property_check_config,
             on_progress=on_progress,
             fresh_start=fresh_start,
             resume=resume,
@@ -1648,6 +1693,7 @@ def _run_evolution_locked(
     funnel_config_hash: str,
     no_carry_over: bool = False,
     baseline_workers: int = 1,
+    property_check_config: PropertyCheckConfig | None = None,
 ) -> EvolutionSummary:
     """Archive-driven selection (see evolution/archive.py): every stage3-passing candidate joins
     a behavioral-signature-clustered archive seeded with the BLS baseline, each generation's
@@ -1758,6 +1804,7 @@ def _run_evolution_locked(
     # the baseline's injected rows: the full validation-star x stage3-seed x fitness-case battery.
     selection = selection_config or SelectionConfig()
     prompting = prompting_config or PromptingConfig()
+    property_check = property_check_config or PropertyCheckConfig()
     # Computed ONCE per run (not per candidate/call) -- static text, so this is cheap either way,
     # but keeping it off the hot path matches D6's "pure function of run-level state, snapshotted
     # once" contract the rest of _GenerationPromptContext follows.
@@ -2060,6 +2107,7 @@ def _run_evolution_locked(
                     _log,
                     run_id,
                     star_cache,
+                    property_check,
                 )
                 for orphan in orphans
             ] + [
@@ -2088,6 +2136,7 @@ def _run_evolution_locked(
                     seen_source_hashes_lock,
                     run_id,
                     star_cache,
+                    property_check,
                 )
                 for slot, parent, inspiration, diverge in slot_draws
             ]
