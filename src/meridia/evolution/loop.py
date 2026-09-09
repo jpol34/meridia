@@ -2517,7 +2517,7 @@ def _run_evolution_locked(
                 seed,
                 selection.q,
                 funnel_config.per_star_timeout_seconds,
-                budgets.max_generation_runtime_minutes * 60.0,
+                budgets.reliability_check_max_seconds,
                 star_cache=star_cache,
                 workers=budgets.max_concurrent_evaluations_per_candidate,
             )

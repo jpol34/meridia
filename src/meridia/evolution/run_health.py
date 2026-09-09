@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 
 from meridia.dashboard.queries import _connect, load_promotion_attempts
+from meridia.evolution.archive import ACTIVE_STATUS, BASELINE_STATUS
+from meridia.evolution.champion_reeval import ReevalGapStatus, classify_reeval_gap
 from meridia.llm.provider import estimate_cost_usd
 
 # Read-only queries computing deterministic run-health signals from the evolution DB, shared by
@@ -374,6 +376,13 @@ class RunHealthReport:
     runtime_percentiles: dict[str, float] = field(default_factory=dict)
     budget_proximity_warnings: list[str] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
+    # Phase 5.0 (docs/ROADMAP.md): the current champion archive entry's reeval gap/status -- see
+    # `_champion_reeval_status`/`champion_reeval.py::classify_reeval_gap`. Defaults to the
+    # never_attempted-shaped ReevalGapStatus so any pre-Phase-5.0 construction site (tests
+    # included) building a bare RunHealthReport keeps working unchanged.
+    champion_reeval: ReevalGapStatus = field(
+        default_factory=lambda: ReevalGapStatus(state="never_attempted")
+    )
 
 
 def _total_cost_usd(conn: sqlite3.Connection, run_id: str) -> float:
@@ -406,6 +415,30 @@ def _scope_key(conn: sqlite3.Connection, run_id: str) -> str | None:
     return f"{row['manifest_hash']}:{row['funnel_config_hash']}:{row['seed']}"
 
 
+def _champion_reeval_status(conn: sqlite3.Connection, scope_key: str | None) -> ReevalGapStatus:
+    """Phase 5.0 (docs/ROADMAP.md): the champion re-evaluation gap/status for `analyze-run`.
+    Resolves "the champion" the same way `archive.py::Archive.best()` does -- the sampleable
+    (active or baseline, never reference/evicted) entry with the highest fitness, ties broken by
+    signature -- via a direct read-only SQL query rather than opening a write-capable
+    EvolutionStore/Archive against a potentially-live evolve.db (same reasoning as
+    `_total_cost_usd`'s docstring). Returns `ReevalGapStatus(state='never_attempted')` if there is
+    no scope_key (legacy pre-hash-migration run) or no sampleable archive row at all (nothing
+    seeded into this scope yet) -- distinct from a real archive row that has simply never been
+    re-evaluated, but reported identically since there is nothing more to say in either case."""
+    if scope_key is None:
+        return ReevalGapStatus(state="never_attempted")
+    row = conn.execute(
+        "SELECT candidate_id, fitness, reeval_fitness, reeval_pauc, reeval_candidate_id, "
+        "       reeval_status "
+        "FROM archive WHERE scope_key = ? AND status IN (?, ?) "
+        "ORDER BY fitness DESC, cluster_signature ASC LIMIT 1",
+        (scope_key, ACTIVE_STATUS, BASELINE_STATUS),
+    ).fetchone()
+    if row is None:
+        return ReevalGapStatus(state="never_attempted")
+    return classify_reeval_gap(dict(row))
+
+
 def build_run_health_report(
     db_path: Path,
     run_id: str,
@@ -425,6 +458,7 @@ def build_run_health_report(
         duplicate_evaluation_events = count_duplicate_evaluation_events(conn, run_id)
         top2_parent_share = _top2_parent_share(conn, run_id)
         runtime_percentiles = _runtime_percentiles(conn, run_id)
+        champion_reeval = _champion_reeval_status(conn, scope_key)
     finally:
         conn.close()
 
@@ -465,6 +499,33 @@ def build_run_health_report(
                 f"max_external_spend_usd ${max_external_spend_usd:.2f}"
             )
 
+    # Phase 5.0: surface a non-nominal champion reeval state as a flag (visible under "Flags:"),
+    # same treatment as every other tripwire above -- 'never_attempted' and a non-regressive 'ok'
+    # gap are left as plain informational lines in format_report, not flagged.
+    if champion_reeval.state == "stale":
+        flags.append(
+            "REEVAL STALE: the archived champion's representative changed since its last "
+            "re-evaluation (novelty_mode=grid representative swap) -- the stored reeval_fitness "
+            "no longer corresponds to the current representative candidate; re-run the reeval "
+            "before trusting any gap number"
+        )
+    elif champion_reeval.state == "failed":
+        flags.append(
+            f"REEVAL FAILED: the champion's most recent re-evaluation attempt did not complete "
+            f"(reeval_status={champion_reeval.detail}) -- reeval_fitness reflects an earlier "
+            "attempt (if any), not this one"
+        )
+    elif (
+        champion_reeval.state == "ok"
+        and champion_reeval.gap is not None
+        and champion_reeval.gap < 0
+    ):
+        flags.append(
+            f"REEVAL GAP: champion's fresh-seed re-evaluation scored {champion_reeval.gap:+.4f} "
+            "below its stored (promotion-time) fitness -- optimizer's-curse overstatement of the "
+            "promoted score"
+        )
+
     return RunHealthReport(
         run_id=run_id,
         scope_key=scope_key,
@@ -479,6 +540,7 @@ def build_run_health_report(
         runtime_percentiles=runtime_percentiles,
         budget_proximity_warnings=budget_proximity_warnings,
         flags=flags,
+        champion_reeval=champion_reeval,
     )
 
 
@@ -506,6 +568,17 @@ def format_report(report: RunHealthReport) -> str:
         f"  Top-2 parent share: {report.top2_parent_share:.1%}",
         f"  Promotion attempts: {len(report.promotion_attempts)}",
     ]
+    cr = report.champion_reeval
+    if cr.state == "never_attempted":
+        lines.append("  Champion reeval: never attempted")
+    elif cr.state == "stale":
+        lines.append("  Champion reeval: STALE (representative changed since last re-evaluation)")
+    elif cr.state == "failed":
+        lines.append(f"  Champion reeval: FAILED (reeval_status={cr.detail})")
+    elif cr.gap is not None:
+        lines.append(f"  Champion reeval gap: {cr.gap:+.4f} (reeval_fitness - fitness)")
+    else:
+        lines.append("  Champion reeval: ok (no gap computed)")
     if report.runtime_percentiles:
         p = report.runtime_percentiles
         lines.append(

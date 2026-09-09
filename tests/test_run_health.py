@@ -12,6 +12,7 @@ from meridia.evolution.run_health import (
     count_anomalous_null_status,
     count_duplicate_evaluation_events,
     distinct_signatures_admitted,
+    format_report,
     intra_generation_signature_distinctness,
     intra_generation_source_distinctness,
     mean_input_cost_per_call,
@@ -158,6 +159,132 @@ def test_build_run_health_report_flags_and_reuses_pr1_pr2_pr3(store, db_path):
     assert any("top2_parent_share" in f for f in report.flags)
     # Budget proximity: $0.06 of $0.06 max = 100% -- must warn.
     assert report.budget_proximity_warnings
+
+
+def test_champion_reeval_clean_gap_surfaced_not_flagged_when_nonnegative(store, db_path):
+    """A successful reeval that still matches the archive's current representative surfaces a
+    plain informational gap line -- not a warning flag, since the gap here is non-negative
+    (no optimizer's-curse evidence)."""
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh",
+        funnel_config_hash="fh",
+    )
+    archive_id = store.insert_archive_entry(
+        "mh:fh:42", "sig-champ", 5, 0.60, 0.1, None, None, None, 100, "active", 1, "run1"
+    )
+    store.update_archive_reeval(archive_id, reeval_fitness=0.61, reeval_candidate_id=5)
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert report.champion_reeval.state == "ok"
+    assert report.champion_reeval.gap == pytest.approx(0.01)
+    assert not any("REEVAL" in f for f in report.flags)
+    assert "Champion reeval gap: +0.0100" in format_report(report)
+
+
+def test_champion_reeval_negative_gap_flagged(store, db_path):
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh",
+        funnel_config_hash="fh",
+    )
+    archive_id = store.insert_archive_entry(
+        "mh:fh:42", "sig-champ", 5, 0.60, 0.1, None, None, None, 100, "active", 1, "run1"
+    )
+    store.update_archive_reeval(archive_id, reeval_fitness=0.40, reeval_candidate_id=5)
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert report.champion_reeval.state == "ok"
+    assert report.champion_reeval.gap == pytest.approx(-0.20)
+    assert any("REEVAL GAP" in f for f in report.flags)
+    assert "REEVAL GAP" in format_report(report)
+
+
+def test_champion_reeval_stale_after_representative_swap_flagged(store, db_path):
+    """novelty_mode=grid: update_archive_representative can swap in a NEW representative
+    candidate (overwriting fitness/candidate_id) without clearing the OLD representative's
+    reeval_* columns -- analyze-run must report 'stale', not a bogus cross-candidate gap."""
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh",
+        funnel_config_hash="fh",
+    )
+    archive_id = store.insert_archive_entry(
+        "mh:fh:42", "sig-champ", 5, 0.60, 0.1, None, None, None, 100, "active", 1, "run1"
+    )
+    store.update_archive_reeval(archive_id, reeval_fitness=0.55, reeval_candidate_id=5)
+    # Grid-mode representative swap: a new (higher-fitness) candidate becomes the representative.
+    store.update_archive_representative(archive_id, candidate_id=9, source_len=50, fitness=0.71)
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert report.champion_reeval.state == "stale"
+    assert report.champion_reeval.gap is None
+    assert any("REEVAL STALE" in f for f in report.flags)
+    assert "STALE" in format_report(report)
+
+
+def test_champion_reeval_persisted_failure_flagged(store, db_path):
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh",
+        funnel_config_hash="fh",
+    )
+    archive_id = store.insert_archive_entry(
+        "mh:fh:42", "sig-champ", 5, 0.60, 0.1, None, None, None, 100, "active", 1, "run1"
+    )
+    store.update_archive_reeval_status(archive_id, "error")
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert report.champion_reeval.state == "failed"
+    assert report.champion_reeval.detail == "error"
+    assert any("REEVAL FAILED" in f for f in report.flags)
+    assert "REEVAL FAILED" in format_report(report)
+
+
+def test_champion_reeval_never_attempted_not_flagged(store, db_path):
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh",
+        funnel_config_hash="fh",
+    )
+    store.insert_archive_entry(
+        "mh:fh:42", "sig-champ", 5, 0.60, 0.1, None, None, None, 100, "active", 1, "run1"
+    )
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert report.champion_reeval.state == "never_attempted"
+    assert not any("REEVAL" in f for f in report.flags)
+    assert "never attempted" in format_report(report)
 
 
 def test_cache_flag_fires_when_hit_rate_near_zero_across_enough_calls(store, db_path):

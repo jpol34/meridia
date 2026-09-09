@@ -114,3 +114,12 @@ skip_duplicate_candidates: true
 # for the real OS-process ceiling (default 4 x 2 = 8) -- kept modest since budget/crash-rate
 # accounting gets coarser under concurrency (see evolution/funnel.py's _run_stage docstring).
 max_concurrent_evaluations_per_candidate: 2
+# Phase 5.0 (docs/ROADMAP.md): dedicated overall wall-clock budget for
+# evaluation/reliability_check.py's whole VALIDATION-split battery pass (loop.py's end-of-run
+# hook and `meridia reliability-check`'s manual CLI call both use this). Previously this reused
+# max_generation_runtime_minutes * 60.0 above -- an unrelated per-generation dial reused only by
+# coincidence (a reliability check runs ONCE per campaign, not once per generation).
+# UNVALIDATED PLACEHOLDER: 3600s (1 hour) is not derived from any real measurement -- this check
+# has never been run for real end-to-end. Retune from the first live `meridia reliability-check`
+# invocation's actual wall-clock time.
+reliability_check_max_seconds: 3600.0

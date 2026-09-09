@@ -3666,6 +3666,155 @@ def test_resume_with_null_stored_property_check_hash_allows_without_raising(
     assert result.generations_run == 2
 
 
+def test_reliability_check_runs_once_at_end_of_run_when_enabled(monkeypatch, store, tmp_path):
+    """Phase 5.0 (docs/ROADMAP.md): `SelectionConfig.reliability_check_enabled=True` must invoke
+    `evaluation/reliability_check.py::run_reliability_check` exactly once, at end-of-run (after
+    `store.finish_run`) -- never per-generation, never zero times. Mocks the actual battery/MAST
+    call entirely (`loop_module.run_reliability_check`) -- this test performs zero real network
+    I/O and asserts only that the hook is wired and invoked with the right arguments."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.0))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(
+        max_llm_calls_per_generation=10,
+        max_external_spend_usd=1000.0,
+        reliability_check_max_seconds=123.0,
+    )
+    selection_config = SelectionConfig(reliability_check_enabled=True)
+
+    calls = []
+
+    def fake_run_reliability_check(*args, **kwargs):
+        calls.append((args, kwargs))
+        # None ("no sampleable archive entries") is a valid, cheap return -- this test only cares
+        # that the hook fires with the right arguments, not about a real battery result.
+        return None
+
+    monkeypatch.setattr(loop_module, "run_reliability_check", fake_run_reliability_check)
+
+    run_evolution(
+        generations=2,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        selection_config=selection_config,
+    )
+
+    assert len(calls) == 1, "reliability check must run exactly once, not per-generation"
+    args, kwargs = calls[0]
+    # run_reliability_check(store, scope_key, selection, manifest, cache_dir, seed, q,
+    #                        per_star_timeout_seconds, max_wall_clock_seconds,
+    #                        star_cache=..., workers=...)
+    assert args[0] is store
+    assert args[1] == loop_module.scope_key_for(manifest, funnel_config, 1)
+    assert args[2] is selection_config
+    assert args[3] is manifest
+    assert args[4] == tmp_path
+    assert args[5] == 1
+    assert args[6] == selection_config.q
+    assert args[7] == funnel_config.per_star_timeout_seconds
+    # The new dedicated budgets field, NOT max_generation_runtime_minutes * 60.0.
+    assert args[8] == 123.0
+    assert kwargs["workers"] == budgets.max_concurrent_evaluations_per_candidate
+
+
+def test_reliability_check_disabled_by_default_never_invoked(monkeypatch, store, tmp_path):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.0))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    calls = []
+    monkeypatch.setattr(
+        loop_module, "run_reliability_check", lambda *a, **kw: calls.append((a, kw))
+    )
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        selection_config=SelectionConfig(reliability_check_enabled=False),
+    )
+    assert calls == []
+
+
+def test_resume_ignores_selection_config_changes_including_reliability_check_enabled(
+    monkeypatch, store, tmp_path
+):
+    """Regression (Phase 5.0): `SelectionConfig.reliability_check_enabled`'s own docstring claims
+    it is "naturally covered by _hash_selection_config's whole-model-dump hash ... for the
+    --resume mismatch guard, same as every other field in this class" -- but `run_evolution`'s
+    resume block (loop.py) computes `selection_config_hash` and NEVER compares it against
+    anything; only population/model/prompting_config_hash/property_check_config_hash are checked
+    against the original run. This test proves flipping `reliability_check_enabled` (or any other
+    SelectionConfig field) across a --resume boundary does NOT raise ResumeConfigMismatchError,
+    confirming selection_config_hash is not actually consulted on resume despite that docstring."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    original_selection = SelectionConfig(reliability_check_enabled=False)
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        selection_config=original_selection,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+
+    different_selection = SelectionConfig(reliability_check_enabled=True)
+    assert loop_module._hash_selection_config(
+        different_selection
+    ) != loop_module._hash_selection_config(original_selection), (
+        "test setup invalid: these two configs must hash differently for the regression to mean "
+        "anything"
+    )
+
+    monkeypatch.setattr(loop_module, "run_reliability_check", lambda *a, **kw: None)
+
+    # Must NOT raise ResumeConfigMismatchError despite selection_config_hash differing.
+    result = run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        selection_config=different_selection,
+        resume=True,
+    )
+    assert result.generations_run == 2
+
+
 def test_every_archived_candidate_gets_a_non_none_pauc(monkeypatch, store):
     """Phase 1.2 (docs/phase1_plan_draft.md section 1.2): candidate_metrics.pauc is now computed
     for EVERY stage3-scored candidate, not just challengers -- covers a non-challenger (score=0.0

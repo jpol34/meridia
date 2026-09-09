@@ -64,3 +64,6 @@ skip_duplicate_candidates: true
 # costs a gate rather than saving one.
 # Status as of this commit: pre-check NOT YET RUN. Value stays 4.
 max_concurrent_evaluations_per_candidate: 4
+# Mirrored from budgets.yaml -- see that file's comment. UNVALIDATED PLACEHOLDER, not yet
+# measured on Railway's 32-vCPU container either.
+reliability_check_max_seconds: 3600.0

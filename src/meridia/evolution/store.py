@@ -538,6 +538,23 @@ _MIGRATIONS = [
     # which candidates get admitted past stage1. NULL for every pre-migration run; a NULL stored
     # hash is treated as "unknown, allow" by the resume check, same rule as prompting_config_hash.
     "ALTER TABLE runs ADD COLUMN property_check_config_hash TEXT",
+    # Phase 5.0 (docs/ROADMAP.md): `reevaluate_champion` (evolution/champion_reeval.py) previously
+    # persisted NOTHING for its `error`/`gate_rejected`/`no_signature` outcomes -- only a genuinely
+    # successful reeval ever wrote `reeval_fitness`, so "attempted and failed" was indistinguishable
+    # from "never attempted" (both read as NULL reeval_fitness). This column makes the most recent
+    # reeval ATTEMPT's outcome itself a distinct, visible state: 'ok' (success, reeval_fitness/
+    # reeval_pauc/reeval_candidate_id updated alongside), or one of champion_reeval.py's other
+    # _OUTCOMES ('error'/'gate_rejected'/'no_signature') persisted via the new
+    # update_archive_reeval_status, which touches ONLY this column (leaves reeval_fitness/
+    # reeval_candidate_id/reeval_pauc from any earlier successful reeval untouched -- a failed
+    # re-attempt must not erase a prior real result). NULL means "never attempted" (both for
+    # legacy pre-migration rows and for a row that has simply never had a reeval attempt) -- see
+    # champion_reeval.py::classify_reeval_gap, which treats NULL status + NULL reeval_fitness as
+    # 'never_attempted'. Deliberately does NOT get cleared/reconciled against a representative swap
+    # (`update_archive_representative`, grid novelty mode) -- see that method's own docstring and
+    # `classify_reeval_gap`'s staleness check (`reeval_candidate_id != candidate_id`), which is the
+    # actual fix for that gap, applied at report time rather than by mutating history here.
+    "ALTER TABLE archive ADD COLUMN reeval_status TEXT",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -1466,11 +1483,15 @@ class EvolutionStore:
         re-evaluation always supersedes an earlier one, there is no "keep the best of several
         re-evals" semantics here (each re-eval is a fresh, independent estimate, not a candidate
         being selected for; averaging or max-ing across re-evals would reintroduce exactly the
-        optimizer's-curse bias this feature exists to remove)."""
+        optimizer's-curse bias this feature exists to remove).
+
+        Phase 5.0: also sets `reeval_status = 'ok'` -- this is the ONLY path that writes 'ok';
+        see `update_archive_reeval_status` for the failure-outcome counterpart and
+        `champion_reeval.py::classify_reeval_gap` for how the two are read back together."""
         with self._lock:
             self._conn.execute(
                 "UPDATE archive SET reeval_fitness = ?, reeval_pauc = ?, reeval_candidate_id = ?, "
-                "reeval_at = ? WHERE id = ?",
+                "reeval_at = ?, reeval_status = 'ok' WHERE id = ?",
                 (
                     reeval_fitness,
                     reeval_pauc,
@@ -1478,6 +1499,22 @@ class EvolutionStore:
                     datetime.now().isoformat(),
                     archive_id,
                 ),
+            )
+            self._conn.commit()
+
+    def update_archive_reeval_status(self, archive_id: int, status: str) -> None:
+        """Phase 5.0 (docs/ROADMAP.md): persist a champion re-evaluation ATTEMPT's outcome when it
+        did NOT produce a fresh fitness value -- `champion_reeval.py::reevaluate_champion`'s
+        `error`/`gate_rejected`/`no_signature` outcomes. Deliberately touches ONLY `reeval_status`
+        (+ `reeval_at`, so "when did we last try" stays accurate even for a failed attempt) --
+        never `reeval_fitness`/`reeval_pauc`/`reeval_candidate_id`, so a failed re-attempt can
+        never erase a genuinely earlier successful reeval's numbers. This is what makes "attempted
+        and failed" a distinct, visible state from "never attempted" (both previously read as a
+        bare NULL reeval_fitness) -- see `classify_reeval_gap`."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE archive SET reeval_status = ?, reeval_at = ? WHERE id = ?",
+                (status, datetime.now().isoformat(), archive_id),
             )
             self._conn.commit()
 
@@ -1584,7 +1621,8 @@ class EvolutionStore:
                 "       a.fitness, a.threshold, a.recall_weak, a.recall_moderate, a.recall_easy, "
                 "       a.source_len, a.status, c.hypothesis, c.source_code, c.approach_axis, "
                 "       a.pauc, a.pauc_gated_vs_champion_pauc, a.pauc_gated, "
-                "       a.reeval_fitness, a.reeval_pauc, a.reeval_candidate_id, a.reeval_at "
+                "       a.reeval_fitness, a.reeval_pauc, a.reeval_candidate_id, a.reeval_at, "
+                "       a.reeval_status "
                 "FROM archive a LEFT JOIN candidates c ON c.id = a.candidate_id "
                 "WHERE a.scope_key = ? AND a.status != 'evicted' "
                 "ORDER BY a.id ASC",
