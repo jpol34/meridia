@@ -35,4 +35,25 @@ llm_max_repair_attempts: 2
 max_llm_calls_per_generation: 60
 max_concurrent_candidates: 8
 skip_duplicate_candidates: true
+# DO NOT raise this to 8 without its own clean-arm A/B gate. It looks like a free 2x -- gate runs
+# use population=4, so only 4x4 = 16 of the 32 vCPU are busy -- and it is not, because it is not
+# output-neutral. Measured on a real arm's DB (10,020 evaluation events): 114 evals had
+# elapsed_seconds of exactly funnel.yaml's per_star_timeout_seconds (20.0), and that arm had
+# exactly 114 crashed events. Every "crash" was a wall-clock timeout kill, not candidate code
+# raising; one candidate lost 7.4% of its evals that way. elapsed_seconds is measured inside the
+# worker around npz-load + detect, so it inflates directly with CPU contention, and a timed-out
+# item becomes a crashed/not_recovered row feeding recall_by_case -> F(q) -> pauc -> the promotion
+# bootstrap (stage 1 is crash_tolerant=False, so one there rejects a candidate outright).
+#
+# Going to 8 means 32 workers on 32 vCPU with the parent process, the `meridia serve` sidecar and
+# the snapshot loop still to feed -- zero headroom, so more items cross 20.0s, so scores change.
+# Also explicitly NOT the fix: raising per_star_timeout_seconds, or switching the cap from wall
+# clock to CPU time. Both are methodology changes wearing a performance costume.
+#
+# Admissible path, in order: (1) run the pre-check -- RUN_MODE=benchmark with
+# BENCHMARK_EVALS_SWEEP="4 8" (scripts/run_benchmark_job.sh), which measures at_or_above_timeout
+# at both settings inside the real container; if 8 raises that count at all, the idea is dead as
+# a neutral change. (2) If still wanted after a clean pre-check, it needs its own gate -- which
+# costs a gate rather than saving one.
+# Status as of this commit: pre-check NOT YET RUN. Value stays 4.
 max_concurrent_evaluations_per_candidate: 4

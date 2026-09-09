@@ -108,8 +108,9 @@ class _PreparedStarCache:
     themselves (including handing out one leaf Lock per key), and computation runs under the
     key's own lock only -- so same-key racers still compute once, but unrelated stars no longer
     serialize behind a single global lock on a cold cache. The meta lock is never held during
-    computation, and key locks are never nested (`get_or_prepare_case_flux` fully finishes its
-    `get_or_prepare` call before taking the flux key's lock), so there is no deadlock surface.
+    computation, and key locks are never nested (`get_or_prepare` releases the star lock before
+    taking the base-params lock; `get_or_prepare_case_flux` fully finishes its `get_or_prepare`
+    call before taking the flux key's lock), so there is no deadlock surface.
     Side effect, accepted deliberately: different stars' first-touches can now download from
     MAST concurrently (the old global lock accidentally serialized ALL downloads).
     `data/cache.py`'s CacheManifest holds a cross-process file lock so the manifest is safe;
@@ -117,8 +118,18 @@ class _PreparedStarCache:
     each attempt. Lock-dict growth is bounded by key count (500 stars x a handful of seeds =
     a few thousand Lock objects -- trivial for an in-process per-run cache; no eviction).
 
-    `get_or_prepare` bounds its `download_light_curve`/`clean_light_curve`/`sample_base_params`
-    work with `_PREPARE_TIMEOUT_SECONDS` -- live investigation of a stuck `evolve --resume` run
+    Layering (P3-2): `get_or_prepare`'s work is split into a seed-INDEPENDENT inner layer keyed
+    `(tic_id, resolved_sector)` -- download + clean + noise estimate, the expensive part -- and a
+    seed-DEPENDENT outer layer keyed `(tic_id, resolved_sector, seed)` holding only
+    `base_params`, the single element of the returned tuple that varies with the seed. The
+    returned values are unchanged; they are simply computed fewer times (stage3's 8 seeds used to
+    pay 8 full FITS parses and 8 cross-process `CacheManifest` file-lock acquisitions per star).
+    See `_get_or_prepare_star` for the two consequences that are NOT free: array aliasing across
+    seeds (guarded by a regression test), and a coarser per-star lock and failure granularity in
+    place of the previous per-seed one.
+
+    `_get_or_prepare_star` bounds its `download_light_curve`/`clean_light_curve` work with
+    `_PREPARE_TIMEOUT_SECONDS` -- live investigation of a stuck `evolve --resume` run
     found a single star's MAST fetch hanging indefinitely (no exception, no timeout of its own;
     `lk.search_lightcurve`/`.download()` have no caller-side bound), which -- since this whole
     block ran under a then-global lock -- permanently occupied one of the run's worker threads
@@ -140,8 +151,18 @@ class _PreparedStarCache:
     _PREPARE_TIMEOUT_SECONDS = 60.0
 
     def __init__(self) -> None:
-        self._entries: dict[tuple[str, int | None, int], tuple] = {}
-        self._entry_locks: dict[tuple[str, int | None, int], threading.Lock] = {}
+        # Seed-INDEPENDENT layer: keyed (tic_id, resolved_sector) only. Holds the expensive part
+        # -- download + clean + noise estimate -- which is a pure function of the star, not of
+        # the seed. This used to be keyed on the seed too, so each of stage3's 8 seeds paid a
+        # full FITS parse/clean (and a cross-process CacheManifest file-lock acquisition) for the
+        # same star: ~322 redundant preparations per run on the smoke manifest.
+        self._star_entries: dict[tuple[str, int | None], tuple] = {}
+        self._star_locks: dict[tuple[str, int | None], threading.Lock] = {}
+        # Seed-DEPENDENT layer: keyed (tic_id, resolved_sector, seed). Holds only base_params,
+        # i.e. `sample_base_params(tic_id, time_arr, seed)` -- the one value in the returned tuple
+        # that actually varies with the seed. Cheap and pure (no I/O), so it needs no watchdog.
+        self._base_params: dict[tuple[str, int | None, int], object] = {}
+        self._base_params_locks: dict[tuple[str, int | None, int], threading.Lock] = {}
         self._case_flux_entries: dict[tuple[str, int | None, str, int], tuple] = {}
         self._case_flux_locks: dict[tuple[str, int | None, str, int], threading.Lock] = {}
         self._meta_lock = threading.Lock()
@@ -150,12 +171,31 @@ class _PreparedStarCache:
         with self._meta_lock:
             return locks.setdefault(key, threading.Lock())
 
-    def get_or_prepare(self, entry: DatasetStarEntry, cache_dir: Path, seed: int) -> tuple:
-        key = (entry.tic_id, entry.resolved_sector, seed)
-        with self._lock_for(self._entry_locks, key):
+    def _get_or_prepare_star(self, entry: DatasetStarEntry, cache_dir: Path) -> tuple:
+        """The seed-independent inner layer: `(time_arr, flux_arr, flux_err, star_noise_ppm)` for
+        one star, computed at most once per `(tic_id, resolved_sector)` for the whole run.
+
+        Two consequences of sharing this across seeds, both real and both accepted:
+
+        1. **Aliasing.** All seeds of a star now receive the SAME array objects, where before each
+           seed got its own copies. Every consumer on this path was audited to be non-mutating:
+           `inject_transit` returns a new array, `scramble_control_flux` returns a `.copy()` or a
+           fresh `np.concatenate`. `tests/test_funnel.py`'s aliasing regression test asserts the
+           cached arrays are bitwise unchanged after a full seed sweep, so a future consumer that
+           starts mutating in place fails a test rather than silently corrupting every later seed.
+
+        2. **A new serialization point, and coarser failure isolation.** Before, a star's 8 seeds
+           took 8 independent per-key locks and could proceed concurrently with each other; they
+           now queue behind this one per-star lock. The net is still a clear win (one computation
+           instead of eight), but it is a tradeoff, not pure removal. Likewise a failure here now
+           fails all of a star's seeds at once instead of per seed -- uniform rather than partial,
+           which the funnel's own per-star isolation already handles, but it is a behavior change
+           in a path that feeds `recall_by_case`, not a no-op."""
+        key = (entry.tic_id, entry.resolved_sector)
+        with self._lock_for(self._star_locks, key):
             with self._meta_lock:
-                if key in self._entries:
-                    return self._entries[key]
+                if key in self._star_entries:
+                    return self._star_entries[key]
 
             outcome: dict[str, object] = {}
 
@@ -165,9 +205,8 @@ class _PreparedStarCache:
                         entry.tic_id, cache_dir, sector=entry.resolved_sector or entry.sector
                     )
                     time_arr, flux_arr, flux_err, _report = clean_light_curve(lc)
-                    base_params = sample_base_params(entry.tic_id, time_arr, seed)
                     star_noise_ppm = _estimate_star_noise_ppm(flux_arr)
-                    outcome["value"] = (time_arr, flux_arr, flux_err, base_params, star_noise_ppm)
+                    outcome["value"] = (time_arr, flux_arr, flux_err, star_noise_ppm)
                 except Exception as exc:  # noqa: BLE001 -- re-raised on the caller's thread below
                     outcome["error"] = exc
 
@@ -183,8 +222,33 @@ class _PreparedStarCache:
                 raise outcome["error"]
             prepared = outcome["value"]
             with self._meta_lock:
-                self._entries[key] = prepared
+                self._star_entries[key] = prepared
             return prepared
+
+    def get_or_prepare(self, entry: DatasetStarEntry, cache_dir: Path, seed: int) -> tuple:
+        """`(time_arr, flux_arr, flux_err, base_params, star_noise_ppm)` -- the same 5-tuple, with
+        the same values, this method has always returned. Only the number of times each element is
+        computed changed: the first four come from the shared per-star layer, and only
+        `base_params` is derived per seed.
+
+        Lock ordering: the inner star lock is fully released before the base-params lock is taken
+        (never nested), matching the existing `get_or_prepare` -> `get_or_prepare_case_flux`
+        discipline, so the no-deadlock argument in the class docstring still holds."""
+        time_arr, flux_arr, flux_err, star_noise_ppm = self._get_or_prepare_star(entry, cache_dir)
+
+        key = (entry.tic_id, entry.resolved_sector, seed)
+        with self._lock_for(self._base_params_locks, key):
+            with self._meta_lock:
+                if key in self._base_params:
+                    base_params = self._base_params[key]
+                    return time_arr, flux_arr, flux_err, base_params, star_noise_ppm
+            # No watchdog thread here, deliberately: sample_base_params is pure CPU on
+            # already-loaded arrays with no I/O and nothing to hang on. The timeout exists to
+            # bound a hung MAST fetch, which lives entirely in the inner layer above.
+            base_params = sample_base_params(entry.tic_id, time_arr, seed)
+            with self._meta_lock:
+                self._base_params[key] = base_params
+        return time_arr, flux_arr, flux_err, base_params, star_noise_ppm
 
     def get_or_prepare_case_flux(
         self,

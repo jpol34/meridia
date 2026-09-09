@@ -47,6 +47,22 @@ champion all carry over from arm A into arm B. This is exactly the contamination
 protocol exists to prevent, and it happens silently: nothing in the job's logs calls out "this is
 contaminated state" if the asset name is reused.
 
+### `SEED_ASSET` is a different slot, and must stay one
+
+`SEED_ASSET` (see `docs/RAILWAY_JOBS.md`, "Asset slots") pre-loads the `baseline_cache` row so an
+arm skips its ~7-minute generation-0 baseline pass. It is **read-only** and must never share a
+name with `STATE_ASSET`: the self-clobbering behavior described above would have the arm overwrite
+the seed with its own full run DB within ~10 minutes, and the next gate seeding from that name
+would receive a complete, contaminated DB — the very scenario this section exists to prevent, with
+the added twist that it would arrive pre-packaged as an "asset". `run_evolve_job.sh` refuses to
+start, and refuses to upload, if the two names match.
+
+Seeding does not weaken the validity checks in §5: the seed carries a schema and one
+`baseline_cache` row, so `Archive: 1 cluster(s)` still holds (the archive is seeded from baseline
+rows every run), `get_resumable_champion` still finds nothing (it reads `generations`/`runs`, both
+empty), and auto-carry-over still does not fire (it reads `runs`). On the first gate that uses a
+seed, seed only **one** arm and confirm the two arms' `baseline F(q=…)` lines match exactly.
+
 ## 3. Corrected protocol
 
 1. **Pick two separate state-asset names**, one per arm, e.g. `evolve-state-arm-a` and
@@ -55,9 +71,24 @@ contaminated state" if the asset name is reused.
    has never been uploaded to, so each arm starts genuinely cold, unless a deliberate warm-start
    from a shared pre-Phase-0 baseline is the intent (state that explicitly in RESEARCH_LOG if so).
 2. **Set `STATE_ASSET` on the `evolve-job` Railway service to arm A's asset name before triggering
-   arm A.** Set every other `evolve` run parameter identically between the two arms except the
+   arm A.** Apply it together with `RUN_MODE` and every other per-arm variable in a **single
+   `railway variables --set ...` invocation** (mandatory — see `docs/RAILWAY_JOBS.md`, "Mandatory:
+   set every variable for a run in ONE `railway variables --set` invocation"). A sequence of
+   one-variable calls can boot a container against a half-configured set — most dangerously
+   `RUN_MODE=evolve` landing before `STATE_ASSET` has been switched, which starts a real billed arm
+   against the *previous* arm's state asset and contaminates it silently. Set every other `evolve`
+   run parameter identically between the two arms except the
    prompting config: same `EVOLVE_SEED`, `EVOLVE_GENERATIONS`, `EVOLVE_POPULATION`, `DATASET_MANIFEST`,
-   `BUDGETS_CONFIG`, `FUNNEL_CONFIG`, `SELECTION_CONFIG`, `PRICING_CONFIG`, `EVOLVE_MODEL`. Arm A's
+   `BUDGETS_CONFIG`, `FUNNEL_CONFIG`, `SELECTION_CONFIG`, `PRICING_CONFIG`, `EVOLVE_MODEL`,
+   `EVOLVE_WORKERS`, `STAR_CACHE_ASSET`, `SEED_ASSET`, `MERIDIA_BOOTSTRAP_EXECUTOR`,
+   `MERIDIA_SHARED_NPZ`. The last two are performance dials read straight from the environment by
+   library code (`evolution/loop.py`, `sandbox/pool.py`) rather than from any config file, so they
+   do not appear in a config diff and are easy to leave set by accident. Both default OFF
+   (`thread` / `0`) and neither can change any run's output — but a stray setting on one arm biases
+   that arm's wall clock (`MERIDIA_SHARED_NPZ` warms the page cache), which is half of what a gate
+   measures. Each arm's startup log prints a `Performance dials: …` line right after `CPU
+   inventory:`; compare those two lines between the arms as the mechanical check that neither was
+   set behind the config's back. Arm A's
    `EVOLVE_EXTRA_ARGS` is empty (or `--prompting-config configs/prompting.yaml`, equivalent since
    that's the default); arm B's `EVOLVE_EXTRA_ARGS="--prompting-config configs/prompting.phase1_on.yaml"`.
 3. **Set `RUN_MODE=evolve` and trigger a deploy for arm A. Run it to completion.** Runs are
@@ -70,8 +101,16 @@ contaminated state" if the asset name is reused.
    check fails, arm A is invalid -- do not proceed to arm B; fix the cause (usually: `STATE_ASSET`
    pointed at a non-empty prior asset) and re-run arm A under a fresh asset name.
 6. **Set `STATE_ASSET` to arm B's asset name, `RUN_MODE=evolve`, `EVOLVE_EXTRA_ARGS` to the arm-B
-   flag, and trigger arm B.** Run it to completion, reset `RUN_MODE=noop`, run the same validity
-   checks against arm B.
+   flag — again all in one `railway variables --set` call — and trigger arm B.** Run it to
+   completion, reset `RUN_MODE=noop`, run the same validity checks against arm B.
+
+   **No code may land on `main` between arm A and arm B.** Both arms must run off one deploy of one
+   commit, or arm B is measuring a different program than arm A and the comparison is meaningless
+   regardless of how output-neutral each individual change is in isolation. PRs may be reviewed and
+   approved during a gate, but not merged; batch merges into the window after the gate completes.
+   The `evolve-job` service's GitHub auto-deploy trigger is disconnected as the mechanical backstop
+   for this (see `docs/RAILWAY_JOBS.md`) — it protects the running container, but only this rule
+   protects the comparability of the two arms.
 7. **Pull each arm's resulting DB** (`scripts/pull_evolve_state.ps1`, pointed at each arm's own
    `STATE_ASSET`) to two separate local paths, then feed them to the measurement tools:
    `scripts/render_prompt_snapshot.py` (pre-gate report, already run in step 1 -- optionally

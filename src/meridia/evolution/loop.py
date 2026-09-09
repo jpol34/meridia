@@ -6,8 +6,9 @@ import os
 import threading
 import time as time_module
 import uuid
+import warnings
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -529,15 +530,29 @@ def _evaluate_one_candidate(
     # failure so a parse-failure-then-give-up sequence can't be misread as a validation failure.
     final_violations: list[str] | None = None
     # First user message is split into two content blocks, each behind its own `cache_control`
-    # breakpoint (cumulative, so the second one covers digest+rest together): the archive-digest
-    # prefix is shared across this generation's concurrently-sampled candidates (see
-    # `build_generation_prompt`'s docstring for why it has to be the prefix, not `rest`), and both
-    # blocks are byte-identical across a candidate's own repair-retry continuations -- appended to,
-    # never rebuilt, by the loop below -- so a validation- or parse-failure retry reads the whole
-    # first message from cache instead of rebilling ~10-20k tokens of parent/inspiration source at
-    # full price. Known limitation: the first wave of a generation's concurrent dispatch
-    # (ThreadPoolExecutor fan-out below) races the cache write, so none of those initial calls see
-    # a warm cache from each other -- only later repair-retry calls within the same candidate do.
+    # breakpoint (cumulative, so the second one covers digest+rest together). Both blocks are
+    # byte-identical across a candidate's own repair-retry continuations -- appended to, never
+    # rebuilt, by the loop below -- so a validation- or parse-failure retry reads the whole first
+    # message from cache instead of rebilling ~10-20k tokens of parent/inspiration source at full
+    # price. That property holds on every config and is the reliable win here.
+    #
+    # CROSS-SLOT SHARING, HOWEVER, IS CONFIG-DEPENDENT. This comment used to say the archive-digest
+    # prefix "is shared across this generation's concurrently-sampled candidates" without
+    # qualification. It is shared only when `PromptingConfig.digest_sample_k is None` -- the
+    # field's default, and what `configs/prompting.phase1_on.yaml` (a live gate arm config) uses.
+    # When it IS set (`configs/prompting.yaml` and `configs/prompting.phase2_track_a_on.yaml` both
+    # set 5), `slot_digest` above resolves to a per-slot `digest_by_slot` sample, so the prefix
+    # differs per slot and no two slots can share it. The claim expired when Phase 2.2's per-slot
+    # digest sampling landed. Two consequences worth stating so nobody re-derives them: the first
+    # breakpoint is NOT dead code to be cleaned up (on a no-`digest_sample_k` config it is live,
+    # and it moves `cache_read_input_tokens` -> `compare_runs.py`'s `cache_hit_rate` guardrail,
+    # which has already produced a NO-GO on a real gate), and its cross-slot value must not be
+    # counted on when reasoning about a config that sets `digest_sample_k`.
+    #
+    # Known limitation, independent of the above: the first wave of a generation's concurrent
+    # dispatch (ThreadPoolExecutor fan-out below) races the cache write, so none of those initial
+    # calls see a warm cache from each other -- only later repair-retry calls within the same
+    # candidate do.
     messages: list[dict] = [
         {
             "role": "user",
@@ -572,9 +587,12 @@ def _evaluate_one_candidate(
                 f"{time_module.monotonic() - call_started:.1f}s"
             )
             raise
+        # Measured once and used for both the log line and the persisted column, rather than
+        # calling monotonic() twice -- the DB value is then exactly the number the logs show.
+        call_duration_seconds = time_module.monotonic() - call_started
         log(
             f"  [llm] gen={gen} slot={slot} attempt={_attempt} returned in "
-            f"{time_module.monotonic() - call_started:.1f}s"
+            f"{call_duration_seconds:.1f}s"
         )
 
         cost = estimate_cost_usd(
@@ -598,6 +616,7 @@ def _evaluate_one_candidate(
             response.cache_read_input_tokens,
             f"{ctx.system_prompt}\n\n{joined}",
             response.text,
+            call_duration_seconds,
         )
         # Release only AFTER the real call is committed (matches BudgetTracker's documented
         # contract, budgets.py) -- releasing right after generate() returns, before the commit,
@@ -938,6 +957,105 @@ def _resume_one_candidate(
     )
 
 
+_BLAS_PIN_ENV = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}
+
+
+def _pin_blas_threads() -> None:
+    """`ProcessPoolExecutor` initializer that pins BLAS to one thread per worker, mirroring what
+    sandbox subprocesses already get via `sandbox/_pid_registry.py`'s env block.
+
+    The baseline pool's workers do not inherit that pinning, and while the BLS detector itself is
+    Cython with no BLAS dependency, the same pool also serves the TLS-like control and
+    `evaluation/holdout.py` paths where that has not been audited. One worker per vCPU with each
+    worker free to spin up its own BLAS thread pool is the classic oversubscription footgun, so
+    pin it rather than re-derive the argument later.
+
+    Caveat, recorded so nobody reads more into this than it delivers: under `spawn` the child has
+    usually already imported numpy (to unpickle the submitted callable) by the time an initializer
+    runs, and OpenBLAS reads its thread count at load time -- so this is a best-effort guard that
+    is fully effective only where the import happens after the initializer. It costs nothing and
+    is correct where it applies; it is not a substitute for measuring if oversubscription is ever
+    actually observed."""
+    os.environ.update(_BLAS_PIN_ENV)
+
+
+_BOOTSTRAP_EXECUTOR_ENV_VAR = "MERIDIA_BOOTSTRAP_EXECUTOR"
+
+
+def _bootstrap_executor(max_workers: int):
+    """The executor the promotion bootstraps fan out over. `thread` (today's behavior) unless
+    MERIDIA_BOOTSTRAP_EXECUTOR=process.
+
+    `paired_bootstrap_delta` is pure Python and GIL-bound, so a ThreadPoolExecutor gives it
+    roughly nothing and processes would give it real parallelism. It is also a deterministic pure
+    function of picklable arguments with its RNG seeded per call, and results are collected in
+    submission order (Holm zips them positionally against the challenger list), so WHICH executor
+    runs it cannot change the outcome -- only how long it takes. That is what makes this a safe
+    dial rather than a behavior change.
+
+    Defaulted to `thread` anyway, because the plan gates the swap on measuring the bootstrap block
+    first and skipping it under ~60s/generation, and that measurement has not been taken. The
+    tradeoff is not obviously one-sided: each challenger's two row lists have to be pickled to a
+    worker, and process startup is not free on a box that is already saturated. Measure the block
+    (P1-1 persists the timings that make this answerable), then flip the variable, then -- if it
+    is a win -- make `process` the default in its own change.
+
+    Equality of the two paths is asserted in tests/test_evolution_statistics.py rather than
+    argued, since "it's a pure function" is exactly the kind of claim that stops being true
+    quietly."""
+    kind = os.environ.get(_BOOTSTRAP_EXECUTOR_ENV_VAR, "thread").strip().lower()
+    if kind == "process":
+        return ProcessPoolExecutor(max_workers=max_workers, initializer=_pin_blas_threads)
+    return ThreadPoolExecutor(max_workers=max_workers)
+
+
+def _control_rows_for_star(
+    tic_id: str,
+    time_arr,
+    flux_arr,
+    flux_err,
+    seed: int,
+    control_seeds: tuple[int, ...],
+    detector: TransitDetector,
+) -> list[dict]:
+    """One star's worth of `_baseline_control_rows`: loop this star's control realizations and
+    return its rows, in `control_seeds` order.
+
+    Module-level (not a closure) so it stays picklable for `ProcessPoolExecutor`, exactly like
+    `baseline_benchmark._benchmark_one_star`. Star *preparation* deliberately stays in the parent
+    (it is a cheap `_PreparedStarCache` hit by this point, and the cache is in-process only), so
+    all this function receives is prepared arrays plus pure, deterministic work:
+    `scramble_control_flux` and `detector.detect` are both pure functions of their inputs, which
+    is what makes the parallel row list byte-identical to the serial one."""
+    rows: list[dict] = []
+    for control_seed in control_seeds:
+        flux = (
+            flux_arr
+            if control_seed == seed
+            else scramble_control_flux(time_arr, flux_arr, control_seed, tic_id)
+        )
+        result = detector.detect(time_arr, flux, flux_err)
+        top = result.candidates[0] if result.candidates else None
+        rows.append(
+            {
+                "tic_id": tic_id,
+                "seed": control_seed,
+                "case": "control",
+                "injected_rp_rs": None,
+                "true_period_days": None,
+                "recovered_period_days": top.period_days if top else None,
+                "status": None,
+                "top_score": top.score if top else None,
+            }
+        )
+    return rows
+
+
 def _baseline_control_rows(
     manifest: DatasetManifest,
     cache_dir: Path,
@@ -946,6 +1064,7 @@ def _baseline_control_rows(
     n_realizations: int,
     star_cache: _PreparedStarCache,
     split: SplitName = SplitName.VALIDATION,
+    pool: ProcessPoolExecutor | None = None,
 ) -> list[dict]:
     """The BLS baseline's control-case rows under the SAME realization protocol candidates get
     in stage3 (identity first, then block-scrambled variants) -- without this, the baseline's
@@ -958,8 +1077,30 @@ def _baseline_control_rows(
     `split`: defaults to VALIDATION (every existing caller's behavior, unchanged). Passing
     HOLDOUT is how evaluation/holdout.py reaches the preregistered endpoint split -- this
     function itself has no opinion on which split is appropriate, unlike run_funnel, which
-    structurally cannot reach HOLDOUT at all."""
-    rows: list[dict] = []
+    structurally cannot reach HOLDOUT at all.
+
+    `pool`: an already-open `ProcessPoolExecutor` (the one
+    `stage3_rows_for_trusted_detector` already opens for its per-seed benchmark loop) to fan the
+    per-star work out over. This loop is 46 stars x 8 control seeds of pure CPU-bound detection
+    and was fully serial; it is a discrete phase that never overlaps any sandboxed,
+    wall-clock-timeout-bearing evaluation, so unlike the funnel paths, contention here cannot
+    change any outcome. Rows are collected in SUBMISSION order (stars in split order, each star's
+    rows in `control_seeds` order), which is exactly the serial order -- the parallel row list is
+    required to equal the serial one element-for-element, and that equality is the merge criterion
+    (see tests/test_baseline_control_rows_parallel.py). FAILURE semantics match too, deliberately:
+    an exception raised by the work itself (a `detector.detect` bug, a numerical edge case)
+    PROPAGATES and aborts the pass on both paths -- the serial path has no per-star guard at all,
+    so swallowing one here would mean the shipped 32-worker default silently shrinks the control
+    sample (and with it every F(q)/pauc threshold candidates are scored against) where a
+    single-worker dev run would have failed loudly. The one parallel-only case is BrokenExecutor
+    -- a worker process dying outright, which has no serial analogue -- handled explicitly below.
+
+    `pool is None` is a live, reachable state, not a defensive branch: the pool is only built when
+    `max_workers > 1`, and `run_evolution`'s `baseline_workers` defaults to 1 -- so every caller
+    that does not pass `--workers` (local dev runs included) takes the serial path below."""
+    control_seeds = tuple(control_realization_seeds(seed, n_realizations))
+
+    prepared: list[tuple[str, tuple]] = []
     for entry in manifest.stars_in_split(split):
         try:
             time_arr, flux_arr, flux_err, _params, _noise = star_cache.get_or_prepare(
@@ -967,25 +1108,69 @@ def _baseline_control_rows(
             )
         except Exception:  # noqa: BLE001 -- infra failure, isolate like the funnel does
             continue
-        for control_seed in control_realization_seeds(seed, n_realizations):
-            flux = (
-                flux_arr
-                if control_seed == seed
-                else scramble_control_flux(time_arr, flux_arr, control_seed, entry.tic_id)
+        prepared.append((entry.tic_id, (time_arr, flux_arr, flux_err)))
+
+    if pool is None or len(prepared) <= 1:
+        rows: list[dict] = []
+        for tic_id, (time_arr, flux_arr, flux_err) in prepared:
+            rows.extend(
+                _control_rows_for_star(
+                    tic_id, time_arr, flux_arr, flux_err, seed, control_seeds, detector
+                )
             )
-            result = detector.detect(time_arr, flux, flux_err)
-            top = result.candidates[0] if result.candidates else None
-            rows.append(
-                {
-                    "tic_id": entry.tic_id,
-                    "seed": control_seed,
-                    "case": "control",
-                    "injected_rp_rs": None,
-                    "true_period_days": None,
-                    "recovered_period_days": top.period_days if top else None,
-                    "status": None,
-                    "top_score": top.score if top else None,
-                }
+        return rows
+
+    # `pool` is SHARED and reused across every stage3-seed iteration (see
+    # stage3_rows_for_trusted_detector's ExitStack), so it may ALREADY be broken on entry: a
+    # worker OOM-killed during an earlier iteration poisons the executor permanently, and
+    # `submit()` itself then raises BrokenExecutor before any future exists. Submitting inside
+    # the guard (rather than in a bare comprehension) is what keeps that from crashing the whole
+    # baseline pass at a point where no per-star handling has been reached yet.
+    futures = []
+    submitted: list[str] = []
+    for tic_id, (time_arr, flux_arr, flux_err) in prepared:
+        try:
+            futures.append(
+                pool.submit(
+                    _control_rows_for_star,
+                    tic_id,
+                    time_arr,
+                    flux_arr,
+                    flux_err,
+                    seed,
+                    control_seeds,
+                    detector,
+                )
+            )
+        except BrokenExecutor as exc:
+            # The pool is dead for good; every remaining star would raise identically. Warn ONCE
+            # with the full scope of what is missing rather than n near-identical warnings, so the
+            # log states how much of the control sample was actually lost.
+            warnings.warn(
+                f"baseline control rows: executor is broken ({exc}); "
+                f"{len(prepared) - len(submitted)} of {len(prepared)} stars could not be "
+                "submitted and contribute no control rows",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            break
+        submitted.append(tic_id)
+
+    rows = []
+    for tic_id, future in zip(submitted, futures, strict=False):
+        try:
+            rows.extend(future.result())
+        except BrokenExecutor as exc:
+            # A worker process died outright (crash/OOM-kill) rather than raising inside its own
+            # work. Same treatment run_baseline_benchmark gives it at baseline_benchmark.py:138 --
+            # an explicit, named failure that contributes no rows, rather than letting it
+            # propagate and lose the whole batch. Note the blast radius: a single worker death
+            # cascades BrokenExecutor to every outstanding future at once, so this warning fires
+            # per remaining star, not just for the one that died.
+            warnings.warn(
+                f"baseline control rows: worker process failed for TIC {tic_id}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
             )
     return rows
 
@@ -1020,7 +1205,9 @@ def stage3_rows_for_trusted_detector(
         # One pool reused across every stage3 seed, rather than paying ProcessPoolExecutor
         # startup/teardown cost per seed.
         pool = (
-            stack.enter_context(ProcessPoolExecutor(max_workers=max_workers))
+            stack.enter_context(
+                ProcessPoolExecutor(max_workers=max_workers, initializer=_pin_blas_threads)
+            )
             if max_workers > 1
             else None
         )
@@ -1037,16 +1224,24 @@ def stage3_rows_for_trusted_detector(
             seed_val_df = seed_val_df.copy()
             seed_val_df["seed"] = stage3_seed
             val_dfs.append(seed_val_df[seed_val_df["case"] != "control"])
+
+        # Inside the ExitStack, deliberately: this call used to sit in the `return` statement
+        # AFTER the `with` block exited, so `pool` was already shut down and the control loop had
+        # no executor to reuse. Moving it in is what lets _baseline_control_rows fan out over the
+        # pool that already exists, instead of paying a second pool's startup cost or staying
+        # serial. `pool` is still None whenever max_workers <= 1 -- see that function's docstring.
+        control_rows = _baseline_control_rows(
+            manifest,
+            cache_dir,
+            detector,
+            seed,
+            funnel_config.stage3_control_seeds,
+            star_cache,
+            split=split,
+            pool=pool,
+        )
     val_df = pd.concat(val_dfs, ignore_index=True)
-    return val_df.to_dict(orient="records") + _baseline_control_rows(
-        manifest,
-        cache_dir,
-        detector,
-        seed,
-        funnel_config.stage3_control_seeds,
-        star_cache,
-        split=split,
-    )
+    return val_df.to_dict(orient="records") + control_rows
 
 
 def ensure_baseline_rows(
@@ -1437,6 +1632,34 @@ def _run_evolution_locked(
                 except Exception:
                     pass
 
+    # Startup CPU inventory. `evolve`'s --workers default falls back to os.cpu_count(), and inside
+    # a container that call reports the HOST's core count, not the plan's vCPU limit -- so a
+    # Railway job can silently size its process pools for a machine it does not actually have.
+    # Nothing here reads or acts on the number (it is a log line, not a decision); it exists so
+    # that whether this is really happening on the 32-vCPU plan is answerable from a deploy log
+    # instead of by guessing, before anything is changed on the strength of the guess.
+    _log(f"CPU inventory: os.cpu_count()={os.cpu_count()} baseline_workers={baseline_workers}")
+
+    # Startup echo of the two performance dials that are read straight from the environment
+    # rather than from a config file (MERIDIA_BOOTSTRAP_EXECUTOR here, MERIDIA_SHARED_NPZ in
+    # sandbox/pool.py). Both default OFF and neither can change any output -- but this project
+    # runs live A/B gates between two Railway configurations, and a variable that exists only in
+    # os.environ is invisible to the per-arm variable comparison in
+    # docs/phase1_measurement_gate.md unless something prints it. A stray leftover setting on one
+    # arm would bias that arm's wall clock (MERIDIA_SHARED_NPZ warms the page cache) with nothing
+    # in the deploy log to show for it. Logged, not enforced: the arm-parity check is the
+    # reviewer's, this just makes it answerable.
+    from meridia.sandbox.pool import _SHARED_NPZ_ENV_VAR, shared_npz_enabled
+
+    _log(
+        "Performance dials: "
+        f"{_BOOTSTRAP_EXECUTOR_ENV_VAR}="
+        f"{os.environ.get(_BOOTSTRAP_EXECUTOR_ENV_VAR, 'thread (default)')} "
+        f"{_SHARED_NPZ_ENV_VAR}="
+        f"{os.environ.get(_SHARED_NPZ_ENV_VAR, '0 (default)')} "
+        f"(shared_npz_enabled={shared_npz_enabled()})"
+    )
+
     tracker = BudgetTracker(budgets, store, pricing, run_id)
     # Seeded from the store, not just this process's memory, so an exact-duplicate proposal is
     # caught even against candidates persisted by an earlier `evolve` run sharing this DB file.
@@ -1579,6 +1802,27 @@ def _run_evolution_locked(
             champion_dev_score,
         )
     stop_reason: str | None = None
+
+    # ONE promotion-bootstrap executor for the whole run, not one per generation. Same reasoning
+    # as the stage3/baseline pool's ExitStack in stage3_rows_for_trusted_detector: under
+    # MERIDIA_BOOTSTRAP_EXECUTOR=process, a per-generation executor pays full pool
+    # startup/teardown (fork/spawn, interpreter init, numpy re-import per worker) every
+    # generation, which is exactly the cost `_bootstrap_executor`'s own docstring flags as "not
+    # free on a box that is already saturated". Built lazily, so a run whose generations produce
+    # no challengers never spawns one at all. Output is unaffected: the executor's identity
+    # cannot change the result (see _bootstrap_executor's docstring), and results are still
+    # collected in submission order per generation.
+    bootstrap_stack = contextlib.ExitStack()
+    bootstrap_executor_cell: list = []
+
+    def _shared_bootstrap_executor():
+        if not bootstrap_executor_cell:
+            bootstrap_executor_cell.append(
+                bootstrap_stack.enter_context(
+                    _bootstrap_executor(max(1, budgets.max_concurrent_candidates))
+                )
+            )
+        return bootstrap_executor_cell[0]
 
     for gen in range(start_generation + 1, start_generation + 1 + generations):
         _log(
@@ -1886,24 +2130,22 @@ def _run_evolution_locked(
                 challengers.append((r, scored.fitness, candidate_pauc, pauc_gated))
 
         if challengers:
-            with ThreadPoolExecutor(
-                max_workers=max(1, budgets.max_concurrent_candidates)
-            ) as bootstrap_executor:
-                bootstrap_futures = [
-                    bootstrap_executor.submit(
-                        paired_bootstrap_delta,
-                        r.stage3_raw_rows,
-                        champion_val_rows,
-                        selection.q,
-                        seed=_hash64(seed, "promo", gen, r.candidate_id),
-                        n_resamples=4000,
-                    )
-                    for r, _f, _pauc, _gated in challengers
-                ]
-                # Challenger order, not as_completed: Holm rejection below zips bootstrap_results
-                # against challengers positionally, and must be a deterministic function of the
-                # results, not of thread completion timing.
-                bootstrap_results = [f.result() for f in bootstrap_futures]
+            bootstrap_executor = _shared_bootstrap_executor()
+            bootstrap_futures = [
+                bootstrap_executor.submit(
+                    paired_bootstrap_delta,
+                    r.stage3_raw_rows,
+                    champion_val_rows,
+                    selection.q,
+                    seed=_hash64(seed, "promo", gen, r.candidate_id),
+                    n_resamples=4000,
+                )
+                for r, _f, _pauc, _gated in challengers
+            ]
+            # Challenger order, not as_completed: Holm rejection below zips bootstrap_results
+            # against challengers positionally, and must be a deterministic function of the
+            # results, not of thread completion timing.
+            bootstrap_results = [f.result() for f in bootstrap_futures]
             p_values = [b.p_value if b is not None else 1.0 for b in bootstrap_results]
             # Loosened 0.05 -> 0.10 on 2026-08-22: promotion here isn't a one-shot decision the way
             # a clinical trial's alpha is -- a false positive (promoting on a fluke) just becomes
@@ -2110,6 +2352,12 @@ def _run_evolution_locked(
         if stop_reason:
             _log(f"Stopping: {stop_reason}")
             break
+
+    # Every exit from the generation loop above is a `break` or normal exhaustion (there is no
+    # `return` inside it), so this covers all of them, budget-stop included. An exception escaping
+    # run_evolution entirely leaves teardown to ProcessPoolExecutor's own atexit hook, same as
+    # before this became a per-run executor.
+    bootstrap_stack.close()
 
     total_cost_usd = store.total_cost_usd(run_id=run_id)
     total_llm_calls = store.total_llm_calls(run_id=run_id)

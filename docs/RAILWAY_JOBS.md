@@ -12,6 +12,9 @@ entrypoint actually does.
 | `noop` (default) | Boots, verifies the image starts, exits 0. Touches no auth, no state, no LLM. Safe to leave set between real runs. |
 | `evolve` | Runs a full population `meridia evolve` job (`scripts/run_evolve_job.sh`). Real Anthropic API spend. |
 | `replay` | Dispatches to `scripts/run_replay_job.sh` — a single-candidate `meridia replay-candidate` diagnostic. Zero LLM calls, zero Anthropic spend; bills Railway compute only. |
+| `benchmark` | Dispatches to `scripts/run_benchmark_job.sh` — sandbox-throughput measurement inside the real container. Zero LLM calls. See "Measuring throughput" below. |
+| `build-star-cache` | Dispatches to `scripts/build_star_cache_asset.sh` — publishes the read-only MAST FITS cache asset. Zero LLM calls. |
+| `build-baseline-seed` | Dispatches to `scripts/build_baseline_seed_asset.sh` — publishes a read-only `baseline_cache` seed asset. Zero LLM calls. |
 
 **`RUN_MODE` is one variable on one service — a `replay` job and a population `evolve` run can
 never both be armed at the same time.**
@@ -22,6 +25,35 @@ because the job has no Railway API credentials and setting a Railway variable tr
 deploy that can race the container's own exit — see `run_replay_job.sh`'s header comment.) Always
 verify `RUN_MODE` reads back as `noop` after a run, whichever mode you used — a crashed container
 never runs its own cleanup.
+
+## Mandatory: set every variable for a run in ONE `railway variables --set` invocation
+
+**Required operating procedure for both job types.** Every variable an arm/job needs — `RUN_MODE`,
+`STATE_ASSET`, `SELECTION_CONFIG`, `EVOLVE_EXTRA_ARGS`, the `REPLAY_*` set, etc. — must be applied
+in a **single** `railway variables` call:
+
+```
+railway variables \
+  --set RUN_MODE=evolve \
+  --set STATE_ASSET=evolve-state-arm-a.tar.gz \
+  --set EVOLVE_EXTRA_ARGS= \
+  --set ...
+```
+
+not as a sequence of one-variable calls. Two reasons, one of them a correctness issue:
+
+1. **It closes a real race.** Each `railway variables --set` call is its own mutation, and on a
+   service with a deploy trigger each one can start a **new deployment**. A sequence of N calls can
+   therefore boot a container against a **half-configured** variable set — e.g. `RUN_MODE=evolve`
+   applied before `STATE_ASSET` has been switched to the new arm's name, which starts a real,
+   billed arm against the *previous* arm's state asset and silently contaminates it. Batching makes
+   the whole set land as one change, so no container ever observes a partial configuration.
+2. It saves ~1–3 min of round-trips per arm.
+
+Verify before arming: `railway variables` (or the MCP `list_variables`) read back immediately
+before triggering must show the complete intended set, and the arm's own startup log must echo the
+same values. If any variable has to be corrected after the batch, re-apply the **whole** set in one
+call rather than patching the single key.
 
 ## Triggering a `replay` job
 
@@ -37,7 +69,9 @@ never runs its own cleanup.
    without spending any real compute.
 3. Set the Railway service variables (`RUN_MODE=replay`, `REPLAY_CANDIDATE_ID`, `REPLAY_RUN_ID`,
    `DATASET_MANIFEST`, `STATE_REPO`, `REPLAY_RESULTS_TAG`, and any optional overrides —
-   `REPLAY_BUDGETS_CONFIG`, `REPLAY_FUNNEL_CONFIG`, `REPLAY_SEED`, `REPLAY_MAX_WALL_SECONDS`).
+   `REPLAY_BUDGETS_CONFIG`, `REPLAY_FUNNEL_CONFIG`, `REPLAY_SEED`, `REPLAY_MAX_WALL_SECONDS`) —
+   **all of them in one `railway variables --set ...` invocation**, per the mandatory procedure
+   above.
 4. Trigger a deploy. Watch `railway logs` for the pre-flight block, then progress.
 5. **Reset `RUN_MODE` back to `noop`** once the run completes (or is confirmed hung/dead) —
    manual, see above.
@@ -51,12 +85,157 @@ the state DB the job downloads, the first remote replay against that scope pays 
 pass before the funnel even starts — and that computed baseline is **not** written back to
 `evolve-state` (the replay job never touches that tag), so a second remote replay against the same
 scope pays it again. The pre-flight block reports `BASELINE_CACHE WARM|COLD` so this is visible
-before the run starts, not a surprise afterward. No local tooling exists yet to warm-then-upload a
-baseline ahead of time (checked — only a pull-state script exists, no push-state counterpart); if
-repeat remote replays against the same scope become common, that's a real follow-up, not built now.
+before the run starts, not a surprise afterward.
+
+Since P2-2 there *is* a push path for a warm baseline — `RUN_MODE=build-baseline-seed` publishes a
+`baseline_cache`-only asset and `SEED_ASSET` consumes it (see "Asset slots" below). It was built
+for `evolve` arms, and `run_replay_job.sh` does **not** consume `SEED_ASSET` today; wiring it there
+is a small follow-up if repeat remote replays against one scope become common.
 
 ## Triggering an `evolve` job
 
 Unchanged from before this doc existed — see `scripts/run_evolve_job.sh`'s own header comments for
 the full variable list (`EVOLVE_GENERATIONS`, `EVOLVE_POPULATION`, `DATASET_MANIFEST`, etc.).
-Same "state cost, get go-ahead, reset `RUN_MODE` after" protocol applies.
+Same "state cost, get go-ahead, reset `RUN_MODE` after" protocol applies, plus the single-batched
+`railway variables --set` rule above — which matters most here, since a half-applied variable set
+on this job type starts a real, billed arm against the wrong `STATE_ASSET`.
+
+### `EVOLVE_WORKERS` (default 32)
+
+`run_evolve_job.sh` passes `--workers "${EVOLVE_WORKERS}"` to `meridia evolve` explicitly rather
+than letting the flag fall back to its own `os.cpu_count()` default. Inside a container that call
+reports the **host's** core count, not the plan's vCPU limit, so leaving it implicit lets the
+baseline pass size its process pool for a machine the job does not have. This dial controls the
+one-time BLS baseline pass **only** — candidate funnel concurrency is separate and stays under
+`${BUDGETS_CONFIG}`'s `max_concurrent_candidates` / `max_concurrent_evaluations_per_candidate`.
+
+Varying it is output-safe: the baseline pass collects results in submission order and has no
+wall-clock timeout, so its rows are invariant to worker count. The startup `CPU inventory:` log
+line prints `os.cpu_count()` next to the value in use, so a host/plan mismatch is visible in the
+deploy log rather than inferred.
+
+## Asset slots: one read-write, two read-only
+
+This service moves state through GitHub Release assets. **The distinction between the read-write
+slot and the read-only ones is a correctness property, not a naming convention.**
+
+| Variable | Tag | Direction | What it carries |
+|---|---|---|---|
+| `STATE_ASSET` | `STATE_RELEASE_TAG` (`evolve-state`) | **read-write, self-clobbering** | the run DB (`experiments/`) + `datasets/` |
+| `STAR_CACHE_ASSET` | `STAR_CACHE_RELEASE_TAG` (`star-cache`) | **read-only** | `mastDownload/` FITS + a pruned `manifest.json` |
+| `SEED_ASSET` | `SEED_RELEASE_TAG` (`baseline-seed`) | **read-only** | a schema + exactly one `baseline_cache` row |
+
+`run_evolve_job.sh` downloads `STATE_ASSET` at startup and re-uploads it **to the same name with
+`--clobber`** every `SNAPSHOT_INTERVAL_SECONDS` (600s) and again on exit. So anything an arm's
+`STATE_ASSET` points at is overwritten by that arm's own run DB within ~10 minutes.
+
+**Never point `STATE_ASSET` at a read-only slot.** If `STATE_ASSET` named the seed asset, the arm
+would clobber the seed with its full run DB, and the *next* gate seeding from that name would
+silently receive a complete, contaminated DB — `get_resumable_champion` fires, auto-carry-over
+fires, `seen_source_hashes` leaks — discoverable only in the post-hoc validity checks, after the
+arm has been paid for. Three defences, in code rather than convention:
+
+1. `run_evolve_job.sh` refuses to **start** if `STATE_ASSET == SEED_ASSET`.
+2. `upload_state()` refuses to **upload** under the same condition (the startup guard fails
+   cheaply; this one is the backstop if the variables change under a running container).
+3. The slots live under different release tags, and no job script contains a `gh release upload`
+   naming `SEED_ASSET` or `STAR_CACHE_ASSET` — a grep-checkable invariant worth re-checking after
+   any edit to these scripts.
+
+Both read-only slots default to **empty**, i.e. both mechanisms are inert until an operator names
+an asset.
+
+### `STAR_CACHE_ASSET` (P2-1)
+
+Replaces ~3 minutes of live MAST fetching per arm with a ~40–70s download, and takes the live
+MAST dependency off the critical path. Safe because the payload is pure run-independent *input*:
+immutable MAST products keyed by `(tic_id, resolved_sector)` with their `source_hash` recorded.
+**Self-healing** — prewarm still runs unconditionally afterwards, so a stale, partial or missing
+asset costs at most what it would have cost anyway. Accordingly the download **fails soft**.
+
+Build it with `RUN_MODE=build-star-cache` plus `STAR_CACHE_ASSET=<name>` (e.g.
+`star-cache-smoke-v1.tar.gz`). It must be built **in a container**: `CacheManifestEntry.local_path`
+is stored absolute, so an asset built from a Windows dev cache indexes paths the image has never
+heard of. The build script hard-fails rather than shipping such an asset.
+
+### `SEED_ASSET` (P2-2)
+
+Primes the one cached BLS-baseline row for a scope, so the arm skips its ~7-minute generation-0
+baseline pass. The baseline scope key is `manifest_hash:seed:funnel_config_hash` — note that the
+prompting config, the usual A/B lever, is *not* in it, so one seed is reusable across **every**
+gate sharing the same dataset, `--seed` and `configs/funnel.yaml`.
+
+Unlike the star cache, this **fails hard**: a star cache is reconstructible by the very next step,
+a wrong baseline is not detectable downstream and would propagate into every scored candidate.
+It is also only applied on a **cold** start — if prior `STATE_ASSET` state was found, that DB wins
+and the seed is skipped (announced in the log, never silent).
+
+The asset is verified twice against `scripts/verify_baseline_seed.py`: once before publishing, and
+again on the consuming side before the downloaded DB is allowed near the cache dir. The check is
+an **allowlist** — every table except `baseline_cache` must be empty — so a table added to the
+schema later cannot slip through.
+
+Build it with `RUN_MODE=build-baseline-seed`, `SEED_ASSET=<name>`, and `SEED_SCOPE_KEY=<key>`
+(leave `SEED_SCOPE_KEY` unset to have the job list the available scope keys and exit without
+publishing). Plus `STATE_REPO` and `GH_TOKEN`, as every mode needs. `DATASET_MANIFEST` is **not**
+required for this mode — it works purely from the source `evolve.db` — and `run_evolve_job.sh`'s
+required-variable check is scoped to the modes that actually read one, so the list above is the
+complete list. Build it in a container, against a completed arm's DB: float scores can differ in
+their last digits across architectures, and the seed's entire justification is that it equals what
+the arm would have computed itself.
+
+**Owed before any seed asset is published:** P3-1's parallel-vs-serial baseline equality
+demonstrated *on Railway*. The seed freezes the (now parallel) baseline path's output into a
+cross-gate-reusable artifact, so a wrong baseline frozen here propagates to every gate that reuses
+it, and the local Windows equality test is not evidence for the 32-vCPU container.
+
+**Rollout:** seed only **one** arm on the first gate that uses it (arm A computes cold), and
+compare the two arms' `baseline F(q=…)` log lines for exact equality before seeding both arms on
+later gates. Afterwards, re-download `SEED_ASSET` and confirm its checksum is unchanged — the
+direct check that nothing wrote to the read-only slot.
+
+## Measuring throughput: `RUN_MODE=benchmark`
+
+`scripts/benchmark_eval_throughput.py` is the measurement instrument for the sandbox-concurrency
+dials, and it only produces a meaningful answer under the contention of the real 32-vCPU
+container — a dev box with a different core count cannot stand in. `RUN_MODE=benchmark` is how it
+gets invoked there. Zero LLM calls; it runs fixed embedded candidate sources and writes nothing to
+`STATE_RELEASE_TAG`.
+
+Required variables: `BENCHMARK_RUN_ID` (unique per invocation — powers a one-shot guard) and
+`BENCHMARK_RESULTS_TAG` (no default on purpose, so a smoke test cannot upload to a real tag).
+Useful ones: `BENCHMARK_CANDIDATES` (default 4, mirroring a gate run's population, not the budgets
+file's headline 8), `BENCHMARK_EVALS_SWEEP` (space-separated `--evals` values, one measurement
+each), `BENCHMARK_CANDIDATE_KIND`, `BENCHMARK_MAX_VALIDATION_STARS` (smoke tests only — a trimmed
+split changes the contention profile and its timeout counts are not comparable to a full run's).
+
+**The statistic that matters is `at_or_above_timeout`,** not p50 or throughput. Measured on a real
+arm: 114 of 10,020 evals sat at exactly `per_star_timeout_seconds`, and those 114 were that arm's
+entire crash count. A timed-out item becomes a `crashed`/`not_recovered` row that feeds
+`recall_by_case` → `F(q)` → `pauc` → the promotion bootstrap, and stage 1 is
+`crash_tolerant=False`. So any change that shifts per-item wall clock must be measured pre/post,
+and **the ≥ timeout count must not increase**; record the observed change in the PR either way.
+`near_timeout_band` (75–100% of the cap) is the early-warning population.
+
+The P4-4 pre-check is `BENCHMARK_EVALS_SWEEP="4 8"`. It produces the measurement; it does **not**
+authorize editing `configs/budgets.railway.yaml`. Raising that dial would still need its own
+clean-arm A/B gate — costing a gate rather than saving one.
+
+## Deploy triggering: no automatic redeploy on push
+
+The `evolve-job` service's GitHub auto-deploy trigger is **disconnected**; deploys are armed
+explicitly (`railway up` / `railway redeploy`, or the dashboard). This is deliberate and must stay
+that way: an unrelated `git push` to `main` once redeployed the service mid-run and killed a live
+gate arm ~1.5h in (`RESEARCH_LOG.md`, Phase 2 Track B arm A). Every real run is manually armed via
+`RUN_MODE` anyway, so nothing is lost operationally.
+
+`railway.evolve.json` additionally declares `build.watchPatterns` covering the paths that actually
+affect this image (`Dockerfile.evolve`, `railway.evolve.json`, `src/**`, `scripts/**`,
+`configs/**`, `pyproject.toml`, `uv.lock`). That is a **second layer of defence, not the primary
+one** — it only narrows *which* pushes redeploy, and every one of those paths is a path this
+repo's own performance work touches. If the auto-deploy trigger is ever reconnected, `watchPatterns`
+alone will not protect a live arm.
+
+Standing rule, separate from both mechanisms: **no code may land on `main` between arm A and arm B
+of the same live gate run** — the clean-arm protocol requires both arms to run off one deploy of
+one commit, or the A/B is comparing two different programs. Hold merges until the gate completes.

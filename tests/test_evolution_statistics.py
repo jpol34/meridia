@@ -71,3 +71,80 @@ def test_bootstrap_ci_widens_with_fewer_stars():
     small_width = small_ci[1] - small_ci[0]
     large_width = large_ci[1] - large_ci[0]
     assert large_width < small_width
+
+
+# --- P4-1: the promotion bootstrap's executor is a performance dial, not a behavior one ---------
+
+
+def _stage3_rows(seed_offset: int, recovered_per_star: int) -> list[dict]:
+    """Rows shaped like a real stage3 result: injected rows with a status, plus control rows
+    carrying the scores tau is derived from."""
+    rows = []
+    for tic in ("v0", "v1", "v2", "v3"):
+        for i in range(4):
+            rows.append(
+                {
+                    "tic_id": tic,
+                    "seed": seed_offset + i,
+                    "case": "weak",
+                    "injected_rp_rs": 0.05,
+                    "true_period_days": 3.0,
+                    "recovered_period_days": 3.0 if i < recovered_per_star else None,
+                    "status": "exact" if i < recovered_per_star else "not_recovered",
+                    "top_score": 10.0 + i,
+                }
+            )
+            rows.append(
+                {
+                    "tic_id": tic,
+                    "seed": seed_offset + i,
+                    "case": "control",
+                    "injected_rp_rs": None,
+                    "true_period_days": None,
+                    "recovered_period_days": None,
+                    "status": None,
+                    "top_score": 2.0 + i * 0.5,
+                }
+            )
+    return rows
+
+
+def _run_bootstraps(executor_kind: str, monkeypatch):
+    from meridia.evolution import loop as loop_module
+    from meridia.evolution.statistics import paired_bootstrap_delta
+
+    monkeypatch.setenv(loop_module._BOOTSTRAP_EXECUTOR_ENV_VAR, executor_kind)
+    challengers = [(_stage3_rows(0, n), 1000 + n) for n in (1, 2, 3)]
+    champion = _stage3_rows(0, 1)
+
+    with loop_module._bootstrap_executor(3) as executor:
+        futures = [
+            executor.submit(paired_bootstrap_delta, rows, champion, 0.1, seed=s, n_resamples=200)
+            for rows, s in challengers
+        ]
+        return [f.result() for f in futures]
+
+
+def test_bootstrap_executor_defaults_to_threads(monkeypatch):
+    """The dial must ship in today's configuration. P4-1's swap is gated on profiling the
+    bootstrap block, and that measurement has not been taken."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from meridia.evolution import loop as loop_module
+
+    monkeypatch.delenv(loop_module._BOOTSTRAP_EXECUTOR_ENV_VAR, raising=False)
+    with loop_module._bootstrap_executor(2) as executor:
+        assert isinstance(executor, ThreadPoolExecutor)
+
+
+def test_process_and_thread_executors_give_identical_bootstrap_results(monkeypatch):
+    """The point of the dial: which executor runs `paired_bootstrap_delta` is a scheduling
+    detail, not an input. Results are collected in submission order because Holm zips them
+    positionally against the challenger list, and the function's RNG is seeded per call -- so the
+    two paths must agree exactly, p-values included."""
+    thread_results = _run_bootstraps("thread", monkeypatch)
+    process_results = _run_bootstraps("process", monkeypatch)
+
+    assert len(thread_results) == 3
+    assert all(r is not None for r in thread_results)
+    assert thread_results == process_results  # dataclass equality: every field, exactly

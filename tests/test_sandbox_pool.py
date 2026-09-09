@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import time as time_module
+from unittest import mock
 
 import numpy as np
 import psutil
@@ -241,3 +243,147 @@ def test_kill_all_active_sandboxes_kills_pool_workers_and_pool_does_not_respawn(
     pool.shutdown()
     for future in futures:
         assert future.done() or True  # just must not hang forever; result value not asserted here
+
+
+# --- P4-2: shared .npz materialization (off by default) -----------------------------------------
+
+
+class _FakeItemEntry:
+    def __init__(self, tic_id: str, resolved_sector: int | None = 1) -> None:
+        self.tic_id = tic_id
+        self.resolved_sector = resolved_sector
+
+
+class _FakeCase:
+    def __init__(self, label: str) -> None:
+        self.label = label
+
+
+def _item(tic_id: str, case_label: str, sd: int) -> tuple:
+    return (_FakeItemEntry(tic_id), _FakeCase(case_label), sd)
+
+
+def test_shared_npz_is_off_by_default_and_files_are_cleaned_up(tmp_path):
+    """Default behavior is unchanged: a private per-evaluation file, deleted afterwards. This is
+    the assertion that keeps the dial genuinely inert -- P4-2 has not had its pre/post
+    timeout-count check run, so shipping it silently ON would be shipping an unmeasured
+    wall-clock change into a path where wall clock decides scores."""
+    with CandidateWorkerPool(_VALID_CANDIDATE_SOURCE, n_workers=1, tmp_dir_root=tmp_path) as pool:
+        assert pool._shared_npz_dir is None
+        result = pool.submit(_item("tic1", "weak", 42), _prepare_ok, timeout_seconds=20.0).result(
+            timeout=30.0
+        )
+        assert result is not None
+        scratch = pool._scratch_dir
+        assert list(scratch.glob("*.npz")) == []  # deleted after the evaluation
+
+    assert list(tmp_path.rglob("shared_npz_*")) == []
+
+
+def test_shared_npz_env_var_enables_the_dial(tmp_path, monkeypatch):
+    monkeypatch.setenv("MERIDIA_SHARED_NPZ", "1")
+    pool = CandidateWorkerPool(_VALID_CANDIDATE_SOURCE, n_workers=1, tmp_dir_root=tmp_path)
+    assert pool._shared_npz_dir is not None
+    # Version-salted, so a preprocessing/injection version bump lands in a fresh directory rather
+    # than silently reusing arrays built under the old scheme.
+    assert pool._shared_npz_dir.name.startswith("shared_npz_")
+    assert pool._shared_npz_dir.name != "shared_npz_"
+
+
+def test_shared_npz_writes_one_file_per_key_and_reuses_it(tmp_path):
+    shared = tmp_path / "shared"
+    with CandidateWorkerPool(
+        _VALID_CANDIDATE_SOURCE, n_workers=2, tmp_dir_root=tmp_path, shared_npz_dir=shared
+    ) as pool:
+        futures = [
+            pool.submit(_item("tic1", "weak", 42), _prepare_ok, timeout_seconds=20.0)
+            for _ in range(4)
+        ]
+        assert all(f.result(timeout=30.0) is not None for f in futures)
+
+    # Four evaluations of the SAME (star, case, seed) triple -> one file, kept (not deleted).
+    files = sorted(shared.glob("*.npz"))
+    assert len(files) == 1
+    assert not list(shared.glob(".tmp_*"))  # no orphaned temp files from the atomic write
+
+
+def test_shared_npz_key_distinguishes_every_component_of_the_triple(tmp_path):
+    """The key must separate stars, cases and seeds. Collapsing any of them would feed one item's
+    arrays to another item's evaluation -- a silent, score-changing corruption."""
+    shared = tmp_path / "shared"
+    items = [
+        _item("tic1", "weak", 42),
+        _item("tic2", "weak", 42),
+        _item("tic1", "moderate", 42),
+        _item("tic1", "weak", 43),
+    ]
+    with CandidateWorkerPool(
+        _VALID_CANDIDATE_SOURCE, n_workers=2, tmp_dir_root=tmp_path, shared_npz_dir=shared
+    ) as pool:
+        futures = [pool.submit(i, _prepare_ok, timeout_seconds=20.0) for i in items]
+        assert all(f.result(timeout=30.0) is not None for f in futures)
+
+    assert len(sorted(shared.glob("*.npz"))) == len(items)
+
+
+def test_shared_npz_key_cannot_escape_the_directory(tmp_path):
+    """tic_id and case.label come from data, not from code. Hashing rather than formatting is
+    what keeps a separator-bearing value from writing outside the shared directory."""
+    key = CandidateWorkerPool._shared_npz_key(_item("../../etc/passwd", "../..", 1))
+    assert "/" not in key and "\\" not in key and ".." not in key
+    assert len(key) == 32
+
+
+def test_non_oserror_materialization_failure_fails_the_item_instead_of_hanging(
+    tmp_path, monkeypatch
+):
+    """`_materialize_npz` runs in a dispatcher thread with no try/except at its call site, and
+    `pending.future` is only resolved AFTER it returns -- so an uncaught exception there kills the
+    thread and hangs `future.result()` forever. The write path previously caught only OSError, so
+    anything else (a numpy serialization surprise on an unusual payload) escaped. Same failure
+    class the DetectionResult-validation guard already defends against; this pins the same
+    protection for the materialization step.
+
+    The `timeout=` on result() is the assertion: without the fix this call never returns."""
+
+    def _explode(*_args, **_kwargs):
+        raise ValueError("simulated non-OSError savez failure")
+
+    monkeypatch.setattr("meridia.sandbox.pool.np.savez", _explode)
+
+    with CandidateWorkerPool(_VALID_CANDIDATE_SOURCE, n_workers=1, tmp_dir_root=tmp_path) as pool:
+        future = pool.submit(_item("tic1", "weak", 42), _prepare_ok, timeout_seconds=20.0)
+        # None is this pool's established "infra failure, skip this item" resolution -- the same
+        # value a prepare_fn failure produces (see test_pool_prepare_failure_resolves_to_none).
+        assert future.result(timeout=30.0) is None
+
+
+def test_shared_npz_non_oserror_failure_degrades_to_a_private_file(tmp_path):
+    """The shared path must be able to COST time but never items. It writes to a temp name and
+    renames, which the private path does not -- so a failure unique to that sequence has to fall
+    back to a private write rather than escape, and the fallback catch is deliberately broader
+    than OSError for that reason."""
+    shared = tmp_path / "shared"
+    shared.mkdir(parents=True)
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def _flaky_replace(src, dst):
+        calls["n"] += 1
+        raise ValueError("simulated non-OSError rename failure")
+
+    with CandidateWorkerPool(
+        _VALID_CANDIDATE_SOURCE, n_workers=1, tmp_dir_root=tmp_path, shared_npz_dir=shared
+    ) as pool:
+        with mock.patch("meridia.sandbox.pool.os.replace", _flaky_replace):
+            result = pool.submit(
+                _item("tic1", "weak", 42), _prepare_ok, timeout_seconds=20.0
+            ).result(timeout=30.0)
+
+    assert calls["n"] == 1
+    assert result is not None  # the item completed, via the private-file fallback
+    _entry, _case, _sd, _true_period, sandbox_result = result
+    assert sandbox_result.error is None
+    assert sorted(shared.glob("*.npz")) == []  # nothing landed in the shared dir
+    assert not list(shared.glob(".tmp_*"))  # and the temp file was cleaned up
+    assert real_replace is os.replace  # patch was scoped, not global

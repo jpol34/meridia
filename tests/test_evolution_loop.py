@@ -261,7 +261,14 @@ def _patch_baseline(monkeypatch, call_counter: dict | None = None):
         return df[df["split"].isin(split_values)].reset_index(drop=True), []
 
     def fake_baseline_control_rows(
-        manifest, cache_dir, detector, seed, n_realizations, star_cache, split=SplitName.VALIDATION
+        manifest,
+        cache_dir,
+        detector,
+        seed,
+        n_realizations,
+        star_cache,
+        split=SplitName.VALIDATION,
+        pool=None,  # P3-1: real callers now pass the stage3 ProcessPoolExecutor (or None)
     ):
         # Realization-protocol control rows for the fake baseline: distinct scores per
         # realization (what the real _baseline_control_rows produces via block scrambling),
@@ -513,7 +520,14 @@ def test_baseline_workers_reaches_the_baseline_benchmark_process_pool(monkeypatc
         return df[df["split"].isin(split_values)].reset_index(drop=True), []
 
     def fake_baseline_control_rows(
-        manifest, cache_dir, detector, seed, n_realizations, star_cache, split=SplitName.VALIDATION
+        manifest,
+        cache_dir,
+        detector,
+        seed,
+        n_realizations,
+        star_cache,
+        split=SplitName.VALIDATION,
+        pool=None,  # P3-1: real callers now pass the stage3 ProcessPoolExecutor (or None)
     ):
         return [
             {
@@ -4125,3 +4139,107 @@ def test_include_domain_science_block_is_computed_once_per_run_not_per_call():
         system_prompt=build_system_prompt(True),
     )
     assert DOMAIN_SCIENCE_BLOCK in ctx_on.system_prompt
+
+
+def test_llm_call_durations_are_persisted_and_cpu_inventory_is_logged(monkeypatch, store, tmp_path):
+    """P1-1 instrumentation, end to end. loop.py already measured each LLM call's wall clock for
+    its `returned in ...s` log line but threw the number away; the DB had no duration column at
+    all, so "how long do calls actually take" was only answerable from Railway deploy logs that
+    scroll away -- which is what blocks any evidence-based retune of anthropic_provider.py's
+    derived timeout / max_retries. This asserts the measured value reaches `llm_calls`, and that
+    the run reports its CPU inventory (os.cpu_count() inside a container can report HOST cores,
+    not the plan's vCPU limit, so pool sizing may be silently wrong -- the log line exists to
+    make that answerable before anything is changed on the strength of a guess).
+
+    Purely additive: nothing reads either, so neither can affect what is proposed or promoted."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+    messages = []
+
+    run_evolution(
+        generations=1,
+        population=2,
+        manifest=_manifest(),
+        cache_dir=tmp_path,
+        seed=7,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=Budgets(
+            max_llm_calls_per_generation=10,
+            max_external_spend_usd=1000.0,
+            max_concurrent_candidates=1,
+        ),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        on_progress=messages.append,
+    )
+
+    rows = store._conn.execute("SELECT duration_seconds FROM llm_calls").fetchall()
+    assert rows, "expected at least one llm_calls row from a live one-generation run"
+    for row in rows:
+        assert row["duration_seconds"] is not None
+        assert row["duration_seconds"] >= 0.0
+
+    assert any("CPU inventory: os.cpu_count()=" in m for m in messages)
+
+    # Same rationale, one step further: MERIDIA_BOOTSTRAP_EXECUTOR and MERIDIA_SHARED_NPZ are
+    # performance dials read straight from os.environ by library code, so they appear in NO config
+    # file and no config diff. This project runs live A/B gates between two Railway
+    # configurations, and docs/phase1_measurement_gate.md's per-arm variable checklist can only
+    # compare what the arms actually print. Both default off; a stray setting on one arm would
+    # bias that arm's wall clock (MERIDIA_SHARED_NPZ warms the page cache) invisibly.
+    dial_lines = [m for m in messages if m.startswith("Performance dials:")]
+    assert len(dial_lines) == 1
+    assert "MERIDIA_BOOTSTRAP_EXECUTOR=" in dial_lines[0]
+    assert "MERIDIA_SHARED_NPZ=" in dial_lines[0]
+    assert "default" in dial_lines[0], "an unset dial must be reported as defaulted, not blank"
+
+
+def test_bootstrap_executor_is_built_once_per_run_not_once_per_generation(
+    monkeypatch, store, tmp_path
+):
+    """The promotion bootstrap's executor is now opened once for the whole run, matching the
+    stage3/baseline pool's ExitStack in the same module. Per-generation construction paid full
+    ProcessPoolExecutor startup/teardown (fork/spawn, interpreter init, numpy re-import per
+    worker) every generation under MERIDIA_BOOTSTRAP_EXECUTOR=process -- the exact cost that
+    dial's own docstring flags as "not free on a box that is already saturated".
+
+    Lazily built, so a run whose generations produce no challengers spawns nothing at all; and
+    the executor's identity cannot change any result (see _bootstrap_executor's docstring), so
+    this is purely a lifecycle assertion."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+
+    constructions = []
+    real = loop_module._bootstrap_executor
+
+    def _counting(max_workers):
+        constructions.append(max_workers)
+        return real(max_workers)
+
+    monkeypatch.setattr(loop_module, "_bootstrap_executor", _counting)
+
+    run_evolution(
+        generations=3,
+        population=2,
+        manifest=_manifest(),
+        cache_dir=tmp_path,
+        seed=7,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=Budgets(
+            max_llm_calls_per_generation=10,
+            max_external_spend_usd=1000.0,
+            max_concurrent_candidates=1,
+        ),
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+    )
+
+    # `== 1`, not `<= 1`: this run does produce challengers in every generation, so exactly one
+    # construction is both the correct answer and proof the assertion is not passing vacuously on
+    # a run that never reached the bootstrap at all.
+    assert len(constructions) == 1, (
+        "the bootstrap executor must be built once per run, not once per generation "
+        f"(built {len(constructions)} times across 3 generations)"
+    )

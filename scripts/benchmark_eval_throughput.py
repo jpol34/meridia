@@ -20,7 +20,8 @@ deterministic and free:
   p99 against `per_star_timeout_seconds`.
 
 Reports per run: total evals, wall seconds, evals/sec, per-eval elapsed p50/p90/p99/max,
-timeout count, sum-of-elapsed per candidate (the `max_candidate_runtime_seconds` consumption
+timeout count, the timeout-proximity histogram (`at_or_above_timeout` / `near_timeout_band` --
+the comparison statistic for any change that moves per-item wall clock; see `_run_once`), sum-of-elapsed per candidate (the `max_candidate_runtime_seconds` consumption
 proxy -- the budget sums subprocess elapsed, not orchestrator wall time), 1 Hz system CPU%% and
 RAM samples (raising the concurrency dials raises the sanctioned RSS ceiling at 512MB/slot --
 watch memory, not just CPU), and recall-by-case per stage (the fidelity gate: for cheap /
@@ -324,6 +325,21 @@ def _run_once(
     likely_timeouts = [e for e in crashes if e.elapsed_seconds >= timeout_seconds * 0.98]
     per_candidate_sum = sum(elapsed) / max(1, args.candidates)
 
+    # The timeout-proximity histogram, which is the ACTUAL comparison statistic for any change
+    # that moves per-item wall clock. Measured on a real Railway arm: 114 of 10,020 evals sat at
+    # exactly per_star_timeout_seconds, and those 114 were that arm's entire crash count -- every
+    # "crash" was a wall-clock kill, not candidate code raising. A timed-out item becomes a
+    # crashed/not_recovered row that feeds recall_by_case -> F(q) -> pauc -> the promotion
+    # bootstrap, and stage 1 is crash_tolerant=False, so one there rejects a candidate outright.
+    #
+    # So p50/p90 moving is uninteresting; what matters is how many items sit AT or NEAR the cap.
+    # `at_or_above_timeout` must not increase across a change under test. `near_timeout_band` is
+    # the early-warning population: items close enough that a little more contention pushes them
+    # over. Report both, before and after, and record the delta in the PR.
+    band_low = timeout_seconds * 0.75
+    at_or_above = [e for e in elapsed if e >= timeout_seconds]
+    near_band = [e for e in elapsed if band_low <= e < timeout_seconds]
+
     report = {
         "label": label,
         "candidates": args.candidates,
@@ -334,6 +350,10 @@ def _run_once(
         "per_eval_seconds": {k: round(v, 3) for k, v in _percentiles(elapsed).items()},
         "crashed_events": len(crashes),
         "likely_timeouts": len(likely_timeouts),
+        "per_star_timeout_seconds": timeout_seconds,
+        "at_or_above_timeout": len(at_or_above),
+        "near_timeout_band": len(near_band),
+        "near_timeout_band_low_seconds": round(band_low, 2),
         "mean_sum_elapsed_per_candidate_seconds": round(per_candidate_sum, 1),
         "cpu_percent_mean": round(statistics.fmean(sampler.cpu), 1) if sampler.cpu else None,
         "cpu_percent_max": max(sampler.cpu) if sampler.cpu else None,

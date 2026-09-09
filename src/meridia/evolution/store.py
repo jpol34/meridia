@@ -456,6 +456,25 @@ _MIGRATIONS = [
     # for control evaluations too (noise is a property of the star, not of injection). NULL for
     # all pre-migration rows.
     "ALTER TABLE evaluation_events ADD COLUMN star_noise_ppm REAL",
+    # Wall-clock duration of the LLM call itself. loop.py has ALWAYS computed this (it logs
+    # `returned in {...}s` / `FAILED after {...}s` around every generate() call) but only ever
+    # emitted it to stdout, so the only record of how long calls take lives in Railway deploy logs
+    # that scroll away -- there was no queryable duration anywhere in the DB. That gap is what
+    # blocks any evidence-based tuning of anthropic_provider.py's derived per-attempt timeout and
+    # `max_retries` (see ~/.claude/plans/meridia-gate-perf.md P4-3, which is hard-gated on having
+    # this column populated): the current 1350s timeout was derived from a scaling argument, not
+    # from a measured distribution of successful call durations.
+    #
+    # Purely additive instrumentation -- nothing in the evolution loop reads this column, so it
+    # cannot affect which candidates are proposed, scored or promoted. Successful calls only (a
+    # failed attempt raises before insert_llm_call is reached, exactly as before). NULL for all
+    # pre-migration rows.
+    #
+    # NOT added here: `ttft_seconds` (time to first token). It is only populatable once the
+    # provider streams -- a blocking `messages.create` has no first-token event to time -- so
+    # adding it now would ship a permanently-NULL column. It belongs with the change that can
+    # actually write it.
+    "ALTER TABLE llm_calls ADD COLUMN duration_seconds REAL",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -858,13 +877,18 @@ class EvolutionStore:
         cache_read_input_tokens: int | None = None,
         prompt_text: str | None = None,
         response_text: str | None = None,
+        duration_seconds: float | None = None,
     ) -> None:
+        """`duration_seconds`: wall clock around the provider's generate() call, which loop.py
+        already measures for its own log line. Trailing and optional so every existing call site
+        (and every test) keeps working unchanged; NULL when not supplied. Instrumentation only --
+        no read path consumes it yet, see the migration's comment."""
         with self._lock:
             self._conn.execute(
                 "INSERT INTO llm_calls "
                 "(candidate_id, generation, model, input_tokens, output_tokens, estimated_cost_usd, created_at, run_id, "
-                " cache_creation_input_tokens, cache_read_input_tokens, prompt_text, response_text) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " cache_creation_input_tokens, cache_read_input_tokens, prompt_text, response_text, duration_seconds) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     candidate_id,
                     generation,
@@ -878,6 +902,7 @@ class EvolutionStore:
                     cache_read_input_tokens,
                     prompt_text,
                     response_text,
+                    duration_seconds,
                 ),
             )
             self._conn.commit()
