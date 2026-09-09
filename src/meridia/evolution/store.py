@@ -475,6 +475,30 @@ _MIGRATIONS = [
     # adding it now would ship a permanently-NULL column. It belongs with the change that can
     # actually write it.
     "ALTER TABLE llm_calls ADD COLUMN duration_seconds REAL",
+    # Phase 3.1 (docs/ROADMAP.md): the candidate's own <approach> self-declaration -- one of
+    # llm/directions.py::APPROACH_AXES (detrend/search/combine/veto/calibrate), normalized via
+    # normalize_approach_axis at parse time so an absent/garbled tag stores NULL rather than free
+    # text. This is the signal archive.py::Archive._approach_axis has returned "unspecified" for
+    # since Phase 2.4/B1 shipped: the novelty grid's first descriptor dimension, previously
+    # nonexistent (every candidate fell into one bucket). Deliberately NOT duplicated onto the
+    # `archive` table -- get_active_archive's existing LEFT JOIN on candidates reads it directly,
+    # so a replaced representative's axis follows its new representative automatically. NULL for
+    # every candidate generated before this column existed.
+    "ALTER TABLE candidates ADD COLUMN approach_axis TEXT",
+    # Phase 3.2: JSON list of PropertyCheckKind strings (evolution/property_checks.py) for a
+    # candidate rejected by a stage1 property/invariant check (constant score, time-shift
+    # variance, nondeterminism) rather than by a crash -- a typed "broken code" outcome distinct
+    # from a bare error string. Written on the terminal-stage metrics row only, alongside
+    # error/stdout/stderr (Phase 1.3's columns, same convention). NULL for every non-property
+    # rejection and every legacy row.
+    "ALTER TABLE candidate_metrics ADD COLUMN property_violations TEXT",
+    # Phase 3.2: content fingerprint of the run's PropertyCheckConfig, alongside
+    # prompting_config_hash -- lets --resume detect a property-check config change mid-run.
+    # Deliberately NOT part of scope_key/funnel_config_hash (loop.py::_hash_funnel_config): a
+    # property-check dial change must not invalidate the baseline cache or the archive scope, only
+    # which candidates get admitted past stage1. NULL for every pre-migration run; a NULL stored
+    # hash is treated as "unknown, allow" by the resume check, same rule as prompting_config_hash.
+    "ALTER TABLE runs ADD COLUMN property_check_config_hash TEXT",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -770,12 +794,13 @@ class EvolutionStore:
         run_id: str | None = None,
         inspiration_ids: list[int] | None = None,
         slot: int | None = None,
+        approach_axis: str | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO candidates (generation, parent_id, hypothesis, source_code, status, created_at, raw_response_text, run_id, "
-                " inspiration_ids, slot) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " inspiration_ids, slot, approach_axis) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     generation,
                     parent_id,
@@ -787,6 +812,7 @@ class EvolutionStore:
                     run_id,
                     json.dumps(inspiration_ids) if inspiration_ids else None,
                     slot,
+                    approach_axis,
                 ),
             )
             candidate_id = int(cur.lastrowid)
@@ -841,13 +867,14 @@ class EvolutionStore:
         stage3_raw_rows: list[dict] | None = None,
         stdout: str | None = None,
         stderr: str | None = None,
+        property_violations: list[str] | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO candidate_metrics "
                 "(candidate_id, stage, recall_by_case, recall_score, runtime_seconds, n_evaluations, error, created_at, "
-                " stage3_raw_rows, stdout, stderr) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " stage3_raw_rows, stdout, stderr, property_violations) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     candidate_id,
                     stage,
@@ -860,6 +887,7 @@ class EvolutionStore:
                     json.dumps(stage3_raw_rows) if stage3_raw_rows is not None else None,
                     stdout,
                     stderr,
+                    json.dumps(property_violations) if property_violations is not None else None,
                 ),
             )
             self._conn.commit()
@@ -920,13 +948,15 @@ class EvolutionStore:
         funnel_config_hash: str | None = None,
         selection_config_hash: str | None = None,
         prompting_config_hash: str | None = None,
+        property_check_config_hash: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO runs "
                 "(run_id, started_at, generations_requested, population, model, dataset_name, seed, "
-                " manifest_hash, funnel_config_hash, selection_config_hash, prompting_config_hash) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " manifest_hash, funnel_config_hash, selection_config_hash, prompting_config_hash, "
+                " property_check_config_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     started_at,
@@ -939,6 +969,7 @@ class EvolutionStore:
                     funnel_config_hash,
                     selection_config_hash,
                     prompting_config_hash,
+                    property_check_config_hash,
                 ),
             )
             self._conn.commit()
