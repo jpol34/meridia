@@ -2654,3 +2654,68 @@ that gate completes, per this project's standing "no code lands between arm A an
 either way (`Dockerfile.evolve` documents `uv.lock` as part of the deployed artifact, built once
 per deploy), but the hold stands regardless, consistent with every other Phase-3-adjacent PR this
 session.
+
+## 2026-09-09 — B1 re-gate on solid ground: `novelty_mode: grid` confirmed (guardrail override)
+
+Re-ran the B1 novelty/admission gate this was always meant to be re-run once Phase 3's `<approach>`
+axis landed (see the 2026-09-08 override entry above and `configs/selection.yaml`'s inline note).
+This time on solid ground: the grid widened from the prior gate's underpowered 4 x 3 = 12 cells to
+6 x 4 x 3 = 72 cells (the new approach-axis dimension), and the two arms ran as two separate
+Railway environments (`production` = signature_exact, `gate-arm-b` = grid) rather than sharing
+state, eliminating the prior gate's B4c racing-near-tie confound by construction. Both arms:
+population=8, generations=10, seed=42, `racing_near_tie_enabled: true`.
+
+**Both arms completed all 10 generations cleanly** (`stop_reason=completed all generations`, no
+crashes). Arm A (signature_exact) run_id `3356ac75149541f3b9b3184cde193b8e`, final champion
+candidate 3 (F=0.4647, promoted generation 1, held through generation 10). Arm B (grid) run_id
+`5b4506916de94f59b877320fd2321bd7`, final champion candidate 7 (F=0.4416, promoted generation 1,
+held through generation 10). Arm A ran noticeably slower generation-to-generation than arm B over
+the course of the gate -- root-caused (separately, see PR #84, held) to fast-cadence (20s) TESS
+stars accumulating disproportionately more stage3 timeouts against the funnel's flat
+`per_star_timeout_seconds: 20.0` than 2-minute-cadence stars; this affected wall-clock cost, not
+correctness of either arm's result, and PR #84 was deliberately not merged mid-gate per the
+standing "no code lands between arm A and arm B" rule.
+
+`scripts/compare_runs.py` verdict:
+
+```
+Guardrails:
+  [PASS] mean input cost/call (<=+15% vs A)     -- A=$0.04239 B=$0.04804 (+13.3%)
+  [FAIL] mean output tokens/call (not worse)     -- A=13516.1 B=14598.6
+  [PASS] truncation rate (not worse)             -- A=0.0% B=0.0%
+  [PASS] parse-failure rate (not worse)          -- A=0.0% B=0.0%
+  [PASS] stage0 rejection rate (not worse)       -- A=0.0% B=0.0%
+  [PASS] cache hit rate (not worse than A by >5pp) -- A=100.0% B=98.5%
+
+Primary metric (median stage3-passing candidate_metrics.pauc): A=0.234 B=0.289  delta=+0.056
+
+Secondaries: distinct signatures admitted A=71 B=74 | stage3 reach rate A=0.914 B=0.938 |
+mean stage3 pauc A=0.238 B=0.266 | intra-gen source distinctness A=0.989 B=0.989 |
+intra-gen signature distinctness A=1.000 B=1.000
+
+VERDICT: NO-GO -- guardrail breach: mean output tokens/call (not worse)
+```
+
+Archive shape (the mechanism this dial actually targets): arm A ended with 31 active clusters out
+of 72 ever created (40 evicted over the run); arm B ended with 30 active clusters out of 31 ever
+created (**zero evictions** the entire run) -- the structural coarser-admission finding from the
+2026-09-08 gate holds, now with the axis it was designed to use.
+
+**Formal verdict is NO-GO** (mean output tokens/call rose +8%, 13516 -> 14599, tripping the
+"not worse" guardrail, even though input cost/call itself stayed inside the +15% cost tolerance at
++13.3%). Primary metric clearly favors grid (+0.056 pAUC, higher stage3 reach, more distinct
+signatures, zero evictions vs 40).
+
+**Explicit user override, this time of the guardrail rather than the primary metric**: keep
+`novelty_mode: grid`. Judgment: an 8% rise in mean output tokens/call is a narrow, single-guardrail
+miss on a metric this gate wasn't really designed to police (LLM verbosity, not detector quality),
+weighed against a clean, unconfounded win on the actual question the dial exists to answer
+(pAUP+admission-shape). Unlike the 2026-09-08 override (which accepted an unresolved *quantitative
+uncertainty* on a confounded gate), this one is a considered trade-off on a *clean* gate result:
+the primary metric and the archive-shape mechanism both point the same direction, and only a
+secondary cost-guardrail disagrees. `configs/selection.yaml`'s inline comment updated to record
+this result and close out the "NOTE FOR A FUTURE SESSION" revisit trigger from the prior entry --
+this was that revisit.
+
+No further B1 revisit trigger is being set; this dial is now considered gated and closed absent a
+future architectural change to the grid (e.g., a further axis).
