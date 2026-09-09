@@ -227,6 +227,45 @@ CREATE TABLE IF NOT EXISTS state_events (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_state_events_run_id ON state_events (run_id, id);
+
+-- Phase 4.3 (docs/ROADMAP.md): the held-out DR25-style reliability check (evaluation/
+-- reliability_check.py) -- inverted/scrambled REAL (non-injected) VALIDATION-star light curves,
+-- scored only at milestones (end of an `evolve` run, or on demand via `meridia
+-- reliability-check`), never per-generation. WHOLLY SEPARATE from every prompt-facing table:
+-- NEVER JOINED by `get_active_archive` or anything else that feeds `archive.py`'s
+-- `_archive_digest`/prompt content -- a future editor adding a join from this table into that
+-- path would leak held-out reliability information into the LLM's own prompt, defeating the
+-- entire point of the check (see archive.py's ArchiveEntry docstring for the same warning from
+-- the other side). champion_candidate_id NULL means the champion was still the BLS baseline
+-- itself at check time (champion_is_baseline=1), in which case champion_* columns mirror bls_*
+-- by construction. threshold/*_far columns are this check's OWN locally-derived numbers (see
+-- reliability_check.py::_threshold_and_fars) -- never the archive's stored `archive.threshold`,
+-- which can be stale or belong to a different candidate's source under grid-mode representative
+-- replacement.
+CREATE TABLE IF NOT EXISTS reliability_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT,
+    scope_key TEXT NOT NULL,
+    q REAL NOT NULL,
+    champion_candidate_id INTEGER,
+    champion_is_baseline INTEGER NOT NULL,
+    n_stars_total INTEGER NOT NULL,
+    n_stars_evaluated INTEGER NOT NULL,
+    budget_exhausted INTEGER NOT NULL,
+    champion_threshold REAL,
+    champion_scr_variant_far REAL,
+    champion_identity_far REAL,
+    champion_inverted_far REAL,
+    champion_inverted_scrambled_far REAL,
+    bls_threshold REAL,
+    bls_scr_variant_far REAL,
+    bls_identity_far REAL,
+    bls_inverted_far REAL,
+    bls_inverted_scrambled_far REAL,
+    errors TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reliability_checks_scope_key ON reliability_checks (scope_key, id);
 """
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
@@ -1450,9 +1489,95 @@ class EvolutionStore:
             )
             self._conn.commit()
 
+    def insert_reliability_check(
+        self,
+        run_id: str | None,
+        scope_key: str,
+        q: float,
+        champion_candidate_id: int | None,
+        champion_is_baseline: bool,
+        n_stars_total: int,
+        n_stars_evaluated: int,
+        budget_exhausted: bool,
+        champion_threshold: float | None,
+        champion_scr_variant_far: float | None,
+        champion_identity_far: float | None,
+        champion_inverted_far: float | None,
+        champion_inverted_scrambled_far: float | None,
+        bls_threshold: float | None,
+        bls_scr_variant_far: float | None,
+        bls_identity_far: float | None,
+        bls_inverted_far: float | None,
+        bls_inverted_scrambled_far: float | None,
+        errors: list[str] | None = None,
+    ) -> int:
+        """Insert one Phase 4.3 reliability-check report row. No dedup guard, deliberately (see
+        evaluation/reliability_check.py's module docstring, design deviation 4): the automatic
+        loop-completion call site runs exactly once per `run_id` by construction, and the manual
+        `meridia reliability-check` CLI command is explicitly meant to be freely re-runnable --
+        every call is a fresh, independent row."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO reliability_checks (run_id, scope_key, q, champion_candidate_id, "
+                " champion_is_baseline, n_stars_total, n_stars_evaluated, budget_exhausted, "
+                " champion_threshold, champion_scr_variant_far, champion_identity_far, "
+                " champion_inverted_far, champion_inverted_scrambled_far, bls_threshold, "
+                " bls_scr_variant_far, bls_identity_far, bls_inverted_far, "
+                " bls_inverted_scrambled_far, errors, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    scope_key,
+                    q,
+                    champion_candidate_id,
+                    int(champion_is_baseline),
+                    n_stars_total,
+                    n_stars_evaluated,
+                    int(budget_exhausted),
+                    champion_threshold,
+                    champion_scr_variant_far,
+                    champion_identity_far,
+                    champion_inverted_far,
+                    champion_inverted_scrambled_far,
+                    bls_threshold,
+                    bls_scr_variant_far,
+                    bls_identity_far,
+                    bls_inverted_far,
+                    bls_inverted_scrambled_far,
+                    json.dumps(errors) if errors else None,
+                    datetime.now().isoformat(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_reliability_checks(self, scope_key: str) -> list[dict]:
+        """All stored reliability-check reports for one scope, newest first -- display/debug only,
+        never read by anything prompt-facing (see `reliability_checks`'s table comment)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM reliability_checks WHERE scope_key = ? ORDER BY id DESC",
+                (scope_key,),
+            ).fetchall()
+        results = []
+        for row in rows:
+            d = dict(row)
+            d["champion_is_baseline"] = bool(d["champion_is_baseline"])
+            d["budget_exhausted"] = bool(d["budget_exhausted"])
+            d["errors"] = json.loads(d["errors"]) if d["errors"] else []
+            results.append(d)
+        return results
+
     def get_active_archive(self, scope_key: str) -> list[dict]:
         """Non-evicted archive rows for one scope, joined with the representative candidate's
-        hypothesis/source (needed for prompt building), shaped for archive.py::ArchiveEntry."""
+        hypothesis/source (needed for prompt building), shaped for archive.py::ArchiveEntry.
+
+        WARNING (Phase 4.3): this feeds `archive.py`'s `Archive.entries` directly, which feeds
+        every prompt-facing digest/sampling path. Do NOT join in `reliability_checks`
+        (evaluation/reliability_check.py) here or anywhere else on this path -- that table is the
+        held-out reliability check and must never leak into LLM-visible content. See
+        `reliability_checks`'s own table comment above for the same warning from the other
+        side."""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT a.id AS archive_id, a.cluster_signature AS signature, a.candidate_id, "

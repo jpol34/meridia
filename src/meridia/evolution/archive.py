@@ -147,6 +147,21 @@ class SelectionConfig(BaseModel):
     # git blame) -- do not treat 0.05 as validated until that recalibration happens.
     pauc_regression_tolerance: float = 0.05
 
+    # Phase 4.3 (docs/ROADMAP.md): run the held-out DR25-style reliability check
+    # (evaluation/reliability_check.py) once at the end of `run_evolution` (loop.py, right after
+    # `store.finish_run`), wrapped non-fatal -- a hang or crash here must never block a run's
+    # completion. Defaults to False, same off-by-default convention as `champion_reeval_enabled`
+    # right above: it costs a full VALIDATION-split battery pass (untrusted champion sandboxed +
+    # trusted BLS baseline, both run against 6 realizations/star), which the loop's existing
+    # budget tracking does not account for. Deliberately does NOT participate in `scope_key_for`
+    # (evolution/loop.py) -- it changes nothing about the item universe candidates are scored/
+    # clustered over, only whether a wholly separate, never-prompt-facing report gets written
+    # after the fact (see `reliability_checks`'s own store-table isolation warning). It IS
+    # naturally covered by `_hash_selection_config`'s whole-model-dump hash (loop.py) for the
+    # `--resume` mismatch guard, same as every other field in this class -- no special-casing
+    # needed, same as `champion_reeval_enabled`.
+    reliability_check_enabled: bool = False
+
 
 def load_selection_config(path: Path) -> SelectionConfig:
     return SelectionConfig.model_validate(yaml.safe_load(Path(path).read_text()))
@@ -187,6 +202,12 @@ def _hash64(*parts) -> int:
 
 @dataclass
 class ArchiveEntry:
+    # WARNING (Phase 4.3, docs/ROADMAP.md): the held-out DR25-style reliability check
+    # (evaluation/reliability_check.py) writes to its own wholly separate `reliability_checks`
+    # store table -- NEVER join it in here or into `get_active_archive`/`_archive_digest`/
+    # anything else that feeds this class or the LLM prompt. That table exists specifically to
+    # stay invisible to the model; see `store.py`'s `reliability_checks` table comment for the
+    # matching warning from the other side.
     archive_id: int
     signature: str
     candidate_id: int | None  # None = the BLS baseline

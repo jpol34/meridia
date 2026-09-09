@@ -327,6 +327,34 @@ both splits share the same injection generator.
   style — measures false-alarm behavior on real noise with zero injection-model involvement at all.
   Score the champion against this only at milestones (e.g. end of a full evolve run), never per-
   generation, and never feed it back into the archive digest or any per-generation prompt content.
+  **Addressed** (evaluation/reliability_transforms.py, evaluation/reliability_check.py,
+  evolution/store.py's `reliability_checks` table, `meridia reliability-check` CLI command, and an
+  end-of-run hook in `evolution/loop.py::_run_evolution_locked`, gated behind
+  `SelectionConfig.reliability_check_enabled`, default off). Built to a REVISED design after
+  adversarial plan review found the original naive sketch unsafe; deviations and why:
+  - **Threshold self-consistency**: does NOT reuse the archive's stored `ArchiveEntry.threshold`
+    (can be stale, or belong to a *different* candidate's source after a `novelty_mode="grid"`
+    representative replacement) — instead derives a threshold from the check's own
+    `scrambled_scr1/2/3` real-noise realizations via `fitness.py::matched_fpr_threshold`, so the
+    reported false-alarm numbers are self-consistent and interpretable on their own, and always
+    reports a paired BLS-baseline reference in the same row (not just when the champion happens to
+    be the baseline itself).
+  - **VALIDATION-split only** (not DEV+VALIDATION): matches the split stage3 itself thresholds
+    against (avoiding a protocol mismatch), and roughly halves cost; paired with an explicit
+    wall-clock budget cap so a slow pass reports partial results instead of hanging finalization.
+  - **`_PreparedStarCache` reuse**, not raw `download_light_curve`/`clean_light_curve` calls: this
+    check runs *after* `store.finish_run`, so a hung MAST fetch here would hang the CLI/run
+    indefinitely with no "still running" signal — `_PreparedStarCache`'s existing
+    `_PREPARE_TIMEOUT_SECONDS` watchdog bounds it.
+  - **Dedup simplified to none**: the original plan's `(run_id, candidate_id)` dedup guard rested
+    on a wrong premise (a finished run can never be resumed — `get_last_completed_generation`
+    filters on `finished_at IS NULL`) and had a `NULL`-never-matches SQL bug. The automatic
+    loop-completion call site runs exactly once per `run_id` by construction; the manual
+    `meridia reliability-check` CLI command is deliberately freely re-runnable — neither needs a
+    guard.
+  - Both entry points resolve "the champion" identically, via `Archive(...).best()` off the live
+    store (the same rule `evaluation/holdout.py::select_entrant` uses), not the loop's own
+    `champion_candidate_id`/`champion_source` locals.
 
 ## Phase 5 — Real-world validation (directly serves the actual goal, not deferred)
 

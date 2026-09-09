@@ -816,6 +816,78 @@ def evaluate_holdout(
             )
 
 
+@app.command(name="reliability-check")
+def reliability_check_command(
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/meridia/datasets/smoke.json"),
+        help="Manifest produced by prepare-data. Must be the SAME manifest the campaign being "
+        "checked was searched on -- champion selection resolves the archive scope from "
+        "(manifest, funnel-config, seed), so a different manifest silently finds no candidate.",
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"),
+        "--funnel-config",
+        help="The SEARCH-time funnel config "
+        "the campaign used (for archive-scope resolution and per_star_timeout_seconds only).",
+    ),
+    selection_config_path: Path = typer.Option(
+        Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
+    ),
+    budgets_config: Path = typer.Option(Path("configs/budgets.yaml"), help="Budget limits YAML"),
+    seed: int = typer.Option(42, help="Must match the campaign's --seed"),
+) -> None:
+    """Phase 4.3 (docs/ROADMAP.md): run the held-out DR25-style reliability check on demand
+    against a scope's current archive champion -- inverted/scrambled REAL (non-injected)
+    VALIDATION-star light curves, reported against a threshold derived from this check's own
+    local control distribution (see evaluation/reliability_check.py). Unlike `evaluate-holdout`,
+    this is NOT gated behind an --allow-* flag and is explicitly meant to be freely re-runnable:
+    it never touches the holdout split, never mutates the archive/selection state, and each call
+    just inserts one more `reliability_checks` row (no dedup)."""
+    from meridia.evaluation.reliability_check import (
+        format_reliability_report,
+        persist_reliability_check,
+        run_reliability_check,
+    )
+
+    funnel_config = load_funnel_config(funnel_config_path)
+    selection_config = (
+        load_selection_config(selection_config_path)
+        if selection_config_path.exists()
+        else SelectionConfig()
+    )
+    budgets = load_budgets(budgets_config)
+    manifest = DatasetManifest.load(dataset_manifest)
+    scope_key = scope_key_for(manifest, funnel_config, seed)
+    typer.echo(f"Scope: {scope_key}")
+
+    store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
+    store.init_schema()
+    report = run_reliability_check(
+        store,
+        scope_key,
+        selection_config,
+        manifest,
+        cache_dir,
+        seed,
+        selection_config.q,
+        funnel_config.per_star_timeout_seconds,
+        budgets.max_generation_runtime_minutes * 60.0,
+        workers=budgets.max_concurrent_evaluations_per_candidate,
+    )
+    if report is None:
+        store.close()
+        typer.echo(
+            "No candidate to check: this scope's archive has no sampleable entries at all "
+            "(nothing has ever been seeded into it)."
+        )
+        return
+
+    persist_reliability_check(store, None, report)
+    store.close()
+    typer.echo(format_reliability_report(report))
+
+
 @app.command(name="replay-candidate")
 def replay_candidate(
     candidate_id: int = typer.Argument(
