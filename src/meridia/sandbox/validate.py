@@ -17,6 +17,38 @@ import sys
 # `io.FileIO`/`os.write` etc. today, independent of anything below -- closing that class of gap
 # is future (real OS-level isolation) work, not something the import allowlist can fix.
 
+
+# `numba` (JIT compilation) was considered for Phase 3.3 and deliberately deferred, NOT added --
+# do not add it without re-reading this and re-verifying each point, since some may have shifted:
+#   1. `_seed_rng_for_item` (sandbox/worker.py) seeds Python's `random` and `numpy.random` from
+#      the input arrays before each eval, so a candidate's numpy-level randomness is pinned. But
+#      numba's nopython-mode `np.random` implementation keeps its own separate per-thread PRNG
+#      state, unreachable from that call -- a jitted candidate drawing randomness would be
+#      unpinnable. This is a real cost, not a categorical blocker on its own: that same docstring
+#      already documents an accepted, unfixed hole of the same shape today, in-tree, with no numba
+#      involved -- a candidate calling `np.random.default_rng()` with no seed draws real OS
+#      entropy and is already unpinnable. The distinguishing argument for numba specifically:
+#      `default_rng()`'s use is visible in candidate source text, so a future lint/Stage-0 rule
+#      could in principle flag it; numba's internal per-thread RNG state is invisible to any such
+#      source-level check, so there's no equivalent mitigation path available for it. Combined
+#      with reasons 2/3 below, which stand on their own, this is still sufficient to defer.
+#   2. `parallel=True`/`prange` is nondeterministic by construction (thread-order-dependent float
+#      reduction) -- a separate problem from (1), not fixed by seeding anything.
+#   3. `sandbox/worker.py::_run_detection` execs the candidate module fresh for every single
+#      (star, case, seed) work item, even in persistent-worker mode (deliberately, to prevent
+#      state leaking between evaluations of the same candidate -- see its docstring). A jitted
+#      function would pay numba's JIT compile cost on every one of those fresh execs, not once,
+#      against `configs/funnel.yaml`'s `per_star_timeout_seconds: 20.0` per-item wall-clock
+#      budget -- a real cost-model mismatch, and the budget already has less headroom than it
+#      looks: `configs/budgets.railway.yaml` documents a real arm where 114/10,020 evals (1.1%)
+#      hit exactly that 20.0s timeout under worker concurrency contention (not candidate-code
+#      failure), so this isn't a comfortably slack budget being padded, it's one demonstrably
+#      already tight enough that adding a fixed per-eval JIT tax is not neutral.
+# Revisit trigger: reopen only once live runs show candidates actually being rejected for
+# runtime/timeout on pure-numpy compute (i.e. numpy/scipy alone are the bottleneck, not numba's
+# own compile cost) -- that would be the first evidence the ceiling above is actually binding
+# science, not just theoretical headroom. No such rejection has been confirmed as of this
+# writing; RESEARCH_LOG.md's entries were checked and none records one.
 THIRD_PARTY_ALLOWED = {
     "numpy",
     "scipy",
@@ -29,6 +61,18 @@ THIRD_PARTY_ALLOWED = {
     # after an explicit critical review found every early candidate converging on "detrend +
     # BLS" variants, plausibly in part because nothing else was reachable.
     "sklearn",
+    # pywt (PyWavelets) is the natural detrending/whitening axis the allowlist previously blocked
+    # outright -- same pure-compute risk profile as scipy/sklearn, added as candidates get more
+    # numerically ambitious per Phase 3.3. Import-time-capture audit: pywt binds no dangerous
+    # *callable* at import time (no real `open`/`subprocess` captured). It DOES eagerly import
+    # `pywt.data._readers` and `pywt._pytesttester`, both of which do a plain `import os` at
+    # module scope, so `pywt.data._readers.os`/`pywt._pytesttester.os` are reachable -- but this
+    # is a bound *module* reference, not a captured dangerous *callable*, so
+    # `_neuter_dangerous_callables`'s patches on the real `os` module object still apply through
+    # it. Same already-accepted reachability class this file's header docstring documents for
+    # `typing.sys`/`warnings.sys`/`dataclasses.sys` -- not a bz2-class bypass (bz2's capture was
+    # of the actual `open` function, before neutering could touch it).
+    "pywt",
     "meridia",
 }
 

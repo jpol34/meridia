@@ -22,6 +22,7 @@ dependencies = [
   "anthropic",
   "python-dotenv",
   "httpx",
+  "PyWavelets",
 ]
 
 [project.optional-dependencies]

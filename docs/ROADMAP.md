@@ -185,11 +185,29 @@ artifacts that would silently corrupt any of the later phases if left in place.
   invariance (same period recovered under a time-shifted input), determinism (identical output on
   identical input called twice). Converts several silent "wrong idea" outcomes into typed, actionable
   "broken code" outcomes.
-- **3.3 Widen the sandbox allowlist deliberately**, not just the stdlib fix in 0.5 — add `scipy.optimize`
-  (already technically allowed, confirm), consider `pywt` (wavelets) and `numba` (JIT, if the
-  determinism/sandboxing implications are worked through) as candidates get more numerically ambitious.
-  Current allowlist is already stricter than FunSearch/AlphaEvolve/OpenEvolve's philosophy — that's fine
-  as a starting posture, not as a permanent ceiling.
+- **3.3 Widen the sandbox allowlist deliberately**, not just the stdlib fix in 0.5 — `scipy.optimize` was
+  confirmed already allowed (no code change needed; `scipy`'s whole namespace, including submodules like
+  `scipy.optimize`, was already in `THIRD_PARTY_ALLOWED`, and `_pre_import_candidate_modules` already
+  pre-imports whatever dotted path a candidate references, so no per-submodule special-casing was ever
+  needed). `pywt` (PyWavelets) has been added to `THIRD_PARTY_ALLOWED` and `pyproject.toml` — same
+  pure-compute risk profile as scipy/sklearn, giving candidates the detrending/whitening axis wavelets
+  provide. Import-time-capture audit: it binds no dangerous *callable* at import time, though it does
+  eagerly import two submodules (`pywt.data._readers`, `pywt._pytesttester`) that do a plain `import os`
+  at module scope — a bound *module* reference, not a captured callable, so the runtime neutering still
+  applies through it (same accepted reachability class as `typing.sys`/`warnings.sys`, documented in
+  `sandbox/validate.py`'s header). `numba` (JIT) was considered and deliberately deferred, not added: its
+  nopython-mode `np.random` keeps separate per-thread state unreachable from `sandbox/worker.py`'s
+  per-item RNG seeding — a real cost, though not categorically unique, since that same seeding function
+  already documents an accepted, unfixed hole of the same shape (`np.random.default_rng()` with no seed
+  is already unpinnable today, with no numba involved; the difference is that a `default_rng()` call is
+  visible in candidate source and lintable in principle, while numba's internal RNG state is not).
+  `parallel=True`/`prange` is separately nondeterministic by construction; and the sandbox execs each
+  candidate fresh per work item, so JIT compile cost would be paid repeatedly against
+  `configs/funnel.yaml`'s 20.0s per-item timeout, a budget `configs/budgets.railway.yaml` already
+  documents as tight (114/10,020 evals hit that timeout in one real arm under concurrency contention).
+  See the comment above `THIRD_PARTY_ALLOWED` in `sandbox/validate.py` for the full reasoning and revisit
+  trigger. Current allowlist is already stricter than FunSearch/AlphaEvolve/OpenEvolve's philosophy —
+  that's fine as a starting posture, not as a permanent ceiling.
 - **3.4 Schema/infra is explicitly open for expansion**: new archive/candidate columns, new tables
   (per-stage source hashes, failure-artifact storage, real-planet validation results — see Phase 5),
   larger `population`/`max_concurrent_candidates`/`generations` configs, whatever the above phases

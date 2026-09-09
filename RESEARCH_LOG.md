@@ -2437,3 +2437,66 @@ result available is known-confounded, not because the rule itself is being aband
 Full test suite re-run after the flip: all non-skipped tests pass (no test asserts
 `configs/selection.yaml`'s value directly, unlike `configs/prompting.yaml`'s coverage in
 `tests/test_prompt_config.py`).
+
+## 2026-09-08 — Phase 3.3: `pywt` allowlisted, `numba` considered and deferred
+
+**Scope:** Phase 3.3 ("widen the sandbox allowlist deliberately"). Confirmed `scipy.optimize` was
+already reachable (no code change needed -- `scipy`'s whole namespace was already in
+`THIRD_PARTY_ALLOWED`, and `sandbox/worker.py::_pre_import_candidate_modules` already pre-imports
+whatever dotted submodule path a candidate references generically, so `scipy.optimize`-style
+access needed no special-casing; verified by reading that function rather than assuming). Added a
+regression test (`test_scipy_submodules_are_allowed`) pinning this.
+
+**`pywt` (PyWavelets) added** to `THIRD_PARTY_ALLOWED` and `pyproject.toml`'s dependencies --
+same pure-compute risk profile as scipy/sklearn, giving candidates a detrending/whitening axis the
+allowlist previously blocked outright. Import-time-capture audit (the same class of check that
+justified `STDLIB_DENYLIST`'s `bz2`/`antigravity` entries), revised after review: `pywt.__dict__`
+has no bound `open`/`subprocess` reference at import time -- no dangerous *callable* is captured.
+It DOES eagerly import `pywt.data._readers` and `pywt._pytesttester`, both of which do a plain
+`import os` at module scope, so `pywt.data._readers.os`/`pywt._pytesttester.os` are reachable --
+confirmed live (`pywt.data._readers.os.write` resolves). This is a bound *module*, not a captured
+dangerous callable, so `_neuter_dangerous_callables`'s patches on the real `os` module object still
+apply through it -- the same already-accepted reachability class `validate.py`'s header docstring
+documents for `typing.sys`/`warnings.sys`/`dataclasses.sys`, not a bz2-class bypass (bz2's capture
+was of the actual `open` function itself, made before neutering could ever touch it). Severity: low,
+accepted. Lock regenerated with plain `uv lock`
+(not `--upgrade`, per `Dockerfile.evolve`'s documented constraint that a blanket refresh changes
+already-pinned versions like numpy/scipy as an unrelated side effect) and `uv sync --locked --extra
+dev` verified to succeed locally.
+
+**`numba` considered and deliberately NOT added.** Three independently sufficient reasons, each
+verified against the actual code rather than assumed:
+1. `sandbox/worker.py::_seed_rng_for_item` seeds Python's `random` and `numpy.random` from a hash
+   of the input arrays before each eval -- but numba nopython-mode's `np.random` implementation
+   keeps its own separate per-thread PRNG state, unreachable from that call. A jitted candidate
+   drawing randomness would be unpinnable. This is a real cost but not a categorical blocker on
+   its own: `_seed_rng_for_item`'s own docstring already documents an accepted, unfixed hole of
+   the same shape today, with no numba involved -- `np.random.default_rng()` called with no seed
+   draws real OS entropy and is already unpinnable in-tree. The distinguishing argument for numba
+   specifically: a `default_rng()` call is visible in candidate source text, so a future lint/
+   Stage-0 rule could in principle flag it; numba's internal per-thread RNG state has no equivalent
+   source-level signature, so there's no comparable mitigation path. Reasons 2 and 3 below don't
+   depend on this distinction and are independently sufficient regardless.
+2. `parallel=True`/`prange` is nondeterministic by construction (thread-order-dependent float
+   reduction) -- independent of (1), not fixed by seeding anything.
+3. `sandbox/worker.py::_run_detection` execs the candidate module fresh for every single (star,
+   case, seed) work item (confirmed by reading it, including in persistent-worker mode, where it's
+   a deliberate isolation requirement per its own docstring, not an oversight) -- so JIT compile
+   cost would be paid on every item, not once, against `configs/funnel.yaml`'s
+   `per_star_timeout_seconds: 20.0`. That budget is not comfortably slack: `configs/
+   budgets.railway.yaml` documents a real arm (10,020 evals) where 114 (1.1%) hit exactly that
+   20.0s timeout under worker-concurrency contention, not candidate-code failure -- a fixed
+   per-eval JIT tax on top of that is a real cost-model mismatch, not a theoretical one.
+
+Deliberately NOT claimed: that numba's default disk-caching behavior would hit the neutered-I/O
+primitives at compile time -- could not verify cleanly whether `@njit`'s caching writes to disk at
+import/compile time in a way `_guarded_open`/`_guarded_os_open` would actually intercept, so this
+was left out rather than asserted. Also could not find a confirmed historical instance of a
+candidate rejected specifically for a runtime/timeout budget on pure-numpy compute (as opposed to
+contention-driven timeouts, which are confirmed above) -- searched this log and found none; noted
+as unverified rather than assumed either way.
+
+Recorded in three places per the Phase 3.3 write-up: the comment block above
+`THIRD_PARTY_ALLOWED` in `sandbox/validate.py`, `docs/ROADMAP.md`'s 3.3 paragraph, and here.
+Revisit trigger: reopen only once live runs show candidates actually rejected for runtime/timeout
+on pure-numpy compute.
