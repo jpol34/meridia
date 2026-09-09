@@ -392,6 +392,38 @@ both splits share the same injection generator.
 
 ## Phase 5 — Real-world validation (directly serves the actual goal, not deferred)
 
+Phase 4 shipped three "are we overfitting to the harness" signals (2026-09-09, see Phase 4 above),
+but they don't compose into a single trustworthy answer on their own: 4.1's champion-reeval only
+flags a promotion/reeval score gap in logs/DB, and 4.3's reliability check exists but ships
+**off by default** and has never been run against a real live champion. Phase 5 is where these
+signals actually need to be load-bearing (comparing synthetic performance against reality is
+Phase 5's whole point) — so wiring them in and turning on the right defaults is prerequisite work
+here, not a separate later task. **Guiding principle for this phase and beyond: prefer a verified,
+always-on default over a flag a future session has to remember to pass** — a diagnostic that only
+runs when someone remembers `--reliability-check-enabled` or thinks to check `reeval_fitness` isn't
+a real safeguard, it's a trap for whoever forgets. Land a signal here only once its default state is
+"just happens, correctly, every time," not once a flag exists.
+
+- **5.0 Make Phase 4's signals load-bearing by default, not opt-in.**
+  - `SelectionConfig.reliability_check_enabled` has never been exercised against real, live-cached
+    TESS data — only mocked/stubbed tests exist (see Phase 4.3's PR #88 closeout note). Before
+    anything else in this phase, run it for real (the `meridia reliability-check` CLI command
+    against a real champion, or a short `evolve` run with the flag on) and confirm: it completes in
+    a reasonable time under real MAST/cache conditions, the `scrambled_scr1/2/3` false-alarm rate
+    actually lands near the configured `q` (the built-in sanity check), and the reported
+    `inverted`/`inverted_scrambled` numbers are non-degenerate (not all 0 or all 1, which would
+    signal a plumbing bug rather than a real result).
+  - Once verified, flip `reliability_check_enabled: true` in `configs/selection.yaml` so every
+    future `evolve` run gets this check at completion automatically — don't leave it as a flag a
+    future session has to remember to pass. If the live run surfaces a real cost/timing problem
+    (see PR #88's flagged-but-unmeasured real-scale cost), fix that first rather than shipping a
+    default that's technically on but too slow/expensive to actually run — the goal is a default
+    that's both on and cheap enough to always run, not just on.
+  - `champion_reeval`'s flag-only behavior (a reeval score drop is visible in logs/DB, never
+    auto-surfaced) is a similar remember-to-check gap. At minimum, surface it somewhere Phase 5.1's
+    milestone-scoring step can't miss (e.g. `analyze-run`'s output, or the milestone report this
+    phase produces) rather than requiring a manual DB query to notice a champion whose promotion
+    score doesn't hold up under a fresh seed.
 - **5.1 Assemble a frozen real-confirmed-planet test set**: a modest number (50-100) of real TESS
   single-sector light curves with confirmed TOIs, spanning the depth/SNR/event-count range this
   project cares about — record each star's actual cadence explicitly rather than assume 2-minute
@@ -400,6 +432,17 @@ both splits share the same injection generator.
   injection recall and real-planet recall as the primary "are we overfitting to the harness" signal —
   per the injection-recovery-validity research, this is the check a same-generator dev/val split cannot
   provide.
+  - Treat this real-planet recall divergence and Phase 4.3's real-noise false-alarm check as two
+    complementary halves of the same question, not redundant work: 5.1 measures whether the
+    detector still finds real transits it should (recall, on confirmed positives); 4.3 measures
+    whether it stays quiet on real noise it shouldn't fire on (false-alarm rate, on non-injected
+    real data with zero injection-model involvement). A champion that only looks good on one of the
+    two is not actually validated — report both numbers together at the same milestone, not
+    separately.
+  - When choosing which champion(s) to run this real-planet validation against (if more than one
+    candidate milestone is in play), prefer one that hasn't already been flagged by 4.1's
+    champion-reeval as having a promotion/reeval score gap, per 5.0 above — don't spend real-planet
+    validation budget on a champion already under suspicion from a cheaper synthetic-only signal.
 - **5.2 Set honest, event-count-aware success criteria**, informed directly by the TESS few-transit
   research: recall targets for 1-2-event cases should be benchmarked against the field's own ~50-60%
   completeness ceiling at that regime, not treated as equivalent to the many-transit case.
