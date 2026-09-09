@@ -64,6 +64,7 @@ skip_duplicate_candidates: true
 # costs a gate rather than saving one.
 # Status as of this commit: pre-check NOT YET RUN. Value stays 4.
 max_concurrent_evaluations_per_candidate: 4
-# Mirrored from budgets.yaml -- see that file's comment. UNVALIDATED PLACEHOLDER, not yet
-# measured on Railway's 32-vCPU container either.
-reliability_check_max_seconds: 3600.0
+# Mirrored from budgets.yaml's measured 636s local wall-clock (2026-09-09) with extra headroom
+# (2000s, ~3.1x) rather than the same 1500s, since this hasn't been measured on Railway's own
+# container specifically -- retune down once a real Railway run reports its own wall-clock time.
+reliability_check_max_seconds: 2000.0

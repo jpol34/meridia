@@ -119,7 +119,8 @@ max_concurrent_evaluations_per_candidate: 2
 # hook and `meridia reliability-check`'s manual CLI call both use this). Previously this reused
 # max_generation_runtime_minutes * 60.0 above -- an unrelated per-generation dial reused only by
 # coincidence (a reliability check runs ONCE per campaign, not once per generation).
-# UNVALIDATED PLACEHOLDER: 3600s (1 hour) is not derived from any real measurement -- this check
-# has never been run for real end-to-end. Retune from the first live `meridia reliability-check`
-# invocation's actual wall-clock time.
-reliability_check_max_seconds: 3600.0
+# Measured 2026-09-09: first real live `meridia reliability-check` run (46 VALIDATION stars,
+# local machine, real MAST-cached light curves) took 636s wall-clock. 1500s gives ~2.4x headroom
+# over that single measurement for cache-miss/contention variance -- retune again if a later run
+# on different hardware (e.g. Railway) or a larger VALIDATION split comes in meaningfully higher.
+reliability_check_max_seconds: 1500.0
