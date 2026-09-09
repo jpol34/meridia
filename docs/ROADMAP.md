@@ -447,6 +447,53 @@ a real safeguard, it's a trap for whoever forgets. Land a signal here only once 
   research: recall targets for 1-2-event cases should be benchmarked against the field's own ~50-60%
   completeness ceiling at that regime, not treated as equivalent to the many-transit case.
 
+**ADDRESSED 2026-09-09 (PRs #93, #94, #95).** Built to a plan revised twice via adversarial
+`plan-critic` review before landing; deviations from the naive first-draft approach, and why:
+
+- **5.0**: `reliability-check`'s `--scope-key` override now hard-errors on a manifest-hash mismatch
+  instead of silently scoring the resolved champion against a different star set than the one that
+  produced it. The check gets its own `reliability_check_max_seconds` budget field (both
+  `configs/budgets.yaml` and `configs/budgets.railway.yaml`) instead of borrowing
+  `max_generation_runtime_minutes` (an unrelated per-generation dial it had been reusing by
+  coincidence). `champion_reeval`'s gap is now reported correctly in two cases the naive diff got
+  wrong: it refuses to compute a gap against a stale row (`novelty_mode: grid` can swap an archive
+  row's representative candidate without clearing `reeval_fitness`/`reeval_candidate_id` — a naive
+  diff would silently compare two different candidates) and persists `error`/`gate_rejected`/
+  `no_signature` outcomes (previously indistinguishable from "never attempted"), surfaced in
+  `analyze-run`. **`reliability_check_enabled` is still `false` by default** — flipping it requires
+  the real live verification run against a cached champion this entry's parent text describes
+  (wall-clock timing, `scr_variant_far` sanity, non-degenerate `inverted*` rates), which is
+  intentionally left as a manual step, not run by an agent, per this project's standing "runs are
+  always manually triggered" rule.
+- **5.1**: the frozen real-planet set (`datasets/real_planets.json`, `RealPlanetSet`/
+  `RealPlanetStar` in `data/real_planet_set.py`) is a fully standalone type — deliberately never a
+  field on `DatasetManifest`/`DatasetStarEntry`, since either would change `_hash_manifest`'s output
+  (the archive scope key) and silently orphan every existing archive row/baseline cache/resume
+  lookup. 100 real, single-sector, confirmed/known-planet (CP/KP) TOIs sourced live from the NASA
+  Exoplanet Archive and cross-checked against live MAST for single-sector status and real cadence
+  (via the actual FITS `TIMEDEL` header, not inferred) — 71 two-minute / 29 fast-cadence, 15 open /
+  85 sealed (gated behind `--allow-sealed`, mirroring `evaluate-holdout`'s `--allow-holdout`
+  precedent), disjoint from `configs/smoke_dataset.yaml`'s existing splits and from the injection
+  universe. Full query/methodology/exclusions documented in `datasets/README.md` for audit.
+  Real-vs-synthetic divergence (5.1's "primary overfitting signal") is measured via a same-star
+  paired synthetic twin, not a naive aggregate-recall comparison across different star populations:
+  the real TOI's in-transit cadences are masked before injecting the twin, the twin is placed at a
+  period outside the ±harmonic-tolerance window of the true period (so the two signals are never
+  confusable by the matcher), and its geometry (`a_rs`/inclination) is solved in closed form to
+  reproduce the TOI's real transit duration. New `classify_real_recovery`
+  (`evaluation/recovery.py`) wraps the existing harmonic-tolerant `classify_recovery` with an
+  epoch-window check and scores both arms identically, so the measured divergence isn't partly a
+  matcher artifact.
+- **5.2**: `meridia real-planet-recall` stratifies by event count and bands the 1-2-event stratum
+  against the cited ~50-60% completeness ceiling (below/pass/above-band — exceeding the ceiling is
+  flagged as a reason to check 5.1's divergence signal for overfitting, not treated as a pure win).
+  Reports a Wilson score interval per stratum rather than leave-one-out/jackknife (rejected on
+  review: on a proportion, LOO reduces to the jackknife, which reports per-star leverage but
+  produces no usable confidence interval).
+- Verification: each PR's targeted test suite plus a full-repo run (926 passed, 1 pre-existing
+  xfail on PR #95) — no MAST download or full 100-star run was triggered by any test, only small
+  local fixtures/mocks, matching this project's cost discipline for agent-driven work.
+
 ## Phase 6 — Beyond evolution: actually searching for a real exoplanet (the point of all of this)
 
 Not previously part of any plan — added because of the reframed goal.
