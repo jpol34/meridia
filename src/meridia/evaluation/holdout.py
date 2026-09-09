@@ -1,6 +1,8 @@
 """Preregistered holdout endpoint (docs/ENDPOINT.md) -- the project's single confirmatory
-analysis: does the evolved entrant rival or beat BLS on the 31-star HOLDOUT split, never used by
-any selection decision?
+analysis: does the evolved entrant rival or beat real TLS (Transit Least Squares) on the 31-star
+HOLDOUT split, never used by any selection decision? BLS is retained as disclosed secondary
+context (2026-09-09 amendment; TLS was previously secondary and BLS primary -- see
+docs/ENDPOINT.md for the full reasoning).
 
 Orchestration only. No archive/store mutation happens here: entrant selection is a read of the
 already-populated `archive` table (Archive() with no .insert()/.score()/.seed_baseline() calls),
@@ -11,8 +13,8 @@ q=0.05 with the search-time selection config's q.
 `run_funnel` (evolution/funnel.py) is deliberately incapable of reaching SplitName.HOLDOUT by
 construction -- this module does NOT call it. The entrant is untrusted LLM-generated code, so it
 still needs the sandbox: `evaluate_entrant_on_holdout` mirrors run_funnel's stage3 body
-(`_run_stage` + `_InlineSandboxPool`) but targets holdout stars directly. BLS and the TLS-like
-reference are trusted, in-process code, evaluated via `stage3_rows_for_trusted_detector`
+(`_run_stage` + `_InlineSandboxPool`) but targets holdout stars directly. The TLS reference and
+the BLS baseline are trusted, in-process code, evaluated via `stage3_rows_for_trusted_detector`
 (evolution/loop.py) parameterized to `split=SplitName.HOLDOUT`.
 """
 
@@ -23,7 +25,6 @@ from pathlib import Path
 
 from meridia.data.dataset_manifest import DatasetManifest
 from meridia.data.splits import SplitName
-from meridia.detectors.baseline.bls import BLSDetector
 from meridia.evaluation.controls import control_realization_seeds
 from meridia.evolution.archive import Archive, SelectionConfig
 from meridia.evolution.fitness import ItemKey, ScoredRows, item_universe_from_rows, score_rows
@@ -60,9 +61,12 @@ def holdout_funnel_config(base: FunnelConfig) -> FunnelConfig:
 @dataclass
 class EntrantSelection:
     """The preregistered entrant-selection rule (docs/ENDPOINT.md step 1): the highest-F(q)
-    active archive representative, excluding `reference` entries -- Archive.sampleable()/best()
-    already implement this exactly. `is_baseline=True` means the best active cluster is still the
-    BLS baseline itself: no candidate to evaluate, a negative result, not BLS-vs-BLS."""
+    active archive representative, excluding `reference` entries (the TLS reference detector and
+    any other quarantined control) -- Archive.sampleable()/best() already implement this exactly.
+    `is_baseline=True` means the best active cluster is still the BLS baseline itself -- BLS
+    remains what seeds the archive at generation 0 even though the endpoint's comparator is now
+    TLS, so this still means "no candidate to evaluate, a negative result", not "entrant equals
+    the primary comparator"."""
 
     candidate_id: int | None
     source_code: str | None
@@ -138,6 +142,34 @@ def evaluate_entrant_on_holdout(
     return outcome.rows
 
 
+def evaluate_reference_tls_on_holdout(
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    star_cache: _PreparedStarCache,
+    max_workers: int = 1,
+) -> list[dict]:
+    """The real-TLS reference detector's holdout rows -- the PRIMARY comparison arm
+    (docs/ENDPOINT.md step 2), under the identical protocol the entrant gets. No archive side
+    effects, unlike run_reference_benchmark: this never calls Archive.insert(). Real
+    `transitleastsquares`, not the hand-rolled tls_like.py approximation -- see
+    detectors/reference/tls_reference.py's module docstring for cost (~1-1.5h for the full
+    holdout/validation battery) and the fairness-preserving grid choices."""
+    from meridia.detectors.reference.tls_reference import TLSReferenceDetector
+
+    return stage3_rows_for_trusted_detector(
+        TLSReferenceDetector(),
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        star_cache,
+        max_workers=max_workers,
+        split=SplitName.HOLDOUT,
+    )
+
+
 def evaluate_bls_on_holdout(
     manifest: DatasetManifest,
     cache_dir: Path,
@@ -146,7 +178,13 @@ def evaluate_bls_on_holdout(
     star_cache: _PreparedStarCache,
     max_workers: int = 1,
 ) -> list[dict]:
-    """The BLS baseline's holdout rows under the identical protocol the entrant gets."""
+    """The BLS baseline's holdout rows -- the SECONDARY, non-primary disclosed comparison
+    (docs/ENDPOINT.md, "Secondary, disclosed context" section; primary was BLS before the
+    2026-09-09 amendment). Same protocol, same statistic, no gating power over the primary
+    decision. Name/signature unchanged across the amendment -- it was already detector-accurate,
+    renaming it would only churn the monkeypatch surface for no benefit."""
+    from meridia.detectors.baseline.bls import BLSDetector
+
     return stage3_rows_for_trusted_detector(
         BLSDetector(),
         manifest,
@@ -159,54 +197,54 @@ def evaluate_bls_on_holdout(
     )
 
 
-def evaluate_tls_like_on_holdout(
-    manifest: DatasetManifest,
-    cache_dir: Path,
-    seed: int,
-    funnel_config: FunnelConfig,
-    star_cache: _PreparedStarCache,
-    max_workers: int = 1,
-) -> list[dict]:
-    """The hand-written TLS-like reference detector's holdout rows -- the secondary,
-    non-primary contextual comparison (docs/ENDPOINT.md Amendments). No archive side effects,
-    unlike run_reference_benchmark: this never calls Archive.insert()."""
-    from meridia.detectors.reference.tls_like import TLSLikeDetector
-
-    return stage3_rows_for_trusted_detector(
-        TLSLikeDetector(),
-        manifest,
-        cache_dir,
-        seed,
-        funnel_config,
-        star_cache,
-        max_workers=max_workers,
-        split=SplitName.HOLDOUT,
+def _assert_item_parity(label_a: str, rows_a: list[dict], label_b: str, rows_b: list[dict]) -> None:
+    """Adversarial-review finding: the injected/per-seed path (baseline_benchmark.py) catches a
+    per-star exception and silently DROPS that star's rows from the DataFrame rather than
+    failing the whole pass -- so a TLS call that raises/no-fits on one star does not crash
+    anything, it just quietly removes that star from TLS's row set while the entrant/BLS keep it.
+    `item_universe_from_rows` takes the UNION across row sets (not the intersection), and
+    `score_rows`/`fitness()` read straight from each side's own `rows` list -- neither actually
+    requires both sides to share the same underlying item set. Without this check, an asymmetric
+    silent drop would let F(q) get computed over two different item universes with nobody
+    noticing. Raises loudly (not a warning) naming exactly which items are missing from which
+    side, since a comparison over mismatched items is not the preregistered comparison."""
+    universe_a = set(item_universe_from_rows([rows_a]))
+    universe_b = set(item_universe_from_rows([rows_b]))
+    if universe_a == universe_b:
+        return
+    only_a = sorted(universe_a - universe_b)
+    only_b = sorted(universe_b - universe_a)
+    raise RuntimeError(
+        f"item-set mismatch between {label_a} and {label_b} holdout rows -- the preregistered "
+        f"comparison requires identical items on both sides. "
+        f"Present only in {label_a} ({len(only_a)}): {only_a[:10]}{'...' if len(only_a) > 10 else ''}. "
+        f"Present only in {label_b} ({len(only_b)}): {only_b[:10]}{'...' if len(only_b) > 10 else ''}."
     )
 
 
 def primary_decision(bootstrap: PairedBootstrapResult | None) -> str:
     """docs/ENDPOINT.md's decision rule, applied to a paired bootstrap over ΔF = F_entrant(q) -
-    F_bls(q): CI entirely above 0 -> "beats BLS"; CI entirely below 0 -> "did not rival BLS";
-    anything else (straddles 0, including touching it) -> "rivals BLS". `None` (fewer than 2
-    shared stars, or F(q) undefined for either side) is reported as "did not rival BLS" -- an
+    F_TLS(q): CI entirely above 0 -> "beats TLS"; CI entirely below 0 -> "did not rival TLS";
+    anything else (straddles 0, including touching it) -> "rivals TLS". `None` (fewer than 2
+    shared stars, or F(q) undefined for either side) is reported as "did not rival TLS" -- an
     undefined comparison is not evidence of rivaling."""
     if bootstrap is None:
-        return "did not rival BLS"
+        return "did not rival TLS"
     if bootstrap.ci_lower > 0:
-        return "beats BLS"
+        return "beats TLS"
     if bootstrap.ci_upper < 0:
-        return "did not rival BLS"
-    return "rivals BLS"
+        return "did not rival TLS"
+    return "rivals TLS"
 
 
 @dataclass
 class SecondaryComparison:
-    """Non-primary, contextual: entrant vs the TLS-like reference, same statistic and inference
-    as the primary comparison but not part of docs/ENDPOINT.md's preregistered claim until a
-    dated Amendments entry records it (see cli/main.py's evaluate-holdout command)."""
+    """Non-primary, contextual: entrant vs the BLS baseline, same statistic and inference as the
+    primary comparison but not part of docs/ENDPOINT.md's preregistered claim -- it cannot gate
+    or alter the decision rule (see cli/main.py's evaluate-holdout command)."""
 
-    fitness_tls_like: float | None
-    bootstrap_vs_tls_like: PairedBootstrapResult | None
+    fitness_bls: float | None
+    bootstrap_vs_bls: PairedBootstrapResult | None
 
 
 @dataclass
@@ -215,7 +253,7 @@ class HoldoutReport:
     no_candidate: bool
     q: float
     fitness_entrant: float | None
-    fitness_bls: float | None
+    fitness_reference_tls: float | None
     bootstrap: PairedBootstrapResult | None
     decision: str
     n_holdout_stars: int
@@ -236,16 +274,15 @@ def run_holdout_evaluation(
     funnel_config: FunnelConfig,
     max_candidate_runtime_seconds: float,
     max_workers: int = 1,
-    include_secondary_tls_like: bool = True,
+    include_secondary_bls: bool = True,
 ) -> HoldoutReport:
-    """Full preregistered endpoint procedure: select the entrant, evaluate it and BLS on
-    identical holdout items, and apply the primary decision rule. `funnel_config` must already be
-    the holdout battery (`holdout_funnel_config(...)`'s output) -- this function does not apply
-    that override itself, so callers can't forget which config they passed.
+    """Full preregistered endpoint procedure: select the entrant, evaluate it and the real TLS
+    reference on identical holdout items, and apply the primary decision rule. `funnel_config`
+    must already be the holdout battery (`holdout_funnel_config(...)`'s output) -- this function
+    does not apply that override itself, so callers can't forget which config they passed.
 
-    `include_secondary_tls_like`: computes the non-primary entrant-vs-TLS-like contextual number
-    too, per docs/ENDPOINT.md's Amendments entry disclosing it as default context (not a gating
-    claim). Set False to omit it."""
+    `include_secondary_bls`: computes the non-primary entrant-vs-BLS contextual number too, per
+    docs/ENDPOINT.md's "Secondary, disclosed context" section (default on). Set False to omit it."""
     n_holdout_stars = len(manifest.stars_in_split(SplitName.HOLDOUT))
     entrant = select_entrant(store, scope_key, selection_config, seed)
 
@@ -255,14 +292,14 @@ def run_holdout_evaluation(
             no_candidate=True,
             q=HOLDOUT_Q,
             fitness_entrant=None,
-            fitness_bls=None,
+            fitness_reference_tls=None,
             bootstrap=None,
             decision="no candidate to evaluate",
             n_holdout_stars=n_holdout_stars,
         )
 
     star_cache = _PreparedStarCache()
-    bls_rows = evaluate_bls_on_holdout(
+    tls_rows = evaluate_reference_tls_on_holdout(
         manifest, cache_dir, seed, funnel_config, star_cache, max_workers=max_workers
     )
     entrant_rows = evaluate_entrant_on_holdout(
@@ -274,22 +311,24 @@ def run_holdout_evaluation(
         max_candidate_runtime_seconds,
         star_cache,
     )
+    _assert_item_parity("entrant", entrant_rows, "TLS reference", tls_rows)
 
-    universe = item_universe_from_rows([entrant_rows, bls_rows])
+    universe = item_universe_from_rows([entrant_rows, tls_rows])
     scored_entrant = _score(entrant_rows, HOLDOUT_Q, universe)
-    scored_bls = _score(bls_rows, HOLDOUT_Q, universe)
-    bootstrap = paired_bootstrap_delta(entrant_rows, bls_rows, HOLDOUT_Q, seed)
+    scored_tls = _score(tls_rows, HOLDOUT_Q, universe)
+    bootstrap = paired_bootstrap_delta(entrant_rows, tls_rows, HOLDOUT_Q, seed)
 
     secondary = None
-    if include_secondary_tls_like:
-        tls_rows = evaluate_tls_like_on_holdout(
+    if include_secondary_bls:
+        bls_rows = evaluate_bls_on_holdout(
             manifest, cache_dir, seed, funnel_config, star_cache, max_workers=max_workers
         )
-        tls_universe = item_universe_from_rows([entrant_rows, tls_rows])
-        scored_tls = _score(tls_rows, HOLDOUT_Q, tls_universe)
-        bootstrap_vs_tls = paired_bootstrap_delta(entrant_rows, tls_rows, HOLDOUT_Q, seed)
+        _assert_item_parity("entrant", entrant_rows, "BLS", bls_rows)
+        bls_universe = item_universe_from_rows([entrant_rows, bls_rows])
+        scored_bls = _score(bls_rows, HOLDOUT_Q, bls_universe)
+        bootstrap_vs_bls = paired_bootstrap_delta(entrant_rows, bls_rows, HOLDOUT_Q, seed)
         secondary = SecondaryComparison(
-            fitness_tls_like=scored_tls.fitness, bootstrap_vs_tls_like=bootstrap_vs_tls
+            fitness_bls=scored_bls.fitness, bootstrap_vs_bls=bootstrap_vs_bls
         )
 
     return HoldoutReport(
@@ -297,7 +336,7 @@ def run_holdout_evaluation(
         no_candidate=False,
         q=HOLDOUT_Q,
         fitness_entrant=scored_entrant.fitness,
-        fitness_bls=scored_bls.fitness,
+        fitness_reference_tls=scored_tls.fitness,
         bootstrap=bootstrap,
         decision=primary_decision(bootstrap),
         n_holdout_stars=n_holdout_stars,
