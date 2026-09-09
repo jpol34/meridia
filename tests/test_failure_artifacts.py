@@ -84,6 +84,13 @@ _KIND_CASES = [
     pytest.param(
         "rejected_at_stage2", "stage2", None, "below_stage2_gate", id="stage2-no-error-is-gate"
     ),
+    pytest.param(
+        "rejected_at_stage1",
+        "stage1",
+        "property check failed: constant_score (top_score identical across 9 items)",
+        "property_violation",
+        id="property-check-failed",
+    ),
 ]
 
 
@@ -223,3 +230,148 @@ def test_render_failure_artifacts_includes_stderr_tail_when_present():
     rendered = render_failure_artifacts([artifact])
     assert "stderr tail:" in rendered
     assert "ValueError: array must not contain infs or NaNs" in rendered
+
+
+# --- Phase 3 (docs/ROADMAP.md item 3.2): property-violation end-to-end -----------------------
+
+
+def test_property_violation_end_to_end_through_funnel_and_artifact_rendering(
+    monkeypatch, make_synthetic_light_curve
+):
+    """Drives a REAL stage1-rejected `CandidateFunnelResult` (via `run_funnel`, a constant-score
+    candidate) through `classify_failure_kind` -> `artifacts_from_rows` -> `render_failure_
+    artifacts`, confirming the violation renders correctly end-to-end -- not just a unit-level
+    `classify_failure_kind` match. Doesn't go through `evolution/loop.py`'s full chain (out of this
+    module's scope; `loop.py` is not touched by this change), only `failure_artifacts.py`'s own
+    pure functions, per this module's own "no I/O, replayable against any DB" design."""
+    from datetime import UTC, datetime
+
+    from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
+    from meridia.data.splits import SplitName, SplitRatios
+    from meridia.detectors.base import Candidate, DetectionResult
+    from meridia.evolution import funnel as fn_module
+    from meridia.evolution.funnel import FunnelConfig, run_funnel
+    from meridia.evolution.property_checks import PropertyCheckConfig
+    from meridia.injection.inject import InjectionParams
+    from meridia.preprocessing.clean import CleaningReport
+    from meridia.sandbox.runner import SandboxResult
+
+    _FIXED_PERIOD = 3.5
+
+    def fake_download(tic_id, cache_dir, sector=None):
+        return tic_id, None
+
+    def fake_clean(lc_tic_id, sigma=5.0):
+        time, flux, flux_err = make_synthetic_light_curve(
+            offset_days=0.0, noise_seed=hash(lc_tic_id) % 1000
+        )
+        return (
+            time,
+            flux,
+            flux_err,
+            CleaningReport(
+                version="1.0.0",
+                n_points_in=len(time),
+                n_points_out=len(time),
+                n_nan_removed=0,
+                n_sigma_clipped=0,
+                normalization="median",
+            ),
+        )
+
+    def fake_sample_base_params(tic_id, time, seed):
+        return InjectionParams(
+            period_days=_FIXED_PERIOD,
+            rp_rs=0.1,
+            t0_btjd=float(time[0]) + 0.5,
+            inclination_deg=89.0,
+            a_rs=10.0,
+            seed=seed,
+        )
+
+    def fake_sandbox_constant_score(source, time, flux, flux_err, timeout_seconds, **kwargs):
+        candidate = Candidate(
+            period_days=_FIXED_PERIOD,
+            epoch_btjd=0.0,
+            duration_days=0.1,
+            depth_ppm=100.0,
+            score=0.5,
+            rank=1,
+        )
+        result = DetectionResult(
+            detector_name="fake",
+            detector_version="0.1",
+            candidates=[candidate],
+            runtime_seconds=0.0,
+            metadata={},
+        )
+        return SandboxResult(result, None, False, False, 0.01)
+
+    monkeypatch.setattr(fn_module, "download_light_curve", fake_download)
+    monkeypatch.setattr(fn_module, "clean_light_curve", fake_clean)
+    monkeypatch.setattr(fn_module, "sample_base_params", fake_sample_base_params)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake_sandbox_constant_score)
+
+    valid_source = """
+from meridia.detectors.base import Candidate, DetectionResult
+
+class MyDetector:
+    name = "test"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        return DetectionResult(
+            detector_name=self.name, detector_version=self.version,
+            candidates=[], runtime_seconds=0.0, metadata={},
+        )
+
+DETECTOR = MyDetector()
+"""
+    entries = [
+        DatasetStarEntry(tic_id=tic, sector=1, resolved_sector=1, split=SplitName.DEV, status="ok")
+        for tic in ("d1", "d2", "d3")
+    ]
+    manifest = DatasetManifest(
+        dataset_name="test",
+        config_path="configs/test.yaml",
+        seed=1,
+        split_ratios=SplitRatios(),
+        created_at=datetime.now(UTC),
+        entries=entries,
+    )
+
+    result = run_funnel(
+        valid_source,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=3),
+        300.0,
+        champion_recall_score=None,
+        property_config=PropertyCheckConfig(enabled=True),
+    )
+
+    assert result.stage_reached == "stage1"
+    assert result.passed is False
+    assert result.property_violations == ["constant_score"]
+
+    # Shape mirrors store.py::get_recent_rejected_candidates' row dict.
+    row = {
+        "id": 42,
+        "generation": 5,
+        "parent_id": 7,
+        "hypothesis": "try a constant-output detector",
+        "status": "rejected_at_stage1",
+        "stage": result.stage_reached,
+        "error": result.error,
+        "stderr": result.error_stderr,
+        "recall_score": result.recall_score,
+    }
+
+    artifacts = artifacts_from_rows([row])
+    assert len(artifacts) == 1
+    assert artifacts[0].kind == "property_violation"
+
+    rendered = render_failure_artifacts(artifacts)
+    assert "PROPERTY CHECK FAILED" in rendered
+    assert "property check failed: constant_score" in rendered
