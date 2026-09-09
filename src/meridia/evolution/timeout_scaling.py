@@ -35,7 +35,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TimeoutScalingConfig(BaseModel):
@@ -47,14 +47,19 @@ class TimeoutScalingConfig(BaseModel):
     # The sample count `per_star_timeout_seconds` is calibrated against -- a normal 2-minute-cadence
     # star in this project's dataset has ~20,000 samples. Dataset-shaped, not universal: revisit if
     # the manifest's typical star size changes (e.g. a future multi-sector-stitched expansion).
-    reference_samples: int = 20_000
+    # gt=0 (not ge=0): scaled_timeout_seconds/make_timeout_resolver already treat a non-positive
+    # value as degenerate and fall back to the flat base timeout, so a config-level bound here
+    # turns a typo (e.g. 0 or a negative) into a startup error instead of a silently inert dial --
+    # the runtime fallback in those functions is defense-in-depth for a value that changes after
+    # validation, not a substitute for validating the config itself.
+    reference_samples: int = Field(default=20_000, gt=0)
     # Absolute ceiling in seconds, not a multiplier on `per_star_timeout_seconds` -- kept legible
     # against `max_candidate_runtime_seconds` and stable if that base value is ever retuned.
     # 150.0 = ~7.5x today's 20.0s base, with ~27% headroom over the largest fast-cadence star
     # measured in this dataset (~118,000 samples -> 5.9x -> ~118s) so a modest dataset refresh
     # isn't clipped, while still bounding a runaway/pathological item to a fixed wall-clock cost
     # rather than letting it hold a worker indefinitely.
-    max_timeout_seconds: float = 150.0
+    max_timeout_seconds: float = Field(default=150.0, gt=0)
 
 
 def scaled_timeout_seconds(base_seconds: float, n_samples: int, cfg: TimeoutScalingConfig) -> float:
