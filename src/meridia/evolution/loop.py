@@ -60,7 +60,7 @@ from meridia.evolution.statistics import (
 )
 from meridia.evolution.store import EvolutionStore
 from meridia.injection.sampling import INJECTION_SCHEME_VERSION
-from meridia.llm.directions import direction_for
+from meridia.llm.directions import UNSPECIFIED_AXIS, direction_for, normalize_approach_axis
 from meridia.llm.prompt_config import PromptingConfig
 from meridia.llm.prompts import (
     _REPAIR_SUFFIX,
@@ -69,6 +69,7 @@ from meridia.llm.prompts import (
     build_program_block,
     build_system_prompt,
     build_validation_repair_message,
+    extract_approach,
     extract_hypothesis_and_code,
 )
 from meridia.llm.provider import LLMProvider, estimate_cost_usd
@@ -268,6 +269,13 @@ class _CandidateEvalResult:
     stop_reason: str | None
     stage3_raw_rows: list[dict] | None = None
     hypothesis: str | None = None
+    # Phase 3 (docs/ROADMAP.md 3.1): this candidate's normalized `<approach>` self-declaration
+    # (llm/prompts.py::extract_approach + llm/directions.py::normalize_approach_axis), or None for
+    # every result shape that predates a real LLM reply (a stop-reason abort, an unparseable reply,
+    # a `future.exception()` fallback). TRAILING field, deliberately: every construction site below
+    # builds this dataclass POSITIONALLY, so inserting a field anywhere else would silently
+    # misalign the fields after it.
+    approach_axis: str | None = None
 
 
 def _pauc_gate_note_for(entry: ArchiveEntry) -> str | None:
@@ -416,6 +424,7 @@ def _program_block_for(
         q=ctx.selection_q if show_pauc else None,
         concrete_misses=misses,
         failure_artifacts=failure_artifacts,
+        stage_hints=ctx.prompting.include_pipeline_skeleton_block,
     )
 
 
@@ -441,7 +450,14 @@ def _archive_digest(entries: list[ArchiveEntry], *, show_pauc: bool = False) -> 
             f" [pAUC-GATED {entry.pauc:.0%}]" if entry.pauc_gated and entry.pauc is not None else ""
         )
         pauc_part = f" pAUC={entry.pauc:.2f}" if show_pauc and entry.pauc is not None else ""
-        lines.append(f"- F={entry.fitness:.3f}{pauc_part} ({label}){gate_part}{idea_part}")
+        axis_part = (
+            f" [{entry.approach_axis}]"
+            if entry.approach_axis and entry.approach_axis != UNSPECIFIED_AXIS
+            else ""
+        )
+        lines.append(
+            f"- F={entry.fitness:.3f}{pauc_part} ({label}){gate_part}{idea_part}{axis_part}"
+        )
     return "\n".join(lines)
 
 
@@ -646,6 +662,13 @@ def _evaluate_one_candidate(
     if stop_reason:
         return _CandidateEvalResult(None, False, None, None, None, None, None, stop_reason)
 
+    # Phase 3 (docs/ROADMAP.md 3.1): extracted from the raw response text, deliberately separate
+    # from `extract_hypothesis_and_code` above -- a missing/garbled `<approach>` tag must never
+    # affect the parse-success/repair-retry decision, only ever fold to UNSPECIFIED_AXIS.
+    approach_axis = normalize_approach_axis(
+        extract_approach(last_response_text) if last_response_text is not None else None
+    )
+
     parent_id = parent.candidate_id
     inspiration_ids = (
         [inspiration.candidate_id]
@@ -690,12 +713,21 @@ def _evaluate_one_candidate(
                 run_id=run_id,
                 inspiration_ids=inspiration_ids,
                 slot=slot,
+                approach_axis=approach_axis,
             )
             log(
                 f"  candidate {candidate_id}: skipped_duplicate (matches an already-tried candidate's source)"
             )
             return _CandidateEvalResult(
-                candidate_id, False, None, source_code, None, None, None, None
+                candidate_id,
+                False,
+                None,
+                source_code,
+                None,
+                None,
+                None,
+                None,
+                approach_axis=approach_axis,
             )
 
     candidate_id = store.insert_candidate(
@@ -707,6 +739,7 @@ def _evaluate_one_candidate(
         run_id=run_id,
         inspiration_ids=inspiration_ids,
         slot=slot,
+        approach_axis=approach_axis,
     )
 
     if final_violations:
@@ -717,7 +750,14 @@ def _evaluate_one_candidate(
             "stage0", False, {}, None, "; ".join(final_violations), False, final_violations
         )
         return _finalize_candidate_result(
-            candidate_id, source_code, hypothesis, funnel_result, store, baseline_val_recall, log
+            candidate_id,
+            source_code,
+            hypothesis,
+            funnel_result,
+            store,
+            baseline_val_recall,
+            log,
+            approach_axis=approach_axis,
         )
 
     def _on_evaluation(event: EvaluationEvent) -> None:
@@ -773,7 +813,14 @@ def _evaluate_one_candidate(
         )
 
     return _finalize_candidate_result(
-        candidate_id, source_code, hypothesis, funnel_result, store, baseline_val_recall, log
+        candidate_id,
+        source_code,
+        hypothesis,
+        funnel_result,
+        store,
+        baseline_val_recall,
+        log,
+        approach_axis=approach_axis,
     )
 
 
@@ -785,6 +832,8 @@ def _finalize_candidate_result(
     store: EvolutionStore,
     baseline_val_recall: list[dict],
     log: Callable[[str], None],
+    *,
+    approach_axis: str | None = None,
 ) -> _CandidateEvalResult:
     """Shared tail for both a freshly-generated candidate (`_evaluate_one_candidate`) and a
     resumed one (`_resume_one_candidate`): persists per-stage metrics, updates the terminal
@@ -872,6 +921,7 @@ def _finalize_candidate_result(
         stop_reason=None,
         stage3_raw_rows=funnel_result.stage3_raw_rows,
         hypothesis=hypothesis,
+        approach_axis=approach_axis,
     )
 
 
@@ -898,7 +948,14 @@ def _resume_one_candidate(
     that coverage so already-done sandbox evaluations are never re-invoked. Mirrors
     `_evaluate_one_candidate`'s post-funnel bookkeeping exactly via the shared
     `_finalize_candidate_result` helper -- only the pre-funnel LLM-generation/insert_candidate
-    prologue differs (there isn't one)."""
+    prologue differs (there isn't one).
+
+    Phase 3 (docs/ROADMAP.md 3.1): `orphan["approach_axis"]` (from
+    `store.get_orphaned_pending_candidates`'s SELECT) is the value the original, crashed attempt
+    already persisted via `insert_candidate` -- re-normalized here (not re-extracted; there is no
+    LLM response to extract from on a resume) so a resumed candidate's in-memory archive entry
+    matches what a fresh, uninterrupted run would have produced, instead of silently falling back
+    to UNSPECIFIED_AXIS and making grid-novelty admission diverge before vs. after a restart."""
     candidate_id = orphan["id"]
     source_code = orphan["source_code"]
     hypothesis = orphan["hypothesis"]
@@ -953,7 +1010,14 @@ def _resume_one_candidate(
         )
 
     return _finalize_candidate_result(
-        candidate_id, source_code, hypothesis, funnel_result, store, baseline_val_recall, log
+        candidate_id,
+        source_code,
+        hypothesis,
+        funnel_result,
+        store,
+        baseline_val_recall,
+        log,
+        approach_axis=normalize_approach_axis(orphan.get("approach_axis")),
     )
 
 
@@ -1697,7 +1761,10 @@ def _run_evolution_locked(
     # Computed ONCE per run (not per candidate/call) -- static text, so this is cheap either way,
     # but keeping it off the hot path matches D6's "pure function of run-level state, snapshotted
     # once" contract the rest of _GenerationPromptContext follows.
-    system_prompt = build_system_prompt(prompting.include_domain_science_block)
+    system_prompt = build_system_prompt(
+        prompting.include_domain_science_block,
+        include_pipeline_skeleton_block=prompting.include_pipeline_skeleton_block,
+    )
     scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
     universe = item_universe_from_rows([baseline_val_rows])
     archive = Archive(store, scope_key, universe, selection, seed)
@@ -2121,6 +2188,7 @@ def _run_evolution_locked(
                 pauc=candidate_pauc,
                 pauc_gated_vs_champion_pauc=champion_pauc_before if is_challenger else None,
                 pauc_gated=pauc_gated,
+                approach_axis=r.approach_axis,
             )
             gate_suffix = " pAUC-GATED" if pauc_gated else ""
             _log(

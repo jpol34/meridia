@@ -5,12 +5,16 @@ import re
 from meridia.evolution.failure_artifacts import FailureArtifact
 from meridia.evolution.fitness import ConcreteMiss
 from meridia.llm.prompts import (
+    _REPAIR_SUFFIX,
     DOMAIN_SCIENCE_BLOCK,
+    PIPELINE_SKELETON_BLOCK,
     SYSTEM_PROMPT,
     build_generation_prompt,
     build_program_block,
     build_system_prompt,
     build_validation_repair_message,
+    extract_approach,
+    extract_hypothesis_and_code,
 )
 from meridia.sandbox.validate import ALLOWED_IMPORT_ROOTS, STDLIB_DENYLIST, THIRD_PARTY_ALLOWED
 
@@ -381,7 +385,17 @@ def _assert_clean(text: str, label: str) -> None:
 def test_prompt_scaffolding_never_names_tls():
     _assert_clean(build_system_prompt(True), "build_system_prompt(True)")
     _assert_clean(build_system_prompt(False), "build_system_prompt(False)")
+    _assert_clean(
+        build_system_prompt(False, include_pipeline_skeleton_block=True),
+        "build_system_prompt(include_pipeline_skeleton_block=True)",
+    )
+    _assert_clean(
+        build_system_prompt(True, include_pipeline_skeleton_block=True),
+        "build_system_prompt(both blocks on)",
+    )
     _assert_clean(DOMAIN_SCIENCE_BLOCK, "DOMAIN_SCIENCE_BLOCK")
+    _assert_clean(PIPELINE_SKELETON_BLOCK, "PIPELINE_SKELETON_BLOCK")
+    _assert_clean(_REPAIR_SUFFIX, "_REPAIR_SUFFIX")
     _assert_clean(
         build_validation_repair_message(["some placeholder violation"]),
         "build_validation_repair_message",
@@ -401,6 +415,77 @@ def test_prompt_scaffolding_never_names_tls():
             pauc_gate_note="was gated at insertion",
         ),
         "build_program_block (with gate note)",
+    )
+    from meridia.evolution.fitness import ConcreteMiss
+
+    _assert_clean(
+        build_program_block(
+            "PARENT",
+            "DETECTOR = None",
+            "an idea",
+            0.0,
+            None,
+            None,
+            # One miss per MISS_KIND_STAGE_HINT entry with a non-None hint ("detrend/search",
+            # "search", "combine/calibrate") -- exercises every distinct "[likely stage: ...]"
+            # string the tripwire needs to cover, not just one.
+            concrete_misses=[
+                ConcreteMiss(
+                    tic_id="1",
+                    seed=0,
+                    case="weak",
+                    kind="no_candidate",
+                    nominal_depth_ppm=100.0,
+                    true_period_days=1.0,
+                    recovered_period_days=None,
+                    period_ratio=None,
+                    top_score=None,
+                    tau=1.0,
+                    status=None,
+                ),
+                ConcreteMiss(
+                    tic_id="2",
+                    seed=0,
+                    case="weak",
+                    kind="wrong_period",
+                    nominal_depth_ppm=100.0,
+                    true_period_days=1.0,
+                    recovered_period_days=1.5,
+                    period_ratio=1.5,
+                    top_score=5.0,
+                    tau=1.0,
+                    status="not_recovered",
+                ),
+                ConcreteMiss(
+                    tic_id="3",
+                    seed=0,
+                    case="weak",
+                    kind="below_own_threshold",
+                    nominal_depth_ppm=100.0,
+                    true_period_days=1.0,
+                    recovered_period_days=1.0,
+                    period_ratio=1.0,
+                    top_score=0.5,
+                    tau=1.0,
+                    status="exact",
+                ),
+                ConcreteMiss(
+                    tic_id="4",
+                    seed=0,
+                    case="weak",
+                    kind="crashed",
+                    nominal_depth_ppm=100.0,
+                    true_period_days=1.0,
+                    recovered_period_days=None,
+                    period_ratio=None,
+                    top_score=None,
+                    tau=1.0,
+                    status=None,
+                ),
+            ],
+            stage_hints=True,
+        ),
+        "build_program_block (stage_hints=True)",
     )
     for diverge in (False, True):
         cached_prefix, rest = build_generation_prompt(
@@ -435,6 +520,139 @@ def test_build_generation_prompt_renders_direction_in_rest_not_cached_prefix():
     )
     assert "AXIS: whitening -- do the whitening thing." in rest
     assert "AXIS: whitening -- do the whitening thing." not in cached_prefix
+
+
+# --- Phase 3 (docs/ROADMAP.md 3.1): <approach> tag / PIPELINE_SKELETON_BLOCK / stage_hints -----
+
+
+def test_extract_approach_well_formed_tag():
+    text = "<hypothesis>an idea</hypothesis>\n<approach>search</approach>\n```python\nX=1\n```"
+    assert extract_approach(text) == "search"
+
+
+def test_extract_approach_case_insensitive_and_whitespace_tolerant():
+    text = "<APPROACH>\n  detrend  \n</APPROACH>"
+    assert extract_approach(text) == "detrend"
+
+
+def test_extract_approach_missing_tag_returns_none():
+    text = "<hypothesis>an idea</hypothesis>\n```python\nX=1\n```"
+    assert extract_approach(text) is None
+
+
+def test_extract_approach_empty_tag_returns_none():
+    text = "<hypothesis>an idea</hypothesis>\n<approach></approach>\n```python\nX=1\n```"
+    assert extract_approach(text) is None
+    text_whitespace_only = (
+        "<hypothesis>an idea</hypothesis>\n<approach>   </approach>\n```python\nX=1\n```"
+    )
+    assert extract_approach(text_whitespace_only) is None
+
+
+def test_extract_approach_garbage_body_still_extracted_raw():
+    """extract_approach is a pure string extractor -- normalization to one of APPROACH_AXES is
+    llm/directions.py::normalize_approach_axis's job, not this function's."""
+    text = "<hypothesis>an idea</hypothesis>\n<approach>blah blah nonsense</approach>\n```python\nX=1\n```"
+    assert extract_approach(text) == "blah blah nonsense"
+
+
+def test_extract_hypothesis_and_code_unaffected_by_approach_tag_presence():
+    """Adding/removing an <approach> tag must never change extract_hypothesis_and_code's own
+    parsing -- the two extractors are deliberately independent."""
+    with_approach = (
+        "<hypothesis>an idea</hypothesis>\n<approach>search</approach>\n"
+        "```python\nDETECTOR = None\n```"
+    )
+    without_approach = "<hypothesis>an idea</hypothesis>\n```python\nDETECTOR = None\n```"
+    assert extract_hypothesis_and_code(with_approach) == ("an idea", "DETECTOR = None")
+    assert extract_hypothesis_and_code(without_approach) == ("an idea", "DETECTOR = None")
+
+
+def test_reply_missing_approach_tag_still_parses_end_to_end_regression():
+    """Regression: a well-formed reply that simply omits <approach> (e.g. an older model reply, or
+    one the LLM garbled) must still parse successfully -- no new failure mode from adding this
+    tag. extract_approach returns None; the caller folds that to UNSPECIFIED_AXIS, never a
+    rejection or a repair retry."""
+    text = "<hypothesis>an idea</hypothesis>\n```python\nDETECTOR = None\n```"
+    assert extract_hypothesis_and_code(text) is not None
+    assert extract_approach(text) is None
+
+
+def test_build_system_prompt_pipeline_skeleton_false_is_byte_identical_to_domain_default():
+    """`include_pipeline_skeleton_block=False` (the default) must produce byte-identical output to
+    the pre-Phase-3 signature on every combination of the other flag."""
+    assert build_system_prompt(False, include_pipeline_skeleton_block=False) == SYSTEM_PROMPT
+    assert build_system_prompt() == SYSTEM_PROMPT
+    assert build_system_prompt(True, include_pipeline_skeleton_block=False) == (
+        SYSTEM_PROMPT + "\n" + DOMAIN_SCIENCE_BLOCK
+    )
+
+
+def test_build_system_prompt_pipeline_skeleton_true_appends_block():
+    full = build_system_prompt(False, include_pipeline_skeleton_block=True)
+    assert full == SYSTEM_PROMPT + "\n" + PIPELINE_SKELETON_BLOCK
+    both = build_system_prompt(True, include_pipeline_skeleton_block=True)
+    assert both == SYSTEM_PROMPT + "\n" + DOMAIN_SCIENCE_BLOCK + "\n" + PIPELINE_SKELETON_BLOCK
+
+
+def test_repair_messages_require_approach_tag_in_format():
+    """Phase 3: every repair-retry reply format spec must now ask for <approach> too, or a
+    repair-retry reply would be told to OMIT the tag it's otherwise expected to include."""
+    assert "<approach>" in _REPAIR_SUFFIX
+    assert "<approach>" in build_validation_repair_message(["some violation"])
+
+
+def test_build_program_block_stage_hints_appends_likely_stage_suffix():
+    from meridia.evolution.fitness import ConcreteMiss
+
+    misses = [
+        ConcreteMiss(
+            tic_id="1234567",
+            seed=3,
+            case="weak",
+            kind="no_candidate",
+            nominal_depth_ppm=310.0,
+            true_period_days=7.42,
+            recovered_period_days=None,
+            period_ratio=None,
+            top_score=None,
+            tau=12.3,
+            status=None,
+        ),
+        ConcreteMiss(
+            tic_id="5678901",
+            seed=1,
+            case="moderate",
+            kind="crashed",
+            nominal_depth_ppm=700.0,
+            true_period_days=3.0,
+            recovered_period_days=None,
+            period_ratio=None,
+            top_score=None,
+            tau=12.3,
+            status=None,
+        ),
+    ]
+    block_off = build_program_block(
+        "PARENT", "DETECTOR = None", "an idea", 0.3, None, None, concrete_misses=misses
+    )
+    assert "[likely stage:" not in block_off
+
+    block_on = build_program_block(
+        "PARENT",
+        "DETECTOR = None",
+        "an idea",
+        0.3,
+        None,
+        None,
+        concrete_misses=misses,
+        stage_hints=True,
+    )
+    assert "[likely stage: detrend/search]" in block_on
+    # "crashed" has no reliable stage attribution -- no hint suffix for that line.
+    assert "CRASHED" in block_on
+    crashed_line = next(line for line in block_on.splitlines() if "CRASHED" in line)
+    assert "[likely stage:" not in crashed_line
 
 
 def test_domain_science_block_has_load_bearing_anchors():

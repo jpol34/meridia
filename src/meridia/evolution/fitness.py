@@ -409,6 +409,20 @@ def classify_miss(row: dict, tau: float) -> MissKind | None:
     return "wrong_period"
 
 
+# Phase 3 (docs/ROADMAP.md 3.1): a coarse, best-guess mapping from a miss kind to the pipeline
+# stage(s) most likely responsible, gated behind `PromptingConfig.include_pipeline_skeleton_block`
+# (llm/prompts.py::build_program_block's `stage_hints` param) -- only rendered alongside the
+# skeleton block that actually teaches the model these stage names. "crashed" has no reliable
+# stage attribution (a crash can originate anywhere in the module, including import/setup code
+# outside any named stage), so it maps to None rather than a guess.
+MISS_KIND_STAGE_HINT: dict[str, str | None] = {
+    "no_candidate": "detrend/search",
+    "wrong_period": "search",
+    "below_own_threshold": "combine/calibrate",
+    "crashed": None,
+}
+
+
 # Most-actionable-first order used by concrete_misses' round-robin stratification.
 _MISS_KIND_ORDER: tuple[MissKind, ...] = (
     "below_own_threshold",

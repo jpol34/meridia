@@ -1457,7 +1457,7 @@ class EvolutionStore:
             rows = self._conn.execute(
                 "SELECT a.id AS archive_id, a.cluster_signature AS signature, a.candidate_id, "
                 "       a.fitness, a.threshold, a.recall_weak, a.recall_moderate, a.recall_easy, "
-                "       a.source_len, a.status, c.hypothesis, c.source_code, "
+                "       a.source_len, a.status, c.hypothesis, c.source_code, c.approach_axis, "
                 "       a.pauc, a.pauc_gated_vs_champion_pauc, a.pauc_gated, "
                 "       a.reeval_fitness, a.reeval_pauc, a.reeval_candidate_id, a.reeval_at "
                 "FROM archive a LEFT JOIN candidates c ON c.id = a.candidate_id "
@@ -1918,7 +1918,7 @@ class EvolutionStore:
         `id ASC` purely for deterministic iteration in callers."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, hypothesis, source_code, parent_id, inspiration_ids, slot "
+                "SELECT id, hypothesis, source_code, parent_id, inspiration_ids, slot, approach_axis "
                 "FROM candidates WHERE run_id = ? AND generation = ? AND status = 'pending' "
                 "ORDER BY id ASC",
                 (run_id, generation),
