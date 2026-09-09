@@ -319,9 +319,43 @@ both splits share the same injection generator.
     4.1 actually asks for. If future evidence (e.g. a real live gate showing champions with a large
     promotion-score/reeval-score gap) suggests flagging isn't enough, revisit whether reeval should
     gain an explicit auto-demotion path — do not add one speculatively.
-- **4.2 Never expose the raw evaluation/injection code to the LLM**, and audit that this boundary is
-  real (the harness, injection parameters, and metric code should be structurally outside anything a
-  mutation could read or influence).
+- **4.2 ADDRESSED 2026-09-09.** Never expose the raw evaluation/injection code to the LLM, and audit
+  that this boundary is real (the harness, injection parameters, and metric code should be
+  structurally outside anything a mutation could read or influence).
+  - The audit found a real sandbox escape, confirmed live (not just statically): `sandbox/validate.py`'s
+    import allowlist checked only the top-level `meridia` root, so candidate code could
+    `import meridia.sandbox.worker as w; w._REAL_OPEN(path, "w")` — a full arbitrary-file-write
+    escape via the pre-neutering real `open`/`os.open` references, which had survived as plain
+    module-level globals reachable after neutering.
+  - A first-pass fix (prefix-matching `meridia.*` imports) was shown by adversarial review to be
+    insufficient on its own: since the sandbox worker runs as `python -m meridia.sandbox.worker`,
+    it *is* `sys.modules["__main__"]`, so `typing.sys.modules["__main__"]._REAL_OPEN(...)` reached
+    the same escape without any `meridia` import at all.
+  - Shipped fix: `worker.py`'s real `open`/`os.open` are now closure-captured inside a
+    `_make_file_guards()` factory called once in `main()`, never assigned as a module-level name on
+    any module object; `validate.py`'s `meridia.*` import check now matches the full dotted path
+    (including the `ast.ImportFrom` `from meridia import injection`-style form, which a code-review
+    pass caught as still bypassing the root-only `node.module` check); `FORBIDDEN_DUNDER_ATTRS`
+    extended to cover `__closure__`/`cell_contents`. A second, independent leak channel was also
+    found and closed: `evolution/failure_artifacts.py`'s `stderr_tail` fed a candidate's raw stderr
+    into the next generation's prompt — a candidate could read forbidden source (once any file-read
+    capability existed) and exfiltrate it by printing to stderr; a code-review pass further found the
+    initial traceback-shape filter only checked the header prefix, letting arbitrary content through
+    behind a literal `"Traceback (most recent call last):\n"` prefix — fixed to also require a real
+    `File "...", line N, in <name>` frame and a trailing exception-type line.
+  - **Deliberately left as documented residual risk, not fixed**: `typing.sys.modules["_io"].open(...)`
+    still reaches the raw C-level `open` (confirmed live — this is also a write, not just a read,
+    escape). This is a pre-existing class of hole `validate.py`'s own module docstring already
+    disclosed before this work and explicitly scopes to "future (real OS-level isolation) work, not
+    something the import allowlist can fix" — captured as an explicit `xfail` regression test
+    (`tests/test_sandbox_boundary.py`) rather than left silently unverified. Real closure of this
+    class needs OS-level process isolation (e.g. a container/jail per sandbox invocation, or a
+    physically separate minimal install with no `meridia.injection`/`meridia.evolution`/
+    `meridia.sandbox` on disk for the subprocess to reach at all) — not attempted here, flagged as a
+    real future item if this residual risk ever needs to be fully closed rather than just raised.
+  - See `tests/test_sandbox_boundary.py` for the full adversarial regression battery (both the
+    one-shot `run_candidate_in_sandbox` and the persistent `CandidateWorkerPool` paths, confirmed to
+    enforce the same boundary — don't assume parity between them without testing it).
 - **4.3 Add a held-out, never-shown-to-the-LLM reliability check**: inverted and/or time-scrambled
   versions of real (non-injected) control light curves, in the classic Kepler DR25 reliability-testing
   style — measures false-alarm behavior on real noise with zero injection-model involvement at all.
