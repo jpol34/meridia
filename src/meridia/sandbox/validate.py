@@ -24,8 +24,14 @@ import sys
 #      the input arrays before each eval, so a candidate's numpy-level randomness is pinned. But
 #      numba's nopython-mode `np.random` implementation keeps its own separate per-thread PRNG
 #      state, unreachable from that call -- a jitted candidate drawing randomness would be
-#      unpinnable, breaking the determinism contract replay/carry-over/champion re-eval/paired
-#      bootstrap tests all assume (identical inputs must produce identical outputs).
+#      unpinnable. This is a real cost, not a categorical blocker on its own: that same docstring
+#      already documents an accepted, unfixed hole of the same shape today, in-tree, with no numba
+#      involved -- a candidate calling `np.random.default_rng()` with no seed draws real OS
+#      entropy and is already unpinnable. The distinguishing argument for numba specifically:
+#      `default_rng()`'s use is visible in candidate source text, so a future lint/Stage-0 rule
+#      could in principle flag it; numba's internal per-thread RNG state is invisible to any such
+#      source-level check, so there's no equivalent mitigation path available for it. Combined
+#      with reasons 2/3 below, which stand on their own, this is still sufficient to defer.
 #   2. `parallel=True`/`prange` is nondeterministic by construction (thread-order-dependent float
 #      reduction) -- a separate problem from (1), not fixed by seeding anything.
 #   3. `sandbox/worker.py::_run_detection` execs the candidate module fresh for every single
@@ -56,10 +62,16 @@ THIRD_PARTY_ALLOWED = {
     # BLS" variants, plausibly in part because nothing else was reachable.
     "sklearn",
     # pywt (PyWavelets) is the natural detrending/whitening axis the allowlist previously blocked
-    # outright -- same pure-compute risk profile as scipy/sklearn (no process/network/filesystem
-    # primitives reachable through it), added as candidates get more numerically ambitious per
-    # Phase 3.3. Verified it does not bind a real `open`/`os`/`subprocess` at import time (see
-    # PR description for the audit).
+    # outright -- same pure-compute risk profile as scipy/sklearn, added as candidates get more
+    # numerically ambitious per Phase 3.3. Import-time-capture audit: pywt binds no dangerous
+    # *callable* at import time (no real `open`/`subprocess` captured). It DOES eagerly import
+    # `pywt.data._readers` and `pywt._pytesttester`, both of which do a plain `import os` at
+    # module scope, so `pywt.data._readers.os`/`pywt._pytesttester.os` are reachable -- but this
+    # is a bound *module* reference, not a captured dangerous *callable*, so
+    # `_neuter_dangerous_callables`'s patches on the real `os` module object still apply through
+    # it. Same already-accepted reachability class this file's header docstring documents for
+    # `typing.sys`/`warnings.sys`/`dataclasses.sys` -- not a bz2-class bypass (bz2's capture was
+    # of the actual `open` function, before neutering could touch it).
     "pywt",
     "meridia",
 }
