@@ -18,6 +18,16 @@ class Budgets(BaseModel):
     max_storage_gb: float = 10.0
     max_candidate_runtime_seconds: float = 300.0
     max_generation_runtime_minutes: float = 60.0
+    # Phase 5.0 (docs/ROADMAP.md): dedicated overall wall-clock budget for
+    # `evaluation/reliability_check.py::run_reliability_check`'s whole VALIDATION-split battery
+    # pass (evolution/loop.py's end-of-run hook and `meridia reliability-check`'s manual CLI call
+    # both use this). Previously this reused `max_generation_runtime_minutes * 60.0` -- an
+    # unrelated per-generation dial that happened to share the same "budget in seconds" shape by
+    # coincidence, not because the two costs are actually comparable (a reliability check runs
+    # ONCE per campaign, a generation runs many times). PLACEHOLDER: 3600s (1 hour) is not derived
+    # from any real measurement -- this check has never been run for real end-to-end. Retune from
+    # the first live `meridia reliability-check` invocation's actual wall-clock time.
+    reliability_check_max_seconds: float = 3600.0
     max_llm_calls_per_generation: int = 10
     llm_max_output_tokens: int = 8000
     llm_max_repair_attempts: int = 2

@@ -836,6 +836,17 @@ def reliability_check_command(
     ),
     budgets_config: Path = typer.Option(Path("configs/budgets.yaml"), help="Budget limits YAML"),
     seed: int = typer.Option(42, help="Must match the campaign's --seed"),
+    scope_key_override: str | None = typer.Option(
+        None,
+        "--scope-key",
+        help="Advanced override of the derived scope key (normally computed from "
+        "--dataset-manifest/--funnel-config/--seed via scope_key_for). Its manifest_hash "
+        "component (the part before the first ':') MUST match _hash_manifest(manifest) for the "
+        "manifest actually loaded via --dataset-manifest above, or this hard-errors -- an "
+        "unchecked override could silently check one manifest's archive champion while labeling "
+        "the report with a DIFFERENT manifest's scope, an inconsistency that would otherwise be "
+        "invisible in the output.",
+    ),
 ) -> None:
     """Phase 4.3 (docs/ROADMAP.md): run the held-out DR25-style reliability check on demand
     against a scope's current archive champion -- inverted/scrambled REAL (non-injected)
@@ -849,6 +860,7 @@ def reliability_check_command(
         persist_reliability_check,
         run_reliability_check,
     )
+    from meridia.evolution.loop import _hash_manifest
 
     funnel_config = load_funnel_config(funnel_config_path)
     selection_config = (
@@ -858,7 +870,24 @@ def reliability_check_command(
     )
     budgets = load_budgets(budgets_config)
     manifest = DatasetManifest.load(dataset_manifest)
-    scope_key = scope_key_for(manifest, funnel_config, seed)
+
+    if scope_key_override is not None:
+        override_manifest_hash = scope_key_override.split(":", 1)[0]
+        actual_manifest_hash = _hash_manifest(manifest)
+        if override_manifest_hash != actual_manifest_hash:
+            typer.echo(
+                f"--scope-key {scope_key_override!r}: its manifest_hash component "
+                f"({override_manifest_hash}) does not match _hash_manifest(manifest) for the "
+                f"manifest loaded from {dataset_manifest} ({actual_manifest_hash}). Refusing to "
+                "proceed -- this would silently check one manifest's champion under a scope "
+                "labeled for a different manifest. Pass the --dataset-manifest that actually "
+                "produced this scope key.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        scope_key = scope_key_override
+    else:
+        scope_key = scope_key_for(manifest, funnel_config, seed)
     typer.echo(f"Scope: {scope_key}")
 
     store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
@@ -872,7 +901,7 @@ def reliability_check_command(
         seed,
         selection_config.q,
         funnel_config.per_star_timeout_seconds,
-        budgets.max_generation_runtime_minutes * 60.0,
+        budgets.reliability_check_max_seconds,
         workers=budgets.max_concurrent_evaluations_per_candidate,
     )
     if report is None:

@@ -255,6 +255,12 @@ class ArchiveEntry:
     reeval_pauc: float | None = None
     reeval_candidate_id: int | None = None
     reeval_at: str | None = None
+    # Phase 5.0 (docs/ROADMAP.md): the most recent reeval ATTEMPT's outcome ('ok', or one of
+    # champion_reeval.py's failure _OUTCOMES) -- distinct from the fields above, which only ever
+    # get written on a genuinely successful reeval. None means "never attempted" (covers both a
+    # legacy pre-migration row and a row with no reeval attempt at all). See
+    # champion_reeval.py::classify_reeval_gap.
+    reeval_status: str | None = None
 
     @property
     def is_baseline(self) -> bool:

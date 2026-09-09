@@ -114,12 +114,15 @@ def reevaluate_champion(
     # mislabel a genuine sandbox crash/timeout on the fresh re-eval seed as the benign
     # "gate_rejected" outcome (didn't clear stage2's gate) and silently discard the error message.
     if funnel_result.error:
+        store.update_archive_reeval_status(archive_id, "error")
         return ChampionReevalResult(outcome="error")
     if funnel_result.stage3_raw_rows is None:
+        store.update_archive_reeval_status(archive_id, "gate_rejected")
         return ChampionReevalResult(outcome="gate_rejected")
 
     reeval_fitness = compute_fitness(funnel_result.stage3_raw_rows, q)
     if reeval_fitness is None:
+        store.update_archive_reeval_status(archive_id, "no_signature")
         return ChampionReevalResult(outcome="no_signature")
     reeval_pauc = partial_auc(funnel_result.stage3_raw_rows, q)
 
@@ -154,3 +157,68 @@ def reevaluate_champion(
         pauc=reeval_pauc,
         stage3_raw_rows=funnel_result.stage3_raw_rows,
     )
+
+
+_FAILURE_STATUSES = ("error", "gate_rejected", "no_signature")
+
+
+@dataclass
+class ReevalGapStatus:
+    """The result of `classify_reeval_gap` -- how a single archive row's reeval state should be
+    reported, computed defensively rather than trusting `reeval_fitness`/`fitness` at face value.
+    `state` is one of: 'never_attempted', 'failed', 'stale', 'ok'."""
+
+    state: str
+    gap: float | None = None  # only set when state == 'ok' and both fitness values are known
+    detail: str | None = None  # the persisted reeval_status, only set when state == 'failed'
+
+
+def classify_reeval_gap(row: dict) -> ReevalGapStatus:
+    """Phase 5.0 (docs/ROADMAP.md): the single source of truth for turning one archive row's raw
+    `fitness`/`reeval_fitness`/`reeval_candidate_id`/`candidate_id`/`reeval_status` columns into a
+    reportable state -- shared by `run_health.py`'s `analyze-run` reeval section so the CLI and any
+    future caller never independently reimplement (and drift on) this logic.
+
+    Required fix 1 (this PR's own review, see store.py's `update_archive_representative`
+    docstring): under `novelty_mode: grid`, a representative swap can overwrite `fitness` with a
+    NEW representative's value while `reeval_fitness`/`reeval_candidate_id` still point at the OLD
+    representative's re-evaluation. Computing `reeval_fitness - fitness` in that state would
+    silently manufacture a meaningless number (comparing two different candidates' scores). This
+    function refuses to compute a gap unless `reeval_candidate_id == candidate_id` -- i.e. the
+    reeval on file is still for the row's CURRENT representative -- reporting 'stale' instead.
+
+    Required fix 2: `reeval_status` (added alongside this function) makes an ATTEMPTED-but-FAILED
+    reeval ('error'/'gate_rejected'/'no_signature') a distinct, visible state from
+    'never_attempted' -- both previously read as a bare NULL `reeval_fitness`, indistinguishable
+    without this column.
+
+    Priority order (checked in this sequence): 'never_attempted' first (nothing to say about a
+    row that was never touched), then 'failed' (the most recent attempt's outcome takes priority
+    over reporting stale/gap numbers from a possibly-older successful attempt), then 'stale'
+    (only meaningful once we know the last attempt actually succeeded), then 'ok'.
+
+    Backward compatible with rows written before the `reeval_status` column existed: a legacy row
+    with `reeval_status IS NULL` but `reeval_fitness IS NOT NULL` (a real prior successful reeval)
+    is treated as if `reeval_status == 'ok'`, not as 'never_attempted' -- NULL status alone is only
+    'never_attempted' when there is also no reeval_fitness/reeval_candidate_id on file."""
+    reeval_status = row.get("reeval_status")
+    reeval_fitness = row.get("reeval_fitness")
+    reeval_candidate_id = row.get("reeval_candidate_id")
+    candidate_id = row.get("candidate_id")
+    fitness = row.get("fitness")
+
+    if reeval_status is None and reeval_fitness is None and reeval_candidate_id is None:
+        return ReevalGapStatus(state="never_attempted")
+
+    if reeval_status in _FAILURE_STATUSES:
+        return ReevalGapStatus(state="failed", detail=reeval_status)
+
+    # reeval_status == 'ok', or a legacy pre-migration row (NULL status, but a real reeval_fitness
+    # on file) -- either way, the most recent attempt (if we know its outcome) succeeded.
+    if reeval_candidate_id != candidate_id:
+        return ReevalGapStatus(state="stale")
+
+    gap = None
+    if reeval_fitness is not None and fitness is not None:
+        gap = reeval_fitness - fitness
+    return ReevalGapStatus(state="ok", gap=gap)
