@@ -46,7 +46,7 @@ from meridia.evaluation.reliability_transforms import (
 from meridia.evolution.archive import Archive, SelectionConfig
 from meridia.evolution.fitness import matched_fpr_threshold
 from meridia.evolution.funnel import _PreparedStarCache
-from meridia.evolution.store import EvolutionStore
+from meridia.evolution.store import EvolutionStore, resolve_verified_champion
 from meridia.sandbox.runner import run_candidate_in_sandbox
 from meridia.sandbox.validate import validate_candidate_source
 
@@ -166,11 +166,20 @@ def run_reliability_check(
     star_cache: _PreparedStarCache | None = None,
     workers: int = 1,
 ) -> ReliabilityCheckReport | None:
-    """Full orchestration: resolve the champion the SAME way `evaluation/holdout.py::select_entrant`
-    does (`Archive(...).best()` off `store.get_active_archive(scope_key)`, per REQUIRED FIX --
-    never the loop's own `champion_candidate_id`/`champion_source` locals, so the automatic
-    loop-completion call site and the manual CLI command always agree on "the champion"), run it
-    and the trusted BLS baseline through the identical DR25-style battery on VALIDATION stars, and
+    """Full orchestration: resolve the champion via the promotion-gate-verified rule
+    (`evolution/store.py::resolve_verified_champion`, built on `get_resumable_champion` -- see
+    Phase 5.5-A3, docs/ROADMAP.md), per REQUIRED FIX -- never the loop's own
+    `champion_candidate_id`/`champion_source` locals, so the automatic loop-completion call site
+    and the manual CLI command always agree on "the champion". This intentionally DIVERGED from
+    `evaluation/holdout.py::select_entrant` as of 5.5-A3: that entry point still resolves via
+    `Archive(...).best()` (fitness-argmax over `store.get_active_archive(scope_key)`, ignoring
+    promotion-gate outcome) because it's `docs/ENDPOINT.md`'s preregistered rule for the sealed
+    holdout comparison -- this check has no such preregistration constraint and existed
+    specifically to catch a promotion-gate-rejected candidate still being treated as "the
+    champion" elsewhere, so it must not reuse that same resolution. The "always agree with each
+    other" requirement is about this function's own two callers, not about agreeing with
+    `select_entrant`. Run it and the trusted BLS baseline through the identical DR25-style
+    battery on VALIDATION stars, and
     report both in one paired result. Returns `None` if the archive has no sampleable entries at
     all (nothing has ever been seeded into this scope) -- distinct from the champion still being
     the baseline itself, which is reported normally (`champion_is_baseline=True`, `champion` and
@@ -207,10 +216,10 @@ def run_reliability_check(
     archive = Archive(store, scope_key, universe=[], config=selection_config, run_seed=seed)
     if not archive.sampleable():
         return None
-    best = archive.best()
-    champion_is_baseline = best.is_baseline
-    champion_candidate_id = best.candidate_id
-    champion_source = best.source_code
+    champion = resolve_verified_champion(store, scope_key, seed)
+    champion_is_baseline = champion.is_baseline
+    champion_candidate_id = champion.candidate_id
+    champion_source = champion.source_code
 
     errors: list[str] = []
     if not champion_is_baseline:

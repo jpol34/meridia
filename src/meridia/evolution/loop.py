@@ -2502,10 +2502,14 @@ def _run_evolution_locked(
     # cost-capped/budget-stopped run; only a hard kill/uncaught exception skips it, which is
     # acceptable (see SelectionConfig.reliability_check_enabled's docstring). Wrapped broad and
     # non-fatal: this measurement must never fail or block a run's completion. Off by default
-    # (`selection.reliability_check_enabled`); resolves "the champion" via `Archive(...).best()`
-    # off the live store (same rule `evaluation/holdout.py::select_entrant` uses), NOT this
-    # function's own `champion_candidate_id`/`champion_source` locals, so this call site and the
-    # manual `meridia reliability-check` CLI command always agree on what "the champion" means.
+    # (`selection.reliability_check_enabled`); resolves "the champion" via the promotion-gate-
+    # verified rule (`evolution/store.py::resolve_verified_champion`, built on
+    # `get_resumable_champion` -- see Phase 5.5-A3, docs/ROADMAP.md), NOT `Archive(...).best()`
+    # and NOT this function's own `champion_candidate_id`/`champion_source` locals, so this call
+    # site and the manual `meridia reliability-check` CLI command always agree on what "the
+    # champion" means. (`evaluation/holdout.py::select_entrant` still uses `Archive(...).best()`
+    # -- that's `docs/ENDPOINT.md`'s preregistered rule for the sealed holdout comparison, a
+    # deliberate exception, not something this comment's "the champion" claim extends to.)
     if selection.reliability_check_enabled:
         try:
             reliability_report = run_reliability_check(

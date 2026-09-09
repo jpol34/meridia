@@ -16,9 +16,13 @@ redundant work -- and stratifies by observed-event-count:
   - **5.2-B**: each stratum's recall is reported with a Wilson score interval (`wilson_interval`)
     around the point estimate, not just the point estimate alone.
 
-Champion resolution mirrors `evaluation/reliability_check.py`/`evaluation/holdout.py`: always
-`Archive(...).best()` off the live store, never a caller's own locals -- so every entry point
-agrees on "the champion"."""
+Champion resolution mirrors `evaluation/reliability_check.py`: the promotion-gate-verified
+champion (`evolution/store.py::resolve_verified_champion`, built on `get_resumable_champion`),
+never a caller's own locals and never `Archive(...).best()` (Phase 5.5-A3, docs/ROADMAP.md --
+`Archive.best()` is plain fitness-argmax over sampleable archive rows and ignores
+`promotion_attempts` entirely, which let a candidate the promotion gate had explicitly rejected
+be treated as "the champion" by this report). `evaluation/holdout.py::select_entrant` is the one
+deliberate exception -- see that resolution helper's own docstring for why."""
 
 from __future__ import annotations
 
@@ -36,7 +40,7 @@ from meridia.evaluation.real_planet_divergence import (
 )
 from meridia.evaluation.recovery import REAL_RECOVERED_STATUSES
 from meridia.evolution.archive import Archive, SelectionConfig
-from meridia.evolution.store import EvolutionStore
+from meridia.evolution.store import EvolutionStore, resolve_verified_champion
 from meridia.sandbox.runner import run_candidate_in_sandbox
 from meridia.sandbox.validate import validate_candidate_source
 
@@ -220,10 +224,12 @@ def run_real_planet_recall(
     allow_sealed: bool = False,
     tmp_dir_root: Path | None = None,
 ) -> RealPlanetRecallReport | None:
-    """Full 5.2 orchestration: resolve the champion the SAME way `evaluation/holdout.py::
-    select_entrant`/`evaluation/reliability_check.py::run_reliability_check` do (`Archive(...).
-    best()` off the live store), score it against every star in `real_planet_set` (open by
-    default; `allow_sealed=True` required to include the sealed majority, mirroring
+    """Full 5.2 orchestration: resolve the champion the SAME promotion-gate-verified way
+    `evaluation/reliability_check.py::run_reliability_check` does
+    (`evolution/store.py::resolve_verified_champion`, built on `get_resumable_champion` --
+    never `Archive(...).best()`, see that helper's docstring and Phase 5.5-A3,
+    docs/ROADMAP.md), score it against every star in `real_planet_set` (open by default;
+    `allow_sealed=True` required to include the sealed majority, mirroring
     `RealPlanetSet.sealed_stars`'s own gate) via 5.1-D's paired divergence check (which itself
     scores both arms via 5.1-C for matcher parity), and assemble the stratified/banded/CI'd
     report.
@@ -240,10 +246,10 @@ def run_real_planet_recall(
     archive = Archive(store, scope_key, universe=[], config=selection_config, run_seed=seed)
     if not archive.sampleable():
         return None
-    best = archive.best()
-    champion_is_baseline = best.is_baseline
-    champion_candidate_id = best.candidate_id
-    champion_source = best.source_code
+    champion = resolve_verified_champion(store, scope_key, seed)
+    champion_is_baseline = champion.is_baseline
+    champion_candidate_id = champion.candidate_id
+    champion_source = champion.source_code
 
     errors: list[str] = []
     if not champion_is_baseline:

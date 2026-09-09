@@ -144,6 +144,32 @@ def store(tmp_path):
     s.close()
 
 
+def _seed_promoted_champion(store, scope_key, candidate_id, seed=42):
+    """Phase 5.5-A3 (docs/ROADMAP.md): champion resolution now goes through the promotion-gate-
+    verified `get_resumable_champion` (via `resolve_verified_champion`), not
+    `Archive(...).best()` -- an archive row alone (however high its fitness) is no longer enough
+    to make a candidate resolve as "the champion". This seeds the matching `runs`/`generations`
+    rows so `candidate_id` actually resolves, mirroring how a real promotion persists that state
+    (`evolution/loop.py`'s promotion block -> `store.insert_generation`). `manifest_hash`/
+    `funnel_config_hash` are `scope_key`'s own leading two segments (see
+    `resolve_verified_champion`'s docstring for why `seed` is taken separately rather than from
+    `scope_key`'s own trailing segment, which some fixtures below use as a free-form tag)."""
+    manifest_hash, funnel_config_hash, _ = scope_key.split(":", 2)
+    run_id = f"promo-run-{scope_key}"
+    store.insert_run(
+        run_id,
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "test",
+        seed,
+        manifest_hash=manifest_hash,
+        funnel_config_hash=funnel_config_hash,
+    )
+    store.insert_generation(run_id, 1, candidate_id, None, None, True, 1, None)
+
+
 def _seed_archive_entry(store, scope_key, candidate_id, source_code, hypothesis="h"):
     cid = store.insert_candidate(
         generation=1,
@@ -167,6 +193,7 @@ def _seed_archive_entry(store, scope_key, candidate_id, source_code, hypothesis=
         1,
         "run-1",
     )
+    _seed_promoted_champion(store, scope_key, cid)
     return cid
 
 
@@ -374,6 +401,7 @@ def _seed_archive_entry_with_source_len(store, scope_key, source_code, source_le
         1,
         "run-1",
     )
+    _seed_promoted_champion(store, scope_key, cid)
     return cid
 
 
@@ -557,6 +585,97 @@ def test_run_reliability_check_workers_still_respects_wall_clock_budget(store, m
     assert report is not None
     assert report.budget_exhausted is True
     assert report.n_stars_evaluated == 0
+
+
+def test_run_reliability_check_rejected_high_fitness_candidate_is_not_champion(store, monkeypatch):
+    """Phase 5.5-A3 (docs/ROADMAP.md): reproduces the candidate_id=245 incident -- a candidate
+    whose promotion attempt was explicitly REJECTED (`promotion_attempts.promoted=0`,
+    `pauc_regression_flagged=1`) but still has the highest fitness in the archive (exactly what
+    `Archive.best()` would have returned as "the champion"). `run_reliability_check` must resolve
+    the champion as still the BLS baseline, never sandbox the rejected candidate's source."""
+    scope_key = "mh:fh:rejected245"
+    manifest_hash, funnel_config_hash, _ = scope_key.split(":", 2)
+    rejected_source = "def detect(): return 0.01  # degenerate fallback"
+    rejected_id = store.insert_candidate(
+        generation=1,
+        parent_id=None,
+        hypothesis="h",
+        source_code=rejected_source,
+        status="stage3",
+        run_id="run-245",
+    )
+    store.insert_archive_entry(
+        scope_key,
+        "sig-rejected",
+        rejected_id,
+        0.99,
+        0.1,
+        0.9,
+        None,
+        None,
+        len(rejected_source),
+        "active",
+        1,
+        "run-245",
+    )
+    store.insert_promotion_attempt(
+        "run-245",
+        1,
+        rejected_id,
+        None,
+        0.99,
+        0.5,
+        0.49,
+        0.05,
+        True,
+        True,
+        0.01,
+        50,
+        promoted=False,
+        pauc_regression_flagged=True,
+    )
+    store.insert_run(
+        "run-245",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "test",
+        42,
+        manifest_hash=manifest_hash,
+        funnel_config_hash=funnel_config_hash,
+    )
+    # No promotion -> `generations.champion_candidate_id` stays None both generations.
+    store.insert_generation("run-245", 0, None, 0.5, 0.1, False, 0, None)
+    store.insert_generation("run-245", 1, None, 0.5, 0.1, False, 1, None)
+
+    def _unexpected_sandbox(*args, **kwargs):
+        raise AssertionError("the promotion-gate-rejected candidate must never be sandboxed")
+
+    monkeypatch.setattr(reliability_check_module, "run_candidate_in_sandbox", _unexpected_sandbox)
+
+    class _FakeBLS:
+        def detect(self, time, flux, flux_err=None):
+            return _detection_result(1.0)
+
+    monkeypatch.setattr(reliability_check_module, "BLSDetector", _FakeBLS)
+
+    report = run_reliability_check(
+        store,
+        scope_key,
+        SelectionConfig(q=0.1),
+        _manifest(),
+        "unused",
+        42,
+        0.1,
+        5.0,
+        60.0,
+        star_cache=_StubStarCache(),
+    )
+    assert report is not None
+    assert report.champion_is_baseline is True
+    assert report.champion.candidate_id is None
+    assert report.champion.candidate_id != rejected_id
 
 
 # ---------------------------------------------------------------------------- store round trip
