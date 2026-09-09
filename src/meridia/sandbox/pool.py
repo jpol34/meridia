@@ -110,6 +110,42 @@ class _PendingItem:
     timeout_seconds: float
     future: Future
     npz_path: Path | None = None
+    # Phase 3 follow-up (evolution/timeout_scaling.py): optional, called exactly once per item in
+    # the dispatcher thread AFTER prepare_fn returns and BEFORE the deadline is armed, so it can key
+    # off the star's actual prepared array (e.g. its sample count). None (the default) means the
+    # dial is off -- every downstream site falls back to `timeout_seconds` unchanged.
+    timeout_resolver: Callable[[object], float] | None = None
+    # The timeout actually enforced for this item, set once by the dispatcher/inline loop right
+    # before dispatch. None until then. Use `effective_timeout()`, not this field directly, so a
+    # caller can't forget the pre-resolution fallback.
+    resolved_timeout_seconds: float | None = None
+
+    def effective_timeout(self) -> float:
+        return (
+            self.resolved_timeout_seconds
+            if self.resolved_timeout_seconds is not None
+            else self.timeout_seconds
+        )
+
+
+def _resolve_effective_timeout(pending: _PendingItem, time_arr) -> float:
+    """Shared between `CandidateWorkerPool._dispatch_loop` and `_InlineSandboxPool._loop` so the
+    two pools cannot drift on this logic. Called once per item, after `prepare_fn` has produced
+    `time_arr` and before a deadline is armed. A resolver bug (raising, or returning a non-finite/
+    non-positive value) must never lose an item -- this runs with no enclosing try/except at its
+    call sites, same lesson as `_materialize_npz`'s own comment -- so it degrades to the flat
+    `pending.timeout_seconds` rather than propagating. Explicitly rejects +inf/-inf, not just NaN
+    and non-positive values -- a resolver bug returning inf would otherwise arm a deadline that
+    never fires, hanging whatever waits on this item's future indefinitely."""
+    if pending.timeout_resolver is None:
+        return pending.timeout_seconds
+    try:
+        resolved = float(pending.timeout_resolver(time_arr))
+    except Exception:  # noqa: BLE001 -- degrade to the flat timeout, never lose the item
+        return pending.timeout_seconds
+    if not (0.0 < resolved < float("inf")):  # non-positive, NaN, or +-inf
+        return pending.timeout_seconds
+    return resolved
 
 
 @dataclass
@@ -229,6 +265,8 @@ class CandidateWorkerPool:
         item: tuple,
         prepare_fn: Callable[[tuple], tuple],
         timeout_seconds: float,
+        *,
+        timeout_resolver: Callable[[object], float] | None = None,
     ) -> Future:
         """`item`: a (star_entry, case, sd) work item, opaque to the pool. `prepare_fn(item)` must
         return `(time_arr, case_flux, flux_err, case_flux_result)`, raising on infra failure
@@ -237,13 +275,19 @@ class CandidateWorkerPool:
         items up front doesn't serialize their flux preparation onto the calling thread before
         dispatch can overlap. Resolves to `(entry, case, sd, case_flux_result, sandbox_result)` on
         success/crash, or `None` on a prepare failure (skip -- same contract `_eval_one` used to
-        return) or if the item never dispatches (pool shutting down)."""
+        return) or if the item never dispatches (pool shutting down).
+
+        `timeout_resolver` (evolution/timeout_scaling.py): optional, `(time_arr) -> seconds`,
+        called once per item after `prepare_fn` resolves and before the deadline is armed. None
+        (the default) is the exact pre-existing behavior -- `timeout_seconds` is used unchanged."""
         self.start()  # lazy -- first real submit() is what actually spawns worker subprocesses
         with self._id_lock:
             self._next_id += 1
             item_id = self._next_id
         future: Future = Future()
-        pending = _PendingItem(item_id, item, prepare_fn, timeout_seconds, future)
+        pending = _PendingItem(
+            item_id, item, prepare_fn, timeout_seconds, future, timeout_resolver=timeout_resolver
+        )
         self._queue.put(pending)
         return future
 
@@ -303,9 +347,11 @@ class CandidateWorkerPool:
                     pending.future.set_result(None)
                 continue
 
+            pending.resolved_timeout_seconds = _resolve_effective_timeout(pending, time_arr)
+
             with slot.lock:
                 slot.current = pending
-                slot.deadline = time_module.monotonic() + pending.timeout_seconds
+                slot.deadline = time_module.monotonic() + pending.effective_timeout()
 
             sandbox_result = self._dispatch_to_worker(slot, pending, npz_path)
 
@@ -383,12 +429,13 @@ class CandidateWorkerPool:
     def _dispatch_to_worker(
         self, slot: _WorkerSlot, pending: _PendingItem, npz_path: Path
     ) -> SandboxResult | None:
+        dispatch_start = time_module.monotonic()
         request = {"item_id": pending.item_id, "input_path": str(npz_path)}
         try:
             slot.proc.stdin.write(json.dumps(request) + "\n")
             slot.proc.stdin.flush()
         except (BrokenPipeError, OSError):
-            return self._handle_dead_worker(slot, pending)
+            return self._handle_dead_worker(slot, pending, time_module.monotonic() - dispatch_start)
 
         start = time_module.monotonic()
         line = slot.stdout_reader.readline()
@@ -396,7 +443,7 @@ class CandidateWorkerPool:
             # EOF: worker died (killed by the monitor thread on timeout/RSS breach, or crashed
             # on its own). The monitor thread's `_handle_dead_worker` may already have resolved
             # this future via the timeout path; guard against double-resolution there.
-            return self._handle_dead_worker(slot, pending)
+            return self._handle_dead_worker(slot, pending, time_module.monotonic() - dispatch_start)
 
         response = json.loads(line)
         elapsed = response.get("elapsed_seconds", time_module.monotonic() - start)
@@ -450,7 +497,9 @@ class CandidateWorkerPool:
             stderr_truncated=bool(response.get("stderr_truncated")),
         )
 
-    def _handle_dead_worker(self, slot: _WorkerSlot, pending: _PendingItem) -> None:
+    def _handle_dead_worker(
+        self, slot: _WorkerSlot, pending: _PendingItem, elapsed_seconds: float
+    ) -> None:
         """The worker behind `slot` is gone (killed by the monitor thread, or crashed on its
         own). Resolve `pending`'s future (idempotent -- the monitor thread's timeout handler may
         have already done this), then either respawn a replacement worker into this slot (pool
@@ -460,8 +509,22 @@ class CandidateWorkerPool:
         (must-fix from adversarial review): without this gate, `kill_all_active_sandboxes()`
         (Ctrl-C) kills every pool worker, every dispatcher observes death, and -- absent the
         gate -- every dispatcher would respawn a fresh worker, silently reintroducing the exact
-        "Ctrl-C doesn't actually stop everything" bug PR #29 fixed."""
+        "Ctrl-C doesn't actually stop everything" bug PR #29 fixed.
+
+        `elapsed_seconds` is the caller's own wall-clock measurement of how long THIS dispatch
+        attempt actually took (from `_dispatch_to_worker`'s `dispatch_start`) -- reached via a
+        genuine crash (broken pipe / EOF), which can die in a fraction of a second, not only via a
+        real timeout. Reported as `min(pending.effective_timeout(), elapsed_seconds)`: bounded
+        above by the item's own deadline (a monitor-thread-driven timeout kill's measured elapsed
+        can very slightly exceed the deadline due to the poll interval, and the deadline is the
+        more meaningful number in that case), but otherwise the real wall clock -- a fast crash no
+        longer gets charged a full timeout's worth of runtime budget it never actually spent
+        (found in adversarial review: with per-item timeouts now scaling up to 150s, blindly
+        charging the full effective timeout on every crash would inflate `max_candidate_runtime_
+        seconds` accounting far more than the pre-existing flat-20s version of this same
+        approximation ever did)."""
         shutting_down = self._shutting_down.is_set()
+        charged_seconds = min(pending.effective_timeout(), elapsed_seconds)
         if not pending.future.done():
             pending.future.set_result(
                 (
@@ -476,7 +539,7 @@ class CandidateWorkerPool:
                         else "sandbox worker killed by pool shutdown",
                         not shutting_down,
                         False,
-                        pending.timeout_seconds,
+                        charged_seconds,
                         killed_by_shutdown=shutting_down,
                     ),
                 )
@@ -526,7 +589,7 @@ class CandidateWorkerPool:
                                     error,
                                     timed_out,
                                     rss_exceeded,
-                                    pending.timeout_seconds,
+                                    pending.effective_timeout(),
                                 ),
                             )
                         )
@@ -622,11 +685,20 @@ class _InlineSandboxPool:
         item: tuple,
         prepare_fn: Callable[[tuple], tuple],
         timeout_seconds: float,
+        *,
+        timeout_resolver: Callable[[object], float] | None = None,
     ) -> Future:
         with self._id_lock:
             self._next_id += 1
         future: Future = Future()
-        pending = _PendingItem(self._next_id, item, prepare_fn, timeout_seconds, future)
+        pending = _PendingItem(
+            self._next_id,
+            item,
+            prepare_fn,
+            timeout_seconds,
+            future,
+            timeout_resolver=timeout_resolver,
+        )
         self._queue.put(pending)
         return future
 
@@ -659,12 +731,13 @@ class _InlineSandboxPool:
                 if not pending.future.done():
                     pending.future.set_result(None)
                 continue
+            pending.resolved_timeout_seconds = _resolve_effective_timeout(pending, time_arr)
             sandbox_result = self._sandbox_fn(
                 self._candidate_source,
                 time_arr,
                 case_flux,
                 flux_err,
-                timeout_seconds=pending.timeout_seconds,
+                timeout_seconds=pending.effective_timeout(),
                 tmp_dir_root=self._tmp_dir_root,
             )
             if not pending.future.done():

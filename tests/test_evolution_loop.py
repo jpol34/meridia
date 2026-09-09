@@ -652,6 +652,30 @@ def test_scope_key_changes_with_stage3_injection_seeds():
     )
 
 
+def test_scope_key_changes_with_timeout_scaling_config():
+    """Deliberately the OPPOSITE test from PropertyCheckConfig's scope-key EXCLUSION test
+    (test_property_check_config_does_not_affect_scope_key): timeout_scaling is a NESTED
+    FunnelConfig field, not a sibling config excluded from _hash_funnel_config, because it changes
+    which items get killed and therefore feeds F(q)/pauc/promotion directly -- an adversarial plan
+    review caught that excluding it (the PropertyCheckConfig pattern) would let dial-on and
+    dial-off runs share one archive scope and mix stage3 rows scored under two different timeout
+    regimes into one promotion history. This test pins the field IN the hash, not out of it."""
+    from meridia.evolution.timeout_scaling import TimeoutScalingConfig
+
+    manifest = _manifest()
+    base = FunnelConfig(min_champion_margin=0.0625)
+    scaled = base.model_copy(
+        update={"timeout_scaling": TimeoutScalingConfig(enabled=True, max_timeout_seconds=150.0)}
+    )
+
+    assert loop_module.scope_key_for(manifest, base, seed=1) != loop_module.scope_key_for(
+        manifest, scaled, seed=1
+    )
+    assert loop_module.scope_key_for(manifest, base, seed=1) == loop_module.scope_key_for(
+        manifest, base.model_copy(), seed=1
+    )
+
+
 def test_stage0_rejection_reason_is_persisted(monkeypatch, store):
     """Regression test: a live run once left stage0-rejected candidates with no queryable
     record of *why* (recall_by_case is empty, so the metrics-insertion loop never ran) --

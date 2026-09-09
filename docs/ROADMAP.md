@@ -24,8 +24,12 @@ not satisfy the actual goal. Three concrete implications threaded through this r
 
 ## Confirmed facts about the current data regime (verified against the actual dataset this session)
 
-- **Single TESS sector per star** (one ~27-day window, 2-minute SPOC cadence) — not multi-sector
-  stitched data.
+- **Single TESS sector per star** (one ~27-day window) — not multi-sector stitched data. Cadence is
+  **not uniformly 2-minute**, however (corrected 2026-09-09): 12 of the 150 stars in
+  `datasets/smoke.json` (8%) are TESS 20-second fast-cadence products (`a_fast` in their cache
+  path), carrying ~109,000-118,000 samples versus ~20,000 for a normal 2-minute-cadence star — a
+  ~5.5-6x density difference. This was previously undocumented and mattered in practice: Phase
+  3.3's cadence-aware timeout-scaling entry below explains why.
 - **Search range: 0.5-15 day periods.** At P=0.5d a star has ~50+ observed transits; at P=15d, 1-2.
   Much of the "weak" difficulty tier (15.8% recall) likely lives at the few-transit end.
 - **Injection geometry is realistic on some axes, fixed/exploitable on others** (`sampling.py`,
@@ -212,6 +216,25 @@ artifacts that would silently corrupt any of the later phases if left in place.
   (per-stage source hashes, failure-artifact storage, real-planet validation results — see Phase 5),
   larger `population`/`max_concurrent_candidates`/`generations` configs, whatever the above phases
   require. Treat the current schema as a first draft, not a constraint.
+- **3.5 Cadence-aware per-item sandbox timeout** (found live during the Phase 3 B1 re-gate,
+  2026-09-08/09 — see RESEARCH_LOG.md's dated entry for the full numbers). `per_star_timeout_seconds`
+  is a flat 20.0s wall-clock kill applied identically to every star, but ~8% of stars are TESS
+  fast-cadence products with ~5.5-6x the sample count of a normal star (see the corrected data-regime
+  note above) and disproportionately cross that timeout regardless of which candidate is being
+  evaluated — a harness bias against algorithmic thoroughness on that 8%, not a candidate defect.
+  `evolution/timeout_scaling.py::FunnelConfig.timeout_scaling` ships an off-by-default dial that
+  scales the timeout with each star's own sample count (floor = today's flat value, so it can only
+  move items away from the timeout; ceiling = an absolute 150.0s so a runaway item still can't hold
+  a worker indefinitely). Deliberately a NESTED `FunnelConfig` field, not a separate sibling config
+  excluded from the scope-key hash the way `PropertyCheckConfig` is — a timeout dial changes which
+  items become crashed/not_recovered rows feeding `F(q)`/`pauc`/promotion, so it must participate in
+  the same archive scope key every other funnel-shape field does, unlike a property check (which only
+  filters already-broken candidates at stage1). **Revisit trigger: reopen only once a dedicated
+  two-arm A/B gate has run with `enabled: true` on one arm** and reported `at_or_above_timeout`
+  falling with no star's timeout decreased — `scripts/benchmark_eval_throughput.py`'s
+  `at_or_above_timeout` statistic compares against one flat scalar today and needs its own per-item
+  rework first (see that script's comment). Status as of this commit: gate NOT YET RUN, benchmark
+  rework NOT YET BUILT. Do not flip `enabled: true` in any shipped config until both exist.
 
 ## Phase 4 — Evaluation-methodology integrity (new phase, from the injection-recovery-validity review)
 
@@ -238,8 +261,10 @@ both splits share the same injection generator.
 ## Phase 5 — Real-world validation (directly serves the actual goal, not deferred)
 
 - **5.1 Assemble a frozen real-confirmed-planet test set**: a modest number (50-100) of real TESS
-  single-sector 2-minute light curves with confirmed TOIs, spanning the depth/SNR/event-count range
-  this project cares about. Score milestone champions against it. Track divergence between synthetic-
+  single-sector light curves with confirmed TOIs, spanning the depth/SNR/event-count range this
+  project cares about — record each star's actual cadence explicitly rather than assume 2-minute
+  uniformly (the smoke set is not uniform; see the corrected data-regime note above). Score
+  milestone champions against it. Track divergence between synthetic-
   injection recall and real-planet recall as the primary "are we overfitting to the harness" signal —
   per the injection-recovery-validity research, this is the check a same-generator dev/val split cannot
   provide.

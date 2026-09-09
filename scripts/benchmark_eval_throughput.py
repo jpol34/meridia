@@ -336,6 +336,15 @@ def _run_once(
     # `at_or_above_timeout` must not increase across a change under test. `near_timeout_band` is
     # the early-warning population: items close enough that a little more contention pushes them
     # over. Report both, before and after, and record the delta in the PR.
+    # NOTE (Phase 3 follow-up, evolution/timeout_scaling.py): this histogram compares every item's
+    # elapsed_seconds against ONE flat `timeout_seconds` scalar. That is meaningless once
+    # `FunnelConfig.timeout_scaling.enabled` is on, since each star can then have its own effective
+    # deadline (see sandbox/pool.py's per-item timeout_resolver) -- "at or above timeout" would need
+    # to compare each item's elapsed_seconds against ITS OWN resolved timeout, not this single
+    # constant. This script must be reworked to do that per-item comparison BEFORE it can be used to
+    # authorize flipping timeout_scaling.enabled on for a real gate -- see timeout_scaling.py's
+    # module docstring for the full revisit trigger. Not built as part of shipping the (currently
+    # disabled) dial itself.
     band_low = timeout_seconds * 0.75
     at_or_above = [e for e in elapsed if e >= timeout_seconds]
     near_band = [e for e in elapsed if band_low <= e < timeout_seconds]

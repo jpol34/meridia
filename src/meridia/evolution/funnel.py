@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from meridia.data.download import DownloadError, download_light_curve
@@ -27,6 +27,7 @@ from meridia.evolution.property_checks import (
     check_time_shift,
     format_property_violations,
 )
+from meridia.evolution.timeout_scaling import TimeoutScalingConfig, make_timeout_resolver
 from meridia.injection.inject import inject_transit
 from meridia.injection.sampling import (
     _transit_duration_days,
@@ -375,6 +376,15 @@ class FunnelConfig(BaseModel):
     # byte-identical scores (control input never varied with seed) -- k copies of the same 27
     # numbers, not k times the information. Injected cases are unaffected by this dial.
     stage3_control_seeds: int = 8
+    # Phase 3 follow-up (docs/ROADMAP.md, evolution/timeout_scaling.py): cadence-aware per-item
+    # sandbox timeout, OFF by default (byte-identical to today's flat `per_star_timeout_seconds`
+    # for every star). Deliberately a NESTED field here, not a separate sibling config excluded
+    # from `_hash_funnel_config` the way `PropertyCheckConfig` is -- this dial changes which
+    # sandbox calls get killed and therefore which items become crashed/not_recovered rows feeding
+    # F(q)/pauc/promotion, so it must participate in the same scope key every other funnel-shape
+    # field does. See timeout_scaling.py's module docstring for the full rationale and revisit
+    # trigger before ever setting `enabled: true`.
+    timeout_scaling: TimeoutScalingConfig = Field(default_factory=TimeoutScalingConfig)
 
 
 def load_funnel_config(path: Path) -> FunnelConfig:
@@ -720,8 +730,17 @@ def _run_stage(
             )
         )
 
+    timeout_resolver = make_timeout_resolver(
+        funnel_config.per_star_timeout_seconds, funnel_config.timeout_scaling
+    )
     futures = [
-        pool.submit(item, _prepare, funnel_config.per_star_timeout_seconds) for item in work_items
+        pool.submit(
+            item,
+            _prepare,
+            funnel_config.per_star_timeout_seconds,
+            timeout_resolver=timeout_resolver,
+        )
+        for item in work_items
     ]
 
     for future in as_completed(futures):
@@ -951,18 +970,23 @@ def _run_property_probes(
         entry, _case, sd = item
         return star_cache.get_or_prepare_case_flux(entry, easy_case, seed, seed, cache_dir, None)
 
+    probe_timeout_resolver = make_timeout_resolver(
+        funnel_config.per_star_timeout_seconds, funnel_config.timeout_scaling
+    )
     futures: dict[str, object] = {}
     if property_config.time_shift_enabled:
         futures["shift"] = pool.submit(
             (target_entry, shift_case, seed),
             _prepare_shift,
             funnel_config.per_star_timeout_seconds,
+            timeout_resolver=probe_timeout_resolver,
         )
     if property_config.determinism_enabled:
         futures["repeat"] = pool.submit(
             (target_entry, repeat_case, seed),
             _prepare_repeat,
             funnel_config.per_star_timeout_seconds,
+            timeout_resolver=probe_timeout_resolver,
         )
 
     results: dict[str, tuple | None] = {}

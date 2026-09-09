@@ -159,7 +159,7 @@ class _FakeDeadWorkerPool:
     thread-based fallback every other test here exercises) never produces this combination, so it
     can only be reproduced with a fake pool shaped like the real subprocess pool's contract."""
 
-    def submit(self, item, prepare_fn, timeout_seconds):
+    def submit(self, item, prepare_fn, timeout_seconds, *, timeout_resolver=None):
         entry, case, sd = item
         future = Future()
         future.set_result(
@@ -1760,6 +1760,172 @@ def test_property_check_disabled_config_is_also_a_noop(monkeypatch, make_synthet
     assert count["n"] == 43
 
 
+def test_timeout_scaling_disabled_by_default_is_a_noop_on_the_effective_timeout(
+    monkeypatch, make_synthetic_light_curve
+):
+    """Off by default -- confirms the resolver-plumbed-through-run_funnel path is a genuine no-op
+    end to end (not just at the pure-function level, see test_timeout_scaling.py), by recording
+    the ACTUAL timeout_seconds every sandbox call receives and asserting it's always exactly the
+    flat FunnelConfig.per_star_timeout_seconds, regardless of each star's array length."""
+    seen_timeouts = []
+
+    def fake_clean(lc_tic_id, sigma=5.0):
+        # "long" gets an array 6x the length of "short" -- the fast-cadence ratio found live.
+        n = 118_000 if lc_tic_id == "long" else 20_000
+        time = np.arange(0.0, 27.0, 27.0 / n)
+        flux = np.ones_like(time)
+        flux_err = np.full_like(time, 0.0005)
+        return (
+            time,
+            flux,
+            flux_err,
+            CleaningReport(
+                version="1.0.0",
+                n_points_in=len(time),
+                n_points_out=len(time),
+                n_nan_removed=0,
+                n_sigma_clipped=0,
+                normalization="median",
+            ),
+        )
+
+    def fake_sandbox(source, time, flux, flux_err, timeout_seconds, **kwargs):
+        seen_timeouts.append((len(time), timeout_seconds))
+        candidate = Candidate(
+            period_days=_FIXED_PERIOD,
+            epoch_btjd=0.0,
+            duration_days=0.1,
+            depth_ppm=100.0,
+            score=1.0,
+            rank=1,
+        )
+        result = DetectionResult(
+            detector_name="fake",
+            detector_version="0.1",
+            candidates=[candidate],
+            runtime_seconds=0.0,
+            metadata={},
+        )
+        return SandboxResult(result, None, False, False, 0.01)
+
+    def fake_sample_base_params(tic_id, time, seed):
+        return InjectionParams(
+            period_days=_FIXED_PERIOD,
+            rp_rs=0.1,
+            t0_btjd=float(time[0]) + 0.5,
+            inclination_deg=89.0,
+            a_rs=10.0,
+            seed=seed,
+        )
+
+    monkeypatch.setattr(
+        fn_module, "download_light_curve", lambda tic_id, cache_dir, sector=None: (tic_id, None)
+    )
+    monkeypatch.setattr(fn_module, "clean_light_curve", fake_clean)
+    monkeypatch.setattr(fn_module, "sample_base_params", fake_sample_base_params)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake_sandbox)
+
+    manifest = _manifest(["short", "long"], ["short", "long"])
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2, per_star_timeout_seconds=20.0),
+        300.0,
+        champion_recall_score=None,
+    )
+
+    assert seen_timeouts, "no sandbox calls recorded"
+    assert {t for _n, t in seen_timeouts} == {20.0}  # every call, regardless of array length
+
+
+def test_timeout_scaling_enabled_gives_the_long_array_a_larger_timeout(
+    monkeypatch, make_synthetic_light_curve
+):
+    """The positive case: with timeout_scaling.enabled=True, the "long" (fast-cadence-like) star's
+    sandbox calls get a larger timeout_seconds than the "short" star's, and the short star's stays
+    at exactly the flat base (floor behavior)."""
+    from meridia.evolution.timeout_scaling import TimeoutScalingConfig
+
+    seen_timeouts = []
+
+    def fake_clean(lc_tic_id, sigma=5.0):
+        n = 118_000 if lc_tic_id == "long" else 20_000
+        time = np.arange(0.0, 27.0, 27.0 / n)
+        flux = np.ones_like(time)
+        flux_err = np.full_like(time, 0.0005)
+        return (
+            time,
+            flux,
+            flux_err,
+            CleaningReport(
+                version="1.0.0",
+                n_points_in=len(time),
+                n_points_out=len(time),
+                n_nan_removed=0,
+                n_sigma_clipped=0,
+                normalization="median",
+            ),
+        )
+
+    def fake_sandbox(source, time, flux, flux_err, timeout_seconds, **kwargs):
+        seen_timeouts.append((len(time), timeout_seconds))
+        candidate = Candidate(
+            period_days=_FIXED_PERIOD,
+            epoch_btjd=0.0,
+            duration_days=0.1,
+            depth_ppm=100.0,
+            score=1.0,
+            rank=1,
+        )
+        result = DetectionResult(
+            detector_name="fake",
+            detector_version="0.1",
+            candidates=[candidate],
+            runtime_seconds=0.0,
+            metadata={},
+        )
+        return SandboxResult(result, None, False, False, 0.01)
+
+    def fake_sample_base_params(tic_id, time, seed):
+        return InjectionParams(
+            period_days=_FIXED_PERIOD,
+            rp_rs=0.1,
+            t0_btjd=float(time[0]) + 0.5,
+            inclination_deg=89.0,
+            a_rs=10.0,
+            seed=seed,
+        )
+
+    monkeypatch.setattr(
+        fn_module, "download_light_curve", lambda tic_id, cache_dir, sector=None: (tic_id, None)
+    )
+    monkeypatch.setattr(fn_module, "clean_light_curve", fake_clean)
+    monkeypatch.setattr(fn_module, "sample_base_params", fake_sample_base_params)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake_sandbox)
+
+    manifest = _manifest(["short", "long"], ["short", "long"])
+    funnel_config = FunnelConfig(
+        stage1_n_dev_stars=2,
+        per_star_timeout_seconds=20.0,
+        timeout_scaling=TimeoutScalingConfig(
+            enabled=True, reference_samples=20_000, max_timeout_seconds=150.0
+        ),
+    )
+    run_funnel(
+        _VALID_CANDIDATE_SOURCE, manifest, ".", 1, funnel_config, 300.0, champion_recall_score=None
+    )
+
+    assert seen_timeouts
+    short_timeouts = {t for n, t in seen_timeouts if n == 20_000}
+    long_timeouts = {t for n, t in seen_timeouts if n == 118_000}
+    assert short_timeouts == {20.0}
+    assert long_timeouts
+    assert all(t > 20.0 for t in long_timeouts)
+    assert all(t == pytest.approx(118.0) for t in long_timeouts)
+
+
 def test_constant_score_rejects_at_stage1_and_stage2_never_invoked(
     monkeypatch, make_synthetic_light_curve
 ):
@@ -1927,7 +2093,7 @@ class _RecordingProbePool:
     def __init__(self):
         self.submitted_items: list[tuple] = []
 
-    def submit(self, item, prepare_fn, timeout_seconds):
+    def submit(self, item, prepare_fn, timeout_seconds, *, timeout_resolver=None):
         self.submitted_items.append(item)
         entry, case, sd = item
         _time_arr, _case_flux, _flux_err, case_flux_result = prepare_fn(item)
