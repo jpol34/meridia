@@ -2279,6 +2279,84 @@ def test_resume_resumes_orphaned_pending_candidate_without_new_llm_call(monkeypa
     assert orphan_status != "pending"
 
 
+def test_resume_one_candidate_threads_approach_axis_from_orphan_row(monkeypatch, store):
+    """Regression (found by /code-review on PR #80): the orphan/resume path must normalize and
+    thread `approach_axis` from the persisted candidate row into the resumed candidate's
+    `_CandidateEvalResult` -- previously it silently fell back to UNSPECIFIED_AXIS even though the
+    DB row already held the real value from the original (crashed) attempt's `insert_candidate`
+    call, which would make grid-novelty admission diverge before vs. after a restart on identical
+    data. `orphan["approach_axis"]` is re-normalized here (not re-extracted -- there is no LLM
+    response to extract from on a resume)."""
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+
+    orphan = {
+        "id": store.insert_candidate(
+            1, None, "orphan hypothesis", "ORPHAN_SOURCE", "pending", approach_axis="search"
+        ),
+        "source_code": "ORPHAN_SOURCE",
+        "hypothesis": "orphan hypothesis",
+        "approach_axis": "search",
+    }
+    result = loop_module._resume_one_candidate(
+        gen=1,
+        orphan=orphan,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        store=store,
+        budgets=Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0),
+        funnel_config=FunnelConfig(),
+        baseline_dev_score=None,
+        baseline_val_recall=[],
+        log=lambda msg: None,
+        run_id="run-1",
+        star_cache=None,
+    )
+    assert result.approach_axis == "search"
+
+
+def test_resume_one_candidate_normalizes_missing_or_legacy_approach_axis(monkeypatch, store):
+    """A legacy/never-set orphan row (approach_axis absent or NULL) must fold to
+    UNSPECIFIED_AXIS via normalize_approach_axis, not crash or leave a raw None on the result."""
+    from meridia.llm.directions import UNSPECIFIED_AXIS
+
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+
+    orphan = {
+        "id": store.insert_candidate(1, None, "orphan hypothesis", "ORPHAN_SOURCE", "pending"),
+        "source_code": "ORPHAN_SOURCE",
+        "hypothesis": "orphan hypothesis",
+        "approach_axis": None,
+    }
+    result = loop_module._resume_one_candidate(
+        gen=1,
+        orphan=orphan,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        store=store,
+        budgets=Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0),
+        funnel_config=FunnelConfig(),
+        baseline_dev_score=None,
+        baseline_val_recall=[],
+        log=lambda msg: None,
+        run_id="run-1",
+        star_cache=None,
+    )
+    assert result.approach_axis == UNSPECIFIED_AXIS
+
+
+def test_get_orphaned_pending_candidates_select_includes_approach_axis(store):
+    """The SELECT this PR added `approach_axis` to must actually return it in the row dict."""
+    cid = store.insert_candidate(
+        2, None, "h", "SRC", "pending", run_id="run-x", approach_axis="veto"
+    )
+    orphans = store.get_orphaned_pending_candidates("run-x", 2)
+    assert len(orphans) == 1
+    assert orphans[0]["id"] == cid
+    assert orphans[0]["approach_axis"] == "veto"
+
+
 def test_resume_population_shortfall_only_generates_missing_slots(monkeypatch, store):
     _patch_baseline(monkeypatch)
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))

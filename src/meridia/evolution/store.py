@@ -1918,7 +1918,7 @@ class EvolutionStore:
         `id ASC` purely for deterministic iteration in callers."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, hypothesis, source_code, parent_id, inspiration_ids, slot "
+                "SELECT id, hypothesis, source_code, parent_id, inspiration_ids, slot, approach_axis "
                 "FROM candidates WHERE run_id = ? AND generation = ? AND status = 'pending' "
                 "ORDER BY id ASC",
                 (run_id, generation),

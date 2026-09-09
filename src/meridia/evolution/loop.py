@@ -948,7 +948,14 @@ def _resume_one_candidate(
     that coverage so already-done sandbox evaluations are never re-invoked. Mirrors
     `_evaluate_one_candidate`'s post-funnel bookkeeping exactly via the shared
     `_finalize_candidate_result` helper -- only the pre-funnel LLM-generation/insert_candidate
-    prologue differs (there isn't one)."""
+    prologue differs (there isn't one).
+
+    Phase 3 (docs/ROADMAP.md 3.1): `orphan["approach_axis"]` (from
+    `store.get_orphaned_pending_candidates`'s SELECT) is the value the original, crashed attempt
+    already persisted via `insert_candidate` -- re-normalized here (not re-extracted; there is no
+    LLM response to extract from on a resume) so a resumed candidate's in-memory archive entry
+    matches what a fresh, uninterrupted run would have produced, instead of silently falling back
+    to UNSPECIFIED_AXIS and making grid-novelty admission diverge before vs. after a restart."""
     candidate_id = orphan["id"]
     source_code = orphan["source_code"]
     hypothesis = orphan["hypothesis"]
@@ -1003,7 +1010,14 @@ def _resume_one_candidate(
         )
 
     return _finalize_candidate_result(
-        candidate_id, source_code, hypothesis, funnel_result, store, baseline_val_recall, log
+        candidate_id,
+        source_code,
+        hypothesis,
+        funnel_result,
+        store,
+        baseline_val_recall,
+        log,
+        approach_axis=normalize_approach_axis(orphan.get("approach_axis")),
     )
 
 
