@@ -1831,21 +1831,31 @@ class EvolutionStore:
                 return None
             return (row["manifest_hash"], row["funnel_config_hash"], row["seed"])
 
-    def get_run_config(self, run_id: str) -> tuple[int, str, str | None] | None:
-        """(population, model, prompting_config_hash) as recorded for `run_id` at `insert_run`
-        time -- used by `run_evolution`'s resume path to reject a `--resume` invocation whose
-        `population`/`model` don't match the original run (silently proceeding would shift
-        archive-sampling and per-generation LLM-call semantics mid-run while this row keeps
-        reporting the ORIGINAL config, since resume never re-calls `insert_run`), and to detect a
-        prompting-config change mid-run (`prompting_config_hash` is NULL for any run started
-        before that column existed -- callers must treat NULL as 'unknown, allow', not a
-        mismatch). Returns `None` if `run_id` doesn't exist."""
+    def get_run_config(self, run_id: str) -> tuple[int, str, str | None, str | None] | None:
+        """(population, model, prompting_config_hash, property_check_config_hash) as recorded for
+        `run_id` at `insert_run` time -- used by `run_evolution`'s resume path to reject a
+        `--resume` invocation whose `population`/`model` don't match the original run (silently
+        proceeding would shift archive-sampling and per-generation LLM-call semantics mid-run while
+        this row keeps reporting the ORIGINAL config, since resume never re-calls `insert_run`),
+        and to detect a prompting-config/property-check-config change mid-run (both hash columns
+        are NULL for any run started before the respective column existed -- callers must treat
+        NULL as 'unknown, allow', not a mismatch). Returns `None` if `run_id` doesn't exist."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT population, model, prompting_config_hash FROM runs WHERE run_id = ?",
+                "SELECT population, model, prompting_config_hash, property_check_config_hash "
+                "FROM runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
-            return (row["population"], row["model"], row["prompting_config_hash"]) if row else None
+            return (
+                (
+                    row["population"],
+                    row["model"],
+                    row["prompting_config_hash"],
+                    row["property_check_config_hash"],
+                )
+                if row
+                else None
+            )
 
     def most_recent_different_scope_run(
         self, manifest_hash: str, funnel_config_hash: str, seed: int, exclude_run_id: str

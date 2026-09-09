@@ -42,6 +42,7 @@ from meridia.evolution.loop import (
     run_evolution,
     scope_key_for,
 )
+from meridia.evolution.property_checks import PropertyCheckConfig, load_property_check_config
 from meridia.evolution.store import EvolutionStore
 from meridia.injection.inject import InjectionParams, inject_transit
 from meridia.llm.anthropic_provider import AnthropicProvider, MissingAPIKeyError
@@ -382,6 +383,12 @@ def evolve(
         "--prompting-config",
         help="Phase 1 prompt-content dials YAML (llm/prompt_config.py::PromptingConfig)",
     ),
+    property_check_config_path: Path = typer.Option(
+        Path("configs/property_checks.yaml"),
+        "--property-check-config",
+        help="Phase 3.2 stage1 property/invariant-check dials YAML "
+        "(evolution/property_checks.py::PropertyCheckConfig)",
+    ),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed"),
     output_dir: Path = typer.Option(Path("output/evolve"), help="Where to write the run summary"),
     fresh_start: bool = typer.Option(
@@ -449,6 +456,11 @@ def evolve(
         if prompting_config_path.exists()
         else PromptingConfig()
     )
+    property_check_config = (
+        load_property_check_config(property_check_config_path)
+        if property_check_config_path.exists()
+        else PropertyCheckConfig()
+    )
     pricing = yaml.safe_load(pricing_config.read_text())["models"]
 
     try:
@@ -492,6 +504,7 @@ def evolve(
             pricing,
             selection_config=selection_config,
             prompting_config=prompting_config,
+            property_check_config=property_check_config,
             on_progress=lambda msg: typer.echo(msg),
             fresh_start=fresh_start,
             resume=resume,
