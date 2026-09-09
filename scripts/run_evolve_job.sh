@@ -272,6 +272,16 @@ if ! upload_state; then
     EVOLVE_EXIT_CODE=1
 fi
 
-# --- 9. Stop the sidecar, exit with evolve's real status -----------------------------------------
+# --- 9. Stop the sidecar ---------------------------------------------------------------------
 kill "${SERVE_PID}" 2>/dev/null
+
+# --- 10. Self-clear RUN_MODE back to noop, best-effort ------------------------------------------
+# Uses `railway variables --set ... --skip-deploys`, NOT a plain --set: --skip-deploys updates the
+# stored variable without booting a new deployment, so there is no race with this container's own
+# exit (the earlier rejected design -- see git history / RAILWAY_JOBS.md -- used a plain --set,
+# which triggers a redeploy that could race-kill the container mid-exit). State is already
+# durably uploaded by this point (step 7/8, above), so even a failure here costs nothing but a
+# manual RUN_MODE reset before the next deliberate trigger.
+reset_run_mode_noop "run_evolve_job"
+
 exit "${EVOLVE_EXIT_CODE}"

@@ -7,18 +7,21 @@
 # docstring). Makes ZERO LLM calls -- Anthropic spend from this job is exactly $0.00 regardless
 # of configs/budgets.railway_replay.yaml's (unread) spend-related fields.
 #
-# Safety note on what this script deliberately does NOT do: an earlier design had this script
-# reset RUN_MODE back to "noop" on Railway as its last step (a "self-clearing gate"). Rejected
-# after review: this container has no Railway API client (Dockerfile.evolve installs only `gh`),
-# so that would mean injecting a Railway API token with project-variable-write scope -- more
-# privilege than this job has today, and it contradicts keeping Railway orchestration out of the
-# job entirely. Worse, setting a Railway service variable triggers a new deploy of this same
-# service, which could race-kill this container mid-exit and swallow its real exit code. Instead:
-# RUN_MODE reset stays a manual runbook step (same as run_evolve_job.sh's evolve path already
-# requires), and the one-shot REPLAY_RUN_ID guard below (needs only GH_TOKEN, already required)
-# bounds the cost of a forgotten RUN_MODE=replay to one skipped no-op boot on the next redeploy,
-# never a silently-duplicated billed run.
+# Self-clearing RUN_MODE: an earlier design that reset RUN_MODE back to "noop" as this script's
+# last step was rejected -- Dockerfile.evolve installed no Railway API client, and a plain
+# `railway variables --set` triggers a new deploy of this same service, which could race-kill this
+# container mid-exit and swallow its real exit code. Both objections are now resolved: the image
+# ships a pinned Railway CLI (Dockerfile.evolve), and lib_read_only_assets.sh's
+# `reset_run_mode_noop` uses `--skip-deploys`, which updates the stored variable WITHOUT booting a
+# new deployment -- no race. It is still best-effort and non-fatal (a no-op when RAILWAY_TOKEN is
+# unset), so the manual runbook reset in docs/RAILWAY_JOBS.md remains the fallback, not something
+# this now makes optional to know. The one-shot REPLAY_RUN_ID guard below (needs only GH_TOKEN,
+# already required) still separately bounds the cost of a forgotten RUN_MODE=replay to one skipped
+# no-op boot on the next redeploy, never a silently-duplicated billed run.
 set -uo pipefail
+
+# shellcheck source=scripts/lib_read_only_assets.sh
+. "$(dirname "$0")/lib_read_only_assets.sh"
 
 CACHE_DIR="${CACHE_DIR:-.cache/meridia}"
 REPLAY_CANDIDATE_ID="${REPLAY_CANDIDATE_ID:?REPLAY_CANDIDATE_ID env var is required}"
@@ -219,6 +222,8 @@ if ! gh release upload "${REPLAY_RESULTS_TAG}" "${RESULT_JSON_PATH}" "${LOG_PATH
     REPLAY_EXIT_CODE=1
 fi
 
-# --- 8. Exit with the underlying command's real exit code (or 1 on upload failure) --------------
-# No RUN_MODE reset here -- see this script's header. Manual reset stays a runbook step.
+# --- 8. Self-clear RUN_MODE back to noop, best-effort (see this script's header) ----------------
+reset_run_mode_noop "run_replay_job"
+
+# --- 9. Exit with the underlying command's real exit code (or 1 on upload failure) --------------
 exit "${REPLAY_EXIT_CODE}"

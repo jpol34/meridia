@@ -19,12 +19,52 @@ entrypoint actually does.
 **`RUN_MODE` is one variable on one service — a `replay` job and a population `evolve` run can
 never both be armed at the same time.**
 
-**Resetting `RUN_MODE` back to `noop` after triggering a run is a manual step, not automatic**,
-for both job types. (An earlier design for the replay path tried a self-clearing reset; rejected
-because the job has no Railway API credentials and setting a Railway variable triggers a new
-deploy that can race the container's own exit — see `run_replay_job.sh`'s header comment.) Always
-verify `RUN_MODE` reads back as `noop` after a run, whichever mode you used — a crashed container
-never runs its own cleanup.
+## Deploys must be manual only — GitHub autodeploy must stay OFF for this service
+
+**`evolve-job`'s GitHub source must NOT be autodeploy-connected, in either the `production` or any
+gate-arm environment.** Every deployment of this service — however it was triggered — runs this
+entrypoint, and the entrypoint acts on whatever `RUN_MODE` happens to be set to. Real incident,
+2026-09-09: autodeploy was found enabled on both `production` and `gate-arm-b`, with
+`RUN_MODE=evolve` left armed from a deliberate gate launch — every subsequent `git push`/PR merge
+touching a `watchPatterns`-matched path (`src/**`, `scripts/**`, `configs/**`, etc., per
+`railway.evolve.json`) silently launched another real, billed `evolve` run on both environments.
+Killed live; root cause is documented here so it isn't reintroduced.
+
+This is a **project-level Railway setting**, not something this repo's code can enforce — verify
+it per environment: Service Settings → `evolve-job` → Source (GitHub tab) → confirm autodeploy
+reads **Disabled**. Leaving the GitHub repo *connected* is fine and desired (it's what makes
+"Deploy Latest Commit" available for a deliberate manual trigger) — only the *automatic-on-push*
+behavior must be off. Other services in this project (e.g. a dashboard) are NOT under this rule —
+autodeploy is the right, safe default for anything that doesn't have `evolve-job`'s "boot = maybe
+spend real money" property.
+
+Every real trigger — `evolve`, `replay`, or any other mode — stays exactly what it already was: a
+deliberate `railway variables --set ...` (see the mandatory batching rule below) followed by an
+explicit redeploy/`railway up`. Nothing in this doc changes that; it only closes the extra,
+unintended trigger path.
+
+## `RUN_MODE` self-clears after a run, best-effort — verify it anyway
+
+As of 2026-09-09, both `run_evolve_job.sh` and `run_replay_job.sh` reset `RUN_MODE` back to
+`noop` as their last step, via `railway variable set RUN_MODE=noop --skip-deploys`
+(`lib_read_only_assets.sh::reset_run_mode_noop`). This supersedes the earlier note in this doc
+that self-clearing was rejected — that rejection (no Railway API client in the image; a plain
+`--set` triggers a redeploy that can race-kill the container mid-exit) is resolved: the image now
+ships a pinned Railway CLI, and `--skip-deploys` updates the stored variable **without** booting a
+new deployment, removing the race entirely.
+
+This is defense-in-depth on top of the no-autodeploy rule above, **not a replacement for it** —
+it only fires after a run that actually started, and it's inert by design:
+
+- **No-op, silent, non-fatal when `RAILWAY_TOKEN` is unset** — the shipped default. Until an
+  operator provisions a scoped Railway **Project Token** (Account Settings → Tokens, or Project
+  Settings → Tokens) as the `RAILWAY_TOKEN` service variable, manually resetting `RUN_MODE` after
+  a run remains required, exactly as before.
+- Even with `RAILWAY_TOKEN` set, treat it as best-effort: a crashed/killed container never reaches
+  this step at all.
+
+**Always verify `RUN_MODE` reads back as `noop` after a run**, whichever mode you used — self-
+clearing narrows the window this can go wrong, it does not eliminate the need to check.
 
 ## Mandatory: set every variable for a run in ONE `railway variables --set` invocation
 
