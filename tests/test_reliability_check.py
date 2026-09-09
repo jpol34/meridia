@@ -95,6 +95,35 @@ def test_dr25_style_realizations_warns_on_silent_identity_scramble():
     assert any("bitwise identical" in str(w.message) for w in caught)
 
 
+def test_far_uses_strict_comparison_not_inclusive():
+    """Phase 5.5-A2 follow-up (2026-09-09): `matched_fpr_threshold` (fitness.py) now derives tau
+    as the smallest OBSERVED control score satisfying the FAR<=q bound -- a guarantee that only
+    holds under strict `>`. `_far` must compare strictly too, or a real-noise realization whose
+    scores are all tied at the candidate's own control score (the exact failure mode that produced
+    candidate 245's 100% real-data false-alarm rate) would report FAR=1.0 here while `fitness()`
+    correctly reports 0.0 for the identical distribution -- the two halves of this project's
+    real-vs-synthetic degeneracy check would then disagree by construction."""
+    all_scores_tied_at_threshold = [0.01, 0.01, 0.01, 0.01, 0.01]
+    far = reliability_check_module._far(all_scores_tied_at_threshold, threshold=0.01)
+    assert far == 0.0, "a score exactly AT the threshold must not count as a false alarm"
+
+    threshold, fars = reliability_check_module._threshold_and_fars(
+        {
+            "scrambled_scr1": [0.01] * 10,
+            "scrambled_scr2": [0.01] * 10,
+            "scrambled_scr3": [0.01] * 10,
+            "identity": [0.01] * 10,
+        },
+        q=0.10,
+    )
+    assert threshold == 0.01
+    assert fars["scr_variant_far"] == 0.0, (
+        "a fully-tied real-noise score distribution must report FAR=0.0, matching what "
+        "fitness.py::fitness() now reports for the same distribution post-5.5-A2 -- not 1.0, "
+        "which is what the pre-fix `>=` comparison would have reported here."
+    )
+
+
 # ---------------------------------------------------------------------------- orchestration
 
 
@@ -224,7 +253,18 @@ def test_run_reliability_check_none_when_archive_empty(store):
     assert report is None
 
 
-def test_run_reliability_check_always_fires_source_has_high_false_alarm_rate(store, monkeypatch):
+def test_run_reliability_check_constant_score_source_reports_zero_far_not_spurious_one(
+    store, monkeypatch
+):
+    """Phase 5.5-A2 follow-up (2026-09-09): this test used to assert that a detector scoring every
+    realization at an identical constant (100.0) reports FAR=1.0 ("every realization scores exactly
+    at the threshold -> every FAR is 1.0"). That was the exact tautology behind candidate 245's
+    100% real-data false-alarm rate: a detector with zero actual discriminating power (constant
+    output) produced its own threshold from that same constant, and `>=` then trivially counted
+    the whole tied mass as a detection. Post-fix, `_far`'s strict `>` means a source with truly zero
+    discriminating power must report FAR=0.0, matching `fitness()`'s corrected behavior for an
+    identical score distribution -- this is the corrected, intended behavior, not a loosening of the
+    check."""
     scope_key = "mh:fh:1"
     _seed_archive_entry(store, scope_key, 1, "def detect(): pass")
 
@@ -234,10 +274,11 @@ def test_run_reliability_check_always_fires_source_has_high_false_alarm_rate(sto
     assert report.champion is not None and report.bls_baseline is not None
     for result in (report.champion, report.bls_baseline):
         assert result.threshold == pytest.approx(100.0)
-        # Every realization scores exactly at the threshold -> every FAR is 1.0.
-        assert result.scr_variant_far == pytest.approx(1.0)
-        assert result.inverted_far == pytest.approx(1.0)
-        assert result.inverted_scrambled_far == pytest.approx(1.0)
+        # Every realization scores exactly at the threshold, and the threshold is itself derived
+        # from that same constant -> nothing strictly clears it -> every FAR is 0.0.
+        assert result.scr_variant_far == pytest.approx(0.0)
+        assert result.inverted_far == pytest.approx(0.0)
+        assert result.inverted_scrambled_far == pytest.approx(0.0)
 
 
 def test_run_reliability_check_never_fires_source_has_zero_false_alarm_rate(store, monkeypatch):

@@ -97,12 +97,21 @@ def _top_score(detection_result) -> float | None:
 
 
 def _far(scores: list[float | None], threshold: float) -> float | None:
-    """Fraction of `scores` clearing `threshold` -- the false-alarm rate on this realization.
-    `None` (no candidate returned) never counts as a false alarm. `None` overall when `scores` is
-    empty (nothing evaluated, rather than a misleading 0.0)."""
+    """Fraction of `scores` strictly clearing `threshold` -- the false-alarm rate on this
+    realization. `None` (no candidate returned) never counts as a false alarm. `None` overall when
+    `scores` is empty (nothing evaluated, rather than a misleading 0.0).
+
+    Strict `>`, not `>=` (fixed alongside Phase 5.5-A2's `fitness.py::_row_recovered` change,
+    2026-09-09): `threshold` comes from `matched_fpr_threshold`, which as of 5.5-A2 is defined as
+    the smallest observed control score with `mean(s > threshold) <= q` -- that bound only holds
+    under a strict comparison. Comparing with `>=` here would silently reintroduce the exact
+    tied-mass tautology 5.5-A2 fixed in `fitness.py`, specifically for this check: a candidate whose
+    real-noise scores are all tied at one value (the failure mode that produced candidate 245's
+    100% FAR) would again report FAR 1.0 here even though `fitness()` now correctly reports 0.0 for
+    the same score distribution."""
     if not scores:
         return None
-    alarms = sum(1 for s in scores if s is not None and s >= threshold)
+    alarms = sum(1 for s in scores if s is not None and s > threshold)
     return alarms / len(scores)
 
 
