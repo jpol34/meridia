@@ -28,18 +28,24 @@ archive_capacity: 32
 
 # Phase 2.4 (B1): novelty/admission test. "signature_exact" was the original exact-behavioral-
 # signature clustering rule (nearly vacuous at this project's scale -- almost every candidate
-# reads as novel). Flipped to "grid" on 2026-09-08 despite that dial's own live gate coming back
-# NO-GO (RESEARCH_LOG.md's 2026-09-08 B1 entries): the gate's -0.142 pAUC delta was found to be
-# confounded by an unrelated B4c racing-near-tie veto blocking a legitimate promotion in the grid
-# arm, and the design as tested is admittedly underpowered -- only 4 x 3 = 12 cells
-# (novelty_grid_pauc_bins x novelty_grid_easy_recall_bins), since Phase 3's <approach> axis
-# (archive.py::Archive._approach_axis) hasn't landed yet to give the grid real dimensionality.
-# Explicit user call: ship it now rather than wait, on the strength of the structural
-# archive-sparsity finding (grid mode's admission is mechanically coarser regardless of run
-# length -- that part of the gate wasn't confounded) balanced against the unconfirmed magnitude.
-# NOTE FOR A FUTURE SESSION: re-evaluate this default once Phase 3's approach axis lands --
-# that's the config this dial was actually designed for, and the one it hasn't been tested in.
-# If Phase 3 work doesn't naturally prompt a revisit, treat this comment as the prompt to do so.
+# reads as novel). Flipped to "grid" on 2026-09-08 on an explicit user override ahead of that
+# dial's own live gate (RESEARCH_LOG.md's 2026-09-08 B1 entries), which had come back NO-GO but
+# confounded by an unrelated B4c racing-near-tie veto and an underpowered 12-cell grid (Phase 3's
+# <approach> axis hadn't landed yet).
+#
+# RE-GATED 2026-09-09 on solid ground: Phase 3's <approach> axis (archive.py::Archive.
+# _approach_axis) landed, widening the grid to 6 x 4 x 3 = 72 cells, and this gate ran as two
+# parallel Railway environments (no shared-state confound) at population=8/generations=10/seed=42
+# each. Result: grid's primary metric (median stage3-passing pAUC) beat signature_exact by +0.056
+# (0.289 vs 0.234), stage3 reach rate was higher (93.8% vs 91.4%), more distinct signatures were
+# admitted (74 vs 71), and -- the mechanism this dial was built to fix -- grid mode had ZERO
+# archive evictions across the whole run (30 active clusters, none ever evicted) vs
+# signature_exact's 31 active out of 72 ever created (40 evicted along the way). The formal
+# compare_runs.py verdict was NO-GO on one guardrail (mean output tokens/call: 13516 -> 14599,
+# +8%, "not worse" breached even though input cost/call stayed within the +15% tolerance at
+# +13.3%) -- explicit user override of that guardrail breach, judged acceptable given the clear
+# pAUC win and the qualitative admission-behavior win it was designed to test. See
+# RESEARCH_LOG.md's 2026-09-09 B1 re-gate entry for the full verdict table and both arms' run_ids.
 novelty_mode: grid
 novelty_grid_pauc_bins: 4
 novelty_grid_easy_recall_bins: 3
