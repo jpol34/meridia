@@ -873,6 +873,7 @@ def reliability_check_command(
         selection_config.q,
         funnel_config.per_star_timeout_seconds,
         budgets.max_generation_runtime_minutes * 60.0,
+        workers=budgets.max_concurrent_evaluations_per_candidate,
     )
     if report is None:
         store.close()

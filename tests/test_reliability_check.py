@@ -347,6 +347,218 @@ def test_run_reliability_check_baseline_champion_mirrors_bls(store, monkeypatch)
     assert report.champion.inverted_far == pytest.approx(report.bls_baseline.inverted_far)
 
 
+def _seed_archive_entry_with_source_len(store, scope_key, source_code, source_len, hypothesis="h"):
+    """Like `_seed_archive_entry`, but lets a test pass `source_code=None` (and an explicit
+    `source_len`, since `len(None)` would blow up) -- reproduces the "stale/orphaned candidate_id"
+    shape `get_active_archive`'s LEFT JOIN can actually produce: a real, non-null candidate_id
+    whose joined `source_code` is NULL."""
+    cid = store.insert_candidate(
+        generation=1,
+        parent_id=None,
+        hypothesis=hypothesis,
+        source_code=source_code,
+        status="stage0_rejected" if source_code is None else "stage3",
+        run_id="run-1",
+    )
+    store.insert_archive_entry(
+        scope_key,
+        "sig-1",
+        cid,
+        0.5,
+        0.1,
+        0.5,
+        None,
+        None,
+        source_len,
+        "active",
+        1,
+        "run-1",
+    )
+    return cid
+
+
+def test_run_reliability_check_nulls_champion_candidate_id_when_source_code_missing(
+    store, monkeypatch
+):
+    """Bug fix (adversarial code review): `archive.best()` can return a non-null candidate_id
+    whose joined source_code is NULL (a stale/orphaned candidate_id -- get_active_archive's LEFT
+    JOIN). The degrade-to-baseline-only-reporting path must null out `champion_candidate_id` too,
+    not just flip `champion_is_baseline` -- otherwise the persisted/printed report attributes the
+    BLS baseline's numbers to a specific (wrong) candidate id, contradicting store.py's documented
+    'NULL champion_candidate_id means still the baseline' invariant."""
+    scope_key = "mh:fh:nullsrc"
+    _seed_archive_entry_with_source_len(store, scope_key, None, 0)
+
+    def _unexpected_sandbox(*args, **kwargs):
+        raise AssertionError("a champion with no source_code must never be sandboxed")
+
+    monkeypatch.setattr(reliability_check_module, "run_candidate_in_sandbox", _unexpected_sandbox)
+
+    class _FakeBLS:
+        def detect(self, time, flux, flux_err=None):
+            return _detection_result(1.0)
+
+    monkeypatch.setattr(reliability_check_module, "BLSDetector", _FakeBLS)
+
+    report = run_reliability_check(
+        store,
+        scope_key,
+        SelectionConfig(q=0.1),
+        _manifest(),
+        "unused",
+        42,
+        0.1,
+        5.0,
+        60.0,
+        star_cache=_StubStarCache(),
+    )
+    assert report is not None
+    assert report.champion_is_baseline is True
+    assert report.champion is not None
+    assert report.champion.candidate_id is None
+    assert any("no source_code" in e for e in report.errors)
+
+    report_id = persist_reliability_check(store, "run-1", report)
+    rows = store.get_reliability_checks(scope_key)
+    row = next(r for r in rows if r["id"] == report_id)
+    assert row["champion_candidate_id"] is None
+    assert row["champion_is_baseline"] is True
+
+
+def test_run_reliability_check_nulls_champion_candidate_id_when_source_fails_validation(
+    store, monkeypatch
+):
+    """Same fix, other degrade branch: `validate_candidate_source` returning violations must also
+    null `champion_candidate_id`, not just `champion_is_baseline`."""
+    scope_key = "mh:fh:badvalidate"
+    _seed_archive_entry_with_source_len(store, scope_key, "def detect(): pass", 19)
+
+    def _unexpected_sandbox(*args, **kwargs):
+        raise AssertionError("a champion that fails static validation must never be sandboxed")
+
+    monkeypatch.setattr(reliability_check_module, "run_candidate_in_sandbox", _unexpected_sandbox)
+    monkeypatch.setattr(
+        reliability_check_module, "validate_candidate_source", lambda src: ["uses eval()"]
+    )
+
+    class _FakeBLS:
+        def detect(self, time, flux, flux_err=None):
+            return _detection_result(1.0)
+
+    monkeypatch.setattr(reliability_check_module, "BLSDetector", _FakeBLS)
+
+    report = run_reliability_check(
+        store,
+        scope_key,
+        SelectionConfig(q=0.1),
+        _manifest(),
+        "unused",
+        42,
+        0.1,
+        5.0,
+        60.0,
+        star_cache=_StubStarCache(),
+    )
+    assert report is not None
+    assert report.champion_is_baseline is True
+    assert report.champion is not None
+    assert report.champion.candidate_id is None
+    assert any("failed static validation" in e for e in report.errors)
+
+    report_id = persist_reliability_check(store, "run-1", report)
+    row = next(r for r in store.get_reliability_checks(scope_key) if r["id"] == report_id)
+    assert row["champion_candidate_id"] is None
+    assert row["champion_is_baseline"] is True
+
+
+def test_run_reliability_check_runs_concurrently_with_workers_greater_than_one(store, monkeypatch):
+    """Bug fix (adversarial code review): per-(star, variant) sandbox/BLS evaluation must fan out
+    across `workers` threads instead of one subprocess spawn at a time -- this doesn't measure
+    wall-clock speedup (too flaky), but it does confirm `workers > 1` produces byte-identical
+    results to the sequential `workers=1` path (same stars scored, same scores), i.e. the
+    concurrent dispatch path is correct, not just present."""
+    scope_key = "mh:fh:concurrent"
+    _seed_archive_entry(store, scope_key, 1, "def detect(): pass")
+
+    report_sequential = _run_with_stub_score(
+        monkeypatch, store, scope_key, score_fn=lambda flux: float(np.sum(flux) % 7), n_validation=6
+    )
+
+    scope_key_2 = "mh:fh:concurrent2"
+    _seed_archive_entry(store, scope_key_2, 1, "def detect(): pass")
+    report_concurrent = run_reliability_check(
+        store,
+        scope_key_2,
+        SelectionConfig(q=0.1),
+        _manifest(6),
+        cache_dir="unused",
+        seed=42,
+        q=0.1,
+        per_star_timeout_seconds=5.0,
+        max_wall_clock_seconds=60.0,
+        star_cache=_StubStarCache(),
+        workers=4,
+    )
+
+    assert report_concurrent is not None
+    assert report_concurrent.n_stars_evaluated == report_sequential.n_stars_evaluated == 6
+    assert report_concurrent.champion.threshold == pytest.approx(
+        report_sequential.champion.threshold
+    )
+    assert report_concurrent.champion.inverted_far == pytest.approx(
+        report_sequential.champion.inverted_far
+    )
+    assert report_concurrent.bls_baseline.inverted_far == pytest.approx(
+        report_sequential.bls_baseline.inverted_far
+    )
+    assert sorted(report_concurrent.champion.variant_scores["identity"]) == sorted(
+        report_sequential.champion.variant_scores["identity"]
+    )
+
+
+def test_run_reliability_check_workers_still_respects_wall_clock_budget(store, monkeypatch):
+    """The concurrency change must not weaken the overall wall-clock cap: with an
+    already-exhausted budget, no star should be evaluated regardless of `workers`."""
+    scope_key = "mh:fh:concurrent-budget"
+    _seed_archive_entry(store, scope_key, 1, "def detect(): pass")
+
+    def _fake_sandbox(source, time, flux, flux_err, timeout_seconds, tmp_dir_root=None):
+        from meridia.sandbox.runner import SandboxResult
+
+        return SandboxResult(
+            detection_result=_detection_result(1.0),
+            error=None,
+            timed_out=False,
+            memory_killed=False,
+            elapsed_seconds=0.01,
+        )
+
+    class _FakeBLS:
+        def detect(self, time, flux, flux_err=None):
+            return _detection_result(1.0)
+
+    monkeypatch.setattr(reliability_check_module, "run_candidate_in_sandbox", _fake_sandbox)
+    monkeypatch.setattr(reliability_check_module, "BLSDetector", _FakeBLS)
+    monkeypatch.setattr(reliability_check_module, "validate_candidate_source", lambda src: [])
+
+    report = run_reliability_check(
+        store,
+        scope_key,
+        SelectionConfig(q=0.1),
+        _manifest(6),
+        cache_dir="unused",
+        seed=42,
+        q=0.1,
+        per_star_timeout_seconds=5.0,
+        max_wall_clock_seconds=0.0,  # already exhausted before the first star
+        star_cache=_StubStarCache(),
+        workers=4,
+    )
+    assert report is not None
+    assert report.budget_exhausted is True
+    assert report.n_stars_evaluated == 0
+
+
 # ---------------------------------------------------------------------------- store round trip
 
 

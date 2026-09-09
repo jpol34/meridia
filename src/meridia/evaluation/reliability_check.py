@@ -32,6 +32,7 @@ docs/ROADMAP.md's Phase 4.3 entry for the full rationale):
 from __future__ import annotations
 
 import time as time_module
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -163,6 +164,7 @@ def run_reliability_check(
     per_star_timeout_seconds: float,
     max_wall_clock_seconds: float,
     star_cache: _PreparedStarCache | None = None,
+    workers: int = 1,
 ) -> ReliabilityCheckReport | None:
     """Full orchestration: resolve the champion the SAME way `evaluation/holdout.py::select_entrant`
     does (`Archive(...).best()` off `store.get_active_archive(scope_key)`, per REQUIRED FIX --
@@ -186,7 +188,22 @@ def run_reliability_check(
     overall stage budget (checked between stars, mirroring `funnel.py::_run_stage`'s
     `remaining_budget_seconds` pattern) so a slow pass stops early (reporting partial results,
     `budget_exhausted=True`) rather than hanging finalization indefinitely even with the
-    per-star watchdog in place."""
+    per-star watchdog in place.
+
+    `workers`: each VALIDATION star's full battery pass (BLS baseline + champion, both over all 6
+    `dr25_style_realizations` variants) is independent of every other star's, so passes are
+    dispatched to this many worker threads at once -- same submit/`as_completed`-style fan-out
+    `funnel.py::_run_stage` already uses for its own per-item concurrency, adapted here to
+    per-star granularity since this check evaluates ONE fixed champion source across many stars
+    (the `CandidateWorkerPool`/`_InlineSandboxPool` per-(star,case,seed) item contract doesn't fit
+    this check's simpler realization-battery shape). Defaults to 1 (fully sequential, the
+    pre-existing behavior) -- callers pass `budgets.max_concurrent_evaluations_per_candidate`,
+    the same dial `funnel.py`/`holdout.py` already use for "one source, many items, sandboxed"
+    concurrency. `max_wall_clock_seconds` is still enforced across the WHOLE batch: once
+    exceeded, no NEW star is dispatched, but stars already claimed by a worker thread run to
+    completion -- bounded overshoot of at most `workers` stars, matching `_run_stage`'s own
+    accepted bound for the same reason (an in-flight sandboxed subprocess can't be preempted
+    mid-evaluation)."""
     archive = Archive(store, scope_key, universe=[], config=selection_config, run_seed=seed)
     if not archive.sampleable():
         return None
@@ -200,11 +217,22 @@ def run_reliability_check(
         if not champion_source:
             errors.append("champion archive entry has no source_code -- skipping champion battery")
             champion_is_baseline = True  # degrade to baseline-only reporting, not a crash
+            # These two locals are what `_run_battery_for_source`/`persist_reliability_check`/
+            # `format_reliability_report` actually read as "the champion" -- leaving
+            # `champion_candidate_id` pointing at the real (non-baseline) candidate here would
+            # persist/print a row that claims candidate N's numbers when they are really just the
+            # BLS baseline's (see store.py's `reliability_checks` table docstring: NULL
+            # champion_candidate_id means "still the baseline itself at check time"). Null both
+            # out together so the degrade is honest end-to-end.
+            champion_candidate_id = None
+            champion_source = None
         else:
             violations = validate_candidate_source(champion_source)
             if violations:
                 errors.append(f"champion source failed static validation: {'; '.join(violations)}")
                 champion_is_baseline = True
+                champion_candidate_id = None
+                champion_source = None
 
     stars = manifest.stars_in_split(SplitName.VALIDATION)
     cache = star_cache if star_cache is not None else _PreparedStarCache()
@@ -216,17 +244,22 @@ def run_reliability_check(
     budget_exhausted = False
     start = time_module.perf_counter()
 
-    for entry in stars:
-        if time_module.perf_counter() - start > max_wall_clock_seconds:
-            budget_exhausted = True
-            break
+    def _process_star(
+        entry,
+    ) -> tuple[str, dict[str, float | None] | None, dict[str, float | None] | None, list[str]]:
+        """One star's full battery pass (BLS baseline, and the champion unless
+        `champion_is_baseline`), run entirely on whichever worker thread claims it. Returns
+        `(tic_id, bls_star_scores, champ_star_scores, star_errors)`; the two score dicts are
+        `None` together only when star preparation itself failed (an infra failure, not a
+        detector failure) -- mirrors the pre-parallelization skip-this-star behavior exactly."""
+        star_errors: list[str] = []
         try:
             time_arr, flux_arr, flux_err, _base_params, _noise = cache.get_or_prepare(
                 entry, cache_dir, seed
             )
         except Exception as exc:  # noqa: BLE001 -- an infra failure on one star must not abort the check
-            errors.append(f"{entry.tic_id}: star preparation failed: {exc}")
-            continue
+            star_errors.append(f"{entry.tic_id}: star preparation failed: {exc}")
+            return entry.tic_id, None, None, star_errors
 
         realizations = dr25_style_realizations(time_arr, flux_arr, entry.tic_id, seed)
 
@@ -236,13 +269,11 @@ def run_reliability_check(
                 result = bls_detector.detect(time_arr, variant_flux, flux_err)
                 bls_star_scores[variant] = _top_score(result)
             except Exception as exc:  # noqa: BLE001 -- one variant's failure must not sink the star
-                errors.append(f"{entry.tic_id}/{variant}: BLS baseline detect failed: {exc}")
+                star_errors.append(f"{entry.tic_id}/{variant}: BLS baseline detect failed: {exc}")
                 bls_star_scores[variant] = None
-        bls_scores.append((entry.tic_id, bls_star_scores))
 
         if champion_is_baseline:
-            champion_scores.append((entry.tic_id, dict(bls_star_scores)))
-            continue
+            return entry.tic_id, bls_star_scores, dict(bls_star_scores), star_errors
 
         champ_star_scores: dict[str, float | None] = {}
         for variant, variant_flux in realizations.items():
@@ -255,13 +286,48 @@ def run_reliability_check(
                 tmp_dir_root=sandbox_tmp_root,
             )
             if sandbox_result.error is not None:
-                errors.append(
+                star_errors.append(
                     f"{entry.tic_id}/{variant}: champion sandbox error: {sandbox_result.error}"
                 )
                 champ_star_scores[variant] = None
             else:
                 champ_star_scores[variant] = _top_score(sandbox_result.detection_result)
-        champion_scores.append((entry.tic_id, champ_star_scores))
+        return entry.tic_id, bls_star_scores, champ_star_scores, star_errors
+
+    # REQUIRED FIX (adversarial code review): dispatch each star's battery pass to `workers`
+    # worker threads instead of one subprocess spawn at a time on this single thread -- see this
+    # function's own docstring, "`workers`" paragraph, for the concurrency/budget rationale.
+    star_iter = iter(stars)
+
+    def _try_submit(executor: ThreadPoolExecutor):
+        nonlocal budget_exhausted
+        if time_module.perf_counter() - start > max_wall_clock_seconds:
+            budget_exhausted = True
+            return None
+        try:
+            entry = next(star_iter)
+        except StopIteration:
+            return None
+        return executor.submit(_process_star, entry)
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+        in_flight: set = set()
+        for _ in range(max(1, workers)):
+            future = _try_submit(executor)
+            if future is not None:
+                in_flight.add(future)
+
+        while in_flight:
+            done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+            for future in done:
+                tic_id, bls_star_scores, champ_star_scores, star_errors = future.result()
+                errors.extend(star_errors)
+                if bls_star_scores is not None:
+                    bls_scores.append((tic_id, bls_star_scores))
+                    champion_scores.append((tic_id, champ_star_scores))
+                next_future = _try_submit(executor)
+                if next_future is not None:
+                    in_flight.add(next_future)
 
     champion_result = _run_battery_for_source("champion", champion_candidate_id, champion_scores, q)
     bls_result = _run_battery_for_source("bls_baseline", None, bls_scores, q)

@@ -2519,6 +2519,7 @@ def _run_evolution_locked(
                 funnel_config.per_star_timeout_seconds,
                 budgets.max_generation_runtime_minutes * 60.0,
                 star_cache=star_cache,
+                workers=budgets.max_concurrent_evaluations_per_candidate,
             )
             if reliability_report is not None:
                 persist_reliability_check(store, run_id, reliability_report)
