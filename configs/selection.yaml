@@ -68,6 +68,17 @@ racing_max_extra_seed_fraction: 0.5
 
 # Phase 4.3 (docs/ROADMAP.md): the held-out DR25-style reliability check
 # (evaluation/reliability_check.py), scored once at the end of `run_evolution`, never
-# per-generation, and never fed back into any prompt-facing content. Off by default -- see
-# SelectionConfig.reliability_check_enabled's own docstring for the cost/isolation rationale.
-reliability_check_enabled: false
+# per-generation, and never fed back into any prompt-facing content.
+#
+# Flipped ON 2026-09-09 (Phase 5.0) after a real live verification run: 46 VALIDATION stars,
+# 636s wall-clock, bls_baseline landed at scr_variant_far=0.101 (expected ~q=0.1) confirming the
+# check's own threshold-derivation/sanity-check mechanism works correctly. That same run also
+# surfaced a real, actionable result, not a plumbing bug: the then-current champion
+# (candidate_id=245, scope eb2a2486...:5ccebc35...:42) came back completely degenerate --
+# scr_variant_far=1.000, inverted_far=1.000, inverted_scrambled_far=1.000, i.e. it fires on
+# essentially 100% of real, non-injected light curves at its tau=0.01 threshold. Since the
+# reference detector behaved correctly in the same run, this reads as a real overfitting-to-the-
+# synthetic-harness finding for that specific champion, exactly the failure mode this check and
+# Phase 5 exist to catch -- not a reason to leave the check off. See docs/ROADMAP.md's Phase 5.0
+# closeout entry.
+reliability_check_enabled: true

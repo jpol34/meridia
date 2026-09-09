@@ -460,11 +460,18 @@ a real safeguard, it's a trap for whoever forgets. Land a signal here only once 
   row's representative candidate without clearing `reeval_fitness`/`reeval_candidate_id` — a naive
   diff would silently compare two different candidates) and persists `error`/`gate_rejected`/
   `no_signature` outcomes (previously indistinguishable from "never attempted"), surfaced in
-  `analyze-run`. **`reliability_check_enabled` is still `false` by default** — flipping it requires
-  the real live verification run against a cached champion this entry's parent text describes
-  (wall-clock timing, `scr_variant_far` sanity, non-degenerate `inverted*` rates), which is
-  intentionally left as a manual step, not run by an agent, per this project's standing "runs are
-  always manually triggered" rule.
+  `analyze-run`. **`reliability_check_enabled` flipped to `true` 2026-09-09**, after the real live
+  verification run this entry's parent text describes (manually triggered per this project's
+  standing rule, not run by an agent unprompted): 46 VALIDATION stars, 636s wall-clock (informing
+  the `reliability_check_max_seconds` budgets above), `bls_baseline` landed at `scr_variant_far`
+  =0.101 (expected ~q=0.1), confirming the check's own sanity mechanism works. That run also
+  surfaced a real result on the then-current champion (candidate_id=245,
+  scope `eb2a2486...:5ccebc35...:42`): completely degenerate `scr_variant_far`/`inverted_far`/
+  `inverted_scrambled_far` = 1.000/1.000/1.000 — it fires on ~100% of real, non-injected light
+  curves at its `tau=0.01` threshold, while the reference detector behaved correctly in the same
+  run. Read as a real overfitting-to-the-synthetic-harness finding for that champion (exactly
+  what this check exists to catch), not a plumbing bug — see `configs/selection.yaml`'s comment
+  on this flag for the full numbers.
 - **5.1**: the frozen real-planet set (`datasets/real_planets.json`, `RealPlanetSet`/
   `RealPlanetStar` in `data/real_planet_set.py`) is a fully standalone type — deliberately never a
   field on `DatasetManifest`/`DatasetStarEntry`, since either would change `_hash_manifest`'s output
