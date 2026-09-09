@@ -20,9 +20,14 @@ constant_score_min_items: 4
 constant_score_rel_spread: 1.0e-9
 
 time_shift_enabled: true
-# Days to shift the probe's time axis by. ~half a TESS sector (27 days) -- large enough to move
-# any injected transit's phase substantially, small enough to stay well within the observing
-# baseline.
+# Days to ADDITIVELY shift the probe's time axis by (every sample moves by the same amount) --
+# this does NOT change relative phase, sampling, or curve shape, and no data leaves the observing
+# baseline. What it actually tests: (1) a detector that (bug-prone) keys its recovered period off
+# ABSOLUTE epoch/BTJD rather than relative timing -- a genuine detector's recovered period should
+# be invariant to where the time axis starts; (2) RNG-seed sensitivity, since the sandbox's
+# per-item seed is derived from the time array's bytes (sandbox/worker.py::_seed_rng_for_item), so
+# shifting time also changes that seed. 13.7 (~half a TESS sector) is just a substantial,
+# arbitrary offset -- large enough that an epoch-dependent bug's effect isn't dismissible as noise.
 time_shift_days: 13.7
 time_shift_period_rel_tolerance: 0.05
 

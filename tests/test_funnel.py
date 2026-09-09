@@ -1702,14 +1702,18 @@ def _fake_sandbox_well_behaved(source, time, flux, flux_err, timeout_seconds, **
 
 
 def test_property_config_none_is_a_byte_identical_noop(monkeypatch, make_synthetic_light_curve):
-    """Default (`property_config` omitted): zero extra sandbox calls vs. the same call with an
-    explicit `property_config=None` -- both must match the pre-existing count formula."""
+    """Default (`property_config` omitted) vs. an explicit `property_config=None`: not just the
+    same sandbox call count, but a bit-for-bit identical `CandidateFunnelResult` (compared via
+    `dataclasses.asdict`) -- proving no field anywhere on the result silently differs, not only the
+    call-count proxy."""
+    import dataclasses
+
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
     manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
 
     fake, count = _counting_sandbox_always_correct()
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
-    run_funnel(
+    result = run_funnel(
         _VALID_CANDIDATE_SOURCE,
         manifest,
         ".",
@@ -1722,7 +1726,7 @@ def test_property_config_none_is_a_byte_identical_noop(monkeypatch, make_synthet
 
     fake2, count2 = _counting_sandbox_always_correct()
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake2)
-    run_funnel(
+    result2 = run_funnel(
         _VALID_CANDIDATE_SOURCE,
         manifest,
         ".",
@@ -1733,6 +1737,8 @@ def test_property_config_none_is_a_byte_identical_noop(monkeypatch, make_synthet
         property_config=None,
     )
     assert count2["n"] == 43
+    assert dataclasses.asdict(result) == dataclasses.asdict(result2)
+    assert result.property_violations is None
 
 
 def test_property_check_disabled_config_is_also_a_noop(monkeypatch, make_synthetic_light_curve):
@@ -1911,3 +1917,151 @@ def test_property_probes_emit_no_evaluation_event_or_completed_row(
 
     assert events  # sanity: normal stage1/2/3 events were emitted
     assert not any("__prop" in e.case for e in events)
+
+
+class _RecordingProbePool:
+    """Records every item submitted to it (so a test can assert WHICH star/case a probe actually
+    targeted) and resolves each with a fixed successful sandbox result, without touching a real
+    sandbox/pool.py implementation."""
+
+    def __init__(self):
+        self.submitted_items: list[tuple] = []
+
+    def submit(self, item, prepare_fn, timeout_seconds):
+        self.submitted_items.append(item)
+        entry, case, sd = item
+        _time_arr, _case_flux, _flux_err, case_flux_result = prepare_fn(item)
+        candidate = Candidate(
+            period_days=_FIXED_PERIOD,
+            epoch_btjd=0.0,
+            duration_days=0.1,
+            depth_ppm=100.0,
+            score=0.9,
+            rank=1,
+        )
+        detection = DetectionResult(
+            detector_name="fake",
+            detector_version="0.1",
+            candidates=[candidate],
+            runtime_seconds=0.0,
+            metadata={},
+        )
+        future: Future = Future()
+        future.set_result(
+            (entry, case, sd, case_flux_result, SandboxResult(detection, None, False, False, 0.01))
+        )
+        return future
+
+    def cancel_pending(self) -> None:
+        pass
+
+
+def test_probe_falls_back_to_first_stage1_star_with_an_easy_row(
+    monkeypatch, make_synthetic_light_curve
+):
+    """If `stage1_stars[0]`'s "easy" row is missing from `stage1_rows` (e.g. a download/clean
+    infra skip), the probe must fall back to the next stage1 star that DOES have one, instead of
+    silently giving up on both probes for the whole run."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    manifest = _manifest(["d1", "d2"], [])
+    star_cache = fn_module._PreparedStarCache()
+    stage1_stars = manifest.stars_in_split(SplitName.DEV)
+
+    # d1 has no "easy" row at all (simulating an infra skip); d2 does.
+    stage1_rows = [
+        {
+            "tic_id": "d2",
+            "case": "easy",
+            "seed": 1,
+            "recovered_period_days": _FIXED_PERIOD,
+            "top_score": 0.9,
+            "injected_rp_rs": 0.12,
+        },
+    ]
+
+    pool = _RecordingProbePool()
+    violations, elapsed = fn_module._run_property_probes(
+        pool,
+        star_cache,
+        ".",
+        1,
+        stage1_stars,
+        DEFAULT_CASES,
+        FunnelConfig(),
+        PropertyCheckConfig(enabled=True, constant_score_enabled=False),
+        stage1_rows,
+        300.0,
+    )
+
+    assert violations == []
+    assert elapsed > 0.0
+    assert pool.submitted_items  # probes were actually dispatched, not silently skipped
+    assert all(item[0].tic_id == "d2" for item in pool.submitted_items)
+
+
+def test_probes_skipped_entirely_when_no_remaining_budget(monkeypatch, make_synthetic_light_curve):
+    """`remaining_budget_seconds <= 0` must skip probe dispatch entirely (zero sandbox calls) --
+    dispatching anyway would let the overshoot get misattributed to stage2's own budget check."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    manifest = _manifest(["d1"], [])
+    star_cache = fn_module._PreparedStarCache()
+    stage1_stars = manifest.stars_in_split(SplitName.DEV)
+    stage1_rows = [
+        {
+            "tic_id": "d1",
+            "case": "easy",
+            "seed": 1,
+            "recovered_period_days": _FIXED_PERIOD,
+            "top_score": 0.9,
+            "injected_rp_rs": 0.12,
+        },
+    ]
+
+    pool = _RecordingProbePool()
+    violations, elapsed = fn_module._run_property_probes(
+        pool,
+        star_cache,
+        ".",
+        1,
+        stage1_stars,
+        DEFAULT_CASES,
+        FunnelConfig(),
+        PropertyCheckConfig(enabled=True, constant_score_enabled=False),
+        stage1_rows,
+        0.0,  # no budget left
+    )
+
+    assert violations == []
+    assert elapsed == 0.0
+    assert pool.submitted_items == []
+
+
+def test_property_probe_overshoot_attributed_to_stage1_not_stage2(
+    monkeypatch, make_synthetic_light_curve
+):
+    """A candidate whose stage1 evaluations already consumed almost the entire runtime budget,
+    such that the property probes' own elapsed time pushes it over, must be rejected as a STAGE1
+    runtime-budget-exceeded result -- not fall through to stage2's own pre-dispatch budget check
+    (which would misreport the SAME overshoot as a stage2 rejection)."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2"], ["v1"])
+    # Stage1 (2 stars x 3 pre-stage3 cases, each fake call reporting elapsed_seconds=0.01) uses
+    # exactly 0.06s, leaving 0.005s of budget -- not enough for the two 0.01s probes without
+    # overshooting.
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2),
+        0.065,
+        champion_recall_score=None,
+        property_config=PropertyCheckConfig(enabled=True),
+    )
+
+    assert result.stage_reached == "stage1"
+    assert result.passed is False
+    assert result.runtime_exceeded is True
+    assert result.error == "candidate runtime budget exceeded"

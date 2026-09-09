@@ -63,10 +63,18 @@ class PropertyCheckConfig(BaseModel):
     constant_score_rel_spread: float = 1e-9
 
     time_shift_enabled: bool = True
-    # Shifts the probe's time axis by this many days before re-detection. 13.7 (roughly half a
-    # ~27-day TESS sector) is large enough to move any injected transit's phase substantially
-    # (ruling out "got lucky, same phase by coincidence") while staying well within the observing
-    # baseline, so the shifted probe still has real data to detect against.
+    # Shifts the probe's time axis by this many days (a uniform ADDITIVE shift applied to every
+    # sample) before re-detection. This does NOT change relative phase, sampling cadence, or curve
+    # shape -- every point moves by the same amount, so nothing about the transit's shape relative
+    # to its own timestamps is altered, and no data leaves the observing baseline either. What this
+    # probe actually exercises: (1) a detector that (bug-prone) keys its period/epoch computation
+    # off ABSOLUTE epoch/BTJD rather than relative timing within the input array -- a genuine
+    # detector's recovered PERIOD should be invariant to where the time axis starts; (2) RNG-seed
+    # sensitivity, since `sandbox/worker.py::_seed_rng_for_item` derives its per-item seed from the
+    # time array's bytes -- shifting time changes that seed, so this probe also perturbs whatever
+    # a seeded-but-still-behaviorally-sensitive candidate does with that seed. 13.7 (roughly half a
+    # ~27-day TESS sector) is an arbitrary-but-substantial offset, large enough that an
+    # epoch-dependent bug's effect wouldn't be dismissible as numerical noise.
     time_shift_days: float = 13.7
     # A period-recovery invariance check: shifting the time axis should not change the RECOVERED
     # PERIOD (transit period is a property of the star system, not of when you started watching).
@@ -158,12 +166,19 @@ def check_time_shift(
 def check_determinism(
     first: tuple[float | None, float | None],
     repeat: tuple[float | None, float | None],
+    cfg: PropertyCheckConfig,
 ) -> PropertyViolation | None:
     """Exact equality of `(top_period, top_score)` between two independent sandbox executions of
     the SAME (unshifted) input -- zero tolerance is deliberate, see module docstring. Both tuples
     come from genuinely fresh sandbox invocations (`sandbox/worker.py::_run_detection` re-execs the
     candidate module fresh per item regardless of case label), so any drift is real behavioral
-    non-determinism, not a stale cache artifact."""
+    non-determinism, not a stale cache artifact.
+
+    Takes `cfg` and self-gates on `cfg.determinism_enabled`, matching `check_constant_score`/
+    `check_time_shift`'s own self-gating convention -- so a future second call site can't forget to
+    check the dial itself."""
+    if not cfg.determinism_enabled:
+        return None
     if first != repeat:
         return PropertyViolation(
             kind="nondeterministic",

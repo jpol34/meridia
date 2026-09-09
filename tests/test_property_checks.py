@@ -90,19 +90,24 @@ def test_time_shift_disabled_is_none():
 
 
 def test_determinism_identical_is_none():
-    assert check_determinism((3.5, 0.9), (3.5, 0.9)) is None
+    assert check_determinism((3.5, 0.9), (3.5, 0.9), PropertyCheckConfig()) is None
 
 
 def test_determinism_last_digit_differing_is_a_violation():
-    violation = check_determinism((3.5, 0.9), (3.5, 0.9000001))
+    violation = check_determinism((3.5, 0.9), (3.5, 0.9000001), PropertyCheckConfig())
     assert violation is not None
     assert violation.kind == "nondeterministic"
 
 
 def test_determinism_period_differing_is_a_violation():
-    violation = check_determinism((3.5, 0.9), (3.50001, 0.9))
+    violation = check_determinism((3.5, 0.9), (3.50001, 0.9), PropertyCheckConfig())
     assert violation is not None
     assert violation.kind == "nondeterministic"
+
+
+def test_determinism_disabled_is_none():
+    cfg = PropertyCheckConfig(determinism_enabled=False)
+    assert check_determinism((3.5, 0.9), (3.5, 0.9999), cfg) is None
 
 
 # --- cross-module contract -------------------------------------------------------------------

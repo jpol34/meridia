@@ -853,6 +853,7 @@ def _run_property_probes(
     funnel_config: FunnelConfig,
     property_config: PropertyCheckConfig,
     stage1_rows: list[dict],
+    remaining_budget_seconds: float,
 ) -> tuple[list[PropertyViolation], float]:
     """Phase 3 (docs/ROADMAP.md item 3.2). Returns `(violations, elapsed_seconds_added)`. At most
     TWO extra sandbox calls per candidate (a time-shift probe and a determinism/repeat probe), both
@@ -869,9 +870,21 @@ def _run_property_probes(
     candidate that reaches this point, a small permanent per-resume cost, judged worth it to avoid
     corrupting the stage1 resume-reconstruction contract.
 
-    Probe target is always `stage1_stars[0]`'s `"easy"` case at the ambient `seed` -- the strongest
-    injected signal (least ambiguous period), so a violation here is maximally unlikely to be a
-    false positive from a hard, weak, or coincidentally-poorly-phased case.
+    Probe target is the first entry of `stage1_stars` that actually has an "easy"-case row in
+    `stage1_rows` (NOT unconditionally `stage1_stars[0]` -- if that star's row is missing, e.g. a
+    download/clean-infra skip, falling back to the next star instead of silently giving up avoids
+    disabling both probes for every candidate in the whole run over one bad star). The strongest
+    injected signal ("easy", least ambiguous period) is used specifically so a violation is
+    maximally unlikely to be a false positive from a hard, weak, or coincidentally-poorly-phased
+    case.
+
+    `remaining_budget_seconds` (`max_candidate_runtime_seconds - cumulative_seconds` as of right
+    after stage1): if `<= 0`, the probes are skipped entirely (no sandbox calls submitted) rather
+    than dispatched anyway -- dispatching into an already-exhausted budget would let the overshoot
+    get folded into `cumulative_seconds` and then misattributed to STAGE2's own budget check (which
+    runs next and has no way to know the overshoot actually happened during stage1's property
+    probes). The caller additionally re-checks the budget after this call returns and attributes
+    any overshoot from the probes themselves to stage1 explicitly -- see `_run_funnel_stages`.
 
     A probe that errors, times out, or resolves `None` (prepare failure or pool cancellation) is
     SKIPPED, not treated as a violation -- `check_time_shift`'s "shifted is None" violation branch
@@ -892,22 +905,29 @@ def _run_property_probes(
         return violations, elapsed_added
     if not property_config.time_shift_enabled and not property_config.determinism_enabled:
         return violations, elapsed_added
+    if remaining_budget_seconds <= 0:
+        # Budget is already exhausted from stage1 alone -- don't dispatch anything that would
+        # overshoot further and get misattributed to stage2's budget check.
+        return violations, elapsed_added
 
-    target_entry = stage1_stars[0]
-    baseline_row = next(
-        (
-            row
-            for row in stage1_rows
-            if row["tic_id"] == target_entry.tic_id
-            and row["case"] == "easy"
-            and row["seed"] == seed
-        ),
-        None,
-    )
-    if baseline_row is None:
-        # The baseline evaluation itself didn't happen (e.g. a crash-tolerant caller reached here
-        # some other way, or a resumed stage1 didn't cover this exact star/seed) -- nothing to
-        # compare a probe against.
+    target_entry: DatasetStarEntry | None = None
+    baseline_row: dict | None = None
+    for entry in stage1_stars:
+        row = next(
+            (
+                r
+                for r in stage1_rows
+                if r["tic_id"] == entry.tic_id and r["case"] == "easy" and r["seed"] == seed
+            ),
+            None,
+        )
+        if row is not None:
+            target_entry = entry
+            baseline_row = row
+            break
+    if baseline_row is None or target_entry is None:
+        # No stage1 star has an "easy" row at all (e.g. every star hit a crash-tolerant infra skip,
+        # or a resumed stage1 didn't cover this exact seed) -- nothing to compare a probe against.
         return violations, elapsed_added
 
     # Synthetic case labels embed the actual shift value / a distinct suffix -- NOT bare constant
@@ -980,6 +1000,7 @@ def _run_property_probes(
                 determinism_violation = check_determinism(
                     (baseline_row.get("recovered_period_days"), baseline_row.get("top_score")),
                     (repeat_period, repeat_score),
+                    property_config,
                 )
                 if determinism_violation is not None:
                     violations.append(determinism_violation)
@@ -1188,9 +1209,24 @@ def _run_funnel_stages(
             funnel_config,
             effective_property_config,
             stage1_outcome.rows,
+            max_candidate_runtime_seconds - cumulative_seconds,
         )
         cumulative_seconds += probe_seconds
         stage_runtimes["stage1"] = stage_runtimes["stage1"] + probe_seconds
+        # Attribute an overshoot caused by the probes themselves to stage1 explicitly -- otherwise
+        # stage2's OWN pre-dispatch budget check (fed a now-negative remaining budget) would trip
+        # first and misreport this as a stage2 rejection, even though the overshoot happened here.
+        if cumulative_seconds >= max_candidate_runtime_seconds:
+            return CandidateFunnelResult(
+                "stage1",
+                False,
+                {},
+                None,
+                "candidate runtime budget exceeded",
+                True,
+                [],
+                stage_runtimes=stage_runtimes,
+            )
         if property_violations:
             return CandidateFunnelResult(
                 "stage1",
