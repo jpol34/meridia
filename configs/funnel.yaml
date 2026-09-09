@@ -41,3 +41,13 @@ stage3_injection_seeds: 8
 # helps because scrambling actually changes the flux. 46 stars x 8 realizations = 368 control
 # scores; the mid-run q floor is 0.10 regardless (the sample is still star-limited).
 stage3_control_seeds: 8
+# Cadence-aware per-item sandbox timeout (evolution/timeout_scaling.py), OFF by default -- absent
+# here means every default (enabled: false) applies, byte-identical to the flat
+# per_star_timeout_seconds behavior above for every star. See that module's docstring and
+# docs/ROADMAP.md's Phase 3.5 entry for the finding this exists to address (~8% of stars are TESS
+# fast-cadence products with ~6x the sample count of a normal star) and the revisit trigger before
+# ever setting enabled: true. Uncomment to turn on (only after that gate has run):
+# timeout_scaling:
+#   enabled: true
+#   reference_samples: 20000
+#   max_timeout_seconds: 150.0

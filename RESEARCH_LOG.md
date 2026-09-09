@@ -2500,3 +2500,70 @@ Recorded in three places per the Phase 3.3 write-up: the comment block above
 `THIRD_PARTY_ALLOWED` in `sandbox/validate.py`, `docs/ROADMAP.md`'s 3.3 paragraph, and here.
 Revisit trigger: reopen only once live runs show candidates actually rejected for runtime/timeout
 on pure-numpy compute.
+
+## 2026-09-09 — Finding: `per_star_timeout_seconds` disproportionately kills fast-cadence stars,
+## independent of candidate quality (found live during Phase 3's B1 re-gate)
+
+**Scope.** Discovered while monitoring the live two-arm Phase 3 B1 grid-novelty re-gate (Railway
+environments `production` and `gate-arm-b`, population 8, generations 10). Two candidates in arm A
+(candidates 5 and 11, generation 1 and generation 2 respectively) showed elevated stage3
+timeout-crash rates (10.9% and 8.3% of items) while every other candidate observed in both arms
+(~30+) showed 0.0-0.1%.
+
+**Root cause, verified, not assumed.** Every one of candidate 11's 117 crashed stage3 events had
+`elapsed_seconds` exactly `20.0` -- `configs/funnel.yaml`'s `per_star_timeout_seconds` to the
+decimal, i.e. a wall-clock kill, not candidate code raising. Cross-referencing WHICH stars crashed
+in both slow candidates (5 and 11 -- different code, different LLM calls) showed heavy overlap on
+the same specific TICs: 360630575, 409794137, 54002556, 257527578, and others, each crashing at or
+near the maximum possible rate in both candidates. That is a property of the STAR, not the
+candidate. Opened the actual FITS files for these TICs: all are TESS 20-second fast-cadence
+products (`a_fast` in their cache path) with 109,000-118,000 samples, versus ~20,000 for a normal
+2-minute-cadence star -- a ~5.5-6x density difference. Counted the dataset: 12 of the 150 stars in
+`datasets/smoke.json` (8%) are this fast-cadence variant. `docs/ROADMAP.md` previously stated the
+dataset was uniformly "2-minute SPOC cadence" -- corrected in the same PR as this entry.
+
+**Why this matters.** A flat per-item timeout doesn't account for a star's actual sample count, so
+any candidate doing genuinely more thorough per-cadence work (segmented detrending, per-cycle
+refinement grids -- exactly what candidates 5 and 11 were doing, both legitimate ideas per their
+stated hypotheses, not obviously bad code) gets penalized specifically on this 8% of stars,
+independent of algorithm quality. This is a real, previously-uncharacterized bias in the evaluation
+harness against algorithmic thoroughness, not a "candidate is buggy" situation -- candidate 11 still
+reached stage3 and archived at F=0.270 despite losing ~11% of its stage3 items this way, meaning its
+true quality is likely understated by an unknown amount.
+
+**What shipped, and what didn't.** A cadence-aware per-item timeout dial
+(`evolution/timeout_scaling.py::FunnelConfig.timeout_scaling`), off by default, scaling the timeout
+with each star's own sample count (floor = today's flat 20.0s, ceiling = an absolute 150.0s).
+Considered and rejected: a flat bump to `per_star_timeout_seconds` -- this project's own
+`configs/budgets.railway.yaml` already states raising that constant is "a methodology change wearing
+a performance costume," and a flat bump doesn't fix the actual mechanism (a 6x-denser star still
+needs proportionally more time than a 2-minute star, whatever the flat number is). Deliberately built
+as a NESTED `FunnelConfig` field rather than a separate sibling config excluded from
+`_hash_funnel_config` (the `PropertyCheckConfig` pattern) -- an adversarial plan review caught that
+this dial changes which items get killed and therefore feeds `F(q)`/`pauc`/promotion directly, unlike
+a property check (which only filters already-broken candidates at stage1), so it must participate in
+the same archive scope key every other funnel-shape field does. Also fixed in the same pass, per that
+review: `sandbox/pool.py`'s dead-worker path was charging a flat `pending.timeout_seconds` as
+`elapsed_seconds` regardless of whether a worker died in a fraction of a second (a fast crash) or a
+full timeout -- pre-existing, minor at a flat 20.0s, but would have inflated `max_candidate_
+runtime_seconds` accounting substantially once timeouts can scale to 150.0s. Now charges the real
+measured wall-clock elapsed, bounded above by the item's own effective timeout.
+
+**A real, expected side effect of nesting this in `FunnelConfig`**: merging this PR changes
+`scope_key`/`_hash_funnel_config`'s output for every dataset/seed/funnel-config combination the
+project has ever run under, even with `timeout_scaling.enabled` left at its default `false` --
+adding ANY field to `FunnelConfig` changes what `model_dump_json()` produces, which is exactly what
+the archive scope key hashes. This is not a bug, and it's the same thing every other `FunnelConfig`
+field addition has always done (see the "Scope stability rule") -- the next `evolve` invocation
+after this merges will see a cold new scope and auto-carry-over will re-score the prior scope's
+surviving representatives under the (behaviorally identical, since the dial is off) new funnel
+config, exactly as designed. Flagged explicitly here so it isn't mistaken for a regression the
+first time someone notices scope_key changed across this merge.
+
+**NOT built**: the live A/B gate that would authorize flipping `timeout_scaling.enabled: true` in
+any shipped config, and the `scripts/benchmark_eval_throughput.py` rework its `at_or_above_timeout`
+statistic needs first (it currently compares against one flat scalar, meaningless once timeouts are
+per-item). Revisit trigger stated in `evolution/timeout_scaling.py`'s module docstring and
+`docs/ROADMAP.md`'s Phase 3.5 entry. This PR ships the mechanism only, inert, and was built and
+reviewed while the B1 re-gate itself was still in flight -- held for merge until that gate completes,
+per this project's standing "no code lands between arm A and arm B" rule.

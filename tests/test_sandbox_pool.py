@@ -6,6 +6,7 @@ from unittest import mock
 
 import numpy as np
 import psutil
+import pytest
 
 from meridia.sandbox._pid_registry import kill_all_active_sandboxes
 from meridia.sandbox.pool import CandidateWorkerPool
@@ -387,3 +388,121 @@ def test_shared_npz_non_oserror_failure_degrades_to_a_private_file(tmp_path):
     assert sorted(shared.glob("*.npz")) == []  # nothing landed in the shared dir
     assert not list(shared.glob(".tmp_*"))  # and the temp file was cleaned up
     assert real_replace is os.replace  # patch was scoped, not global
+
+
+# --- Phase 3 follow-up: cadence-aware per-item timeout resolver (evolution/timeout_scaling.py) --
+
+
+_KILLS_WORKER_CANDIDATE_SOURCE = """
+import os
+from meridia.detectors.base import Candidate, DetectionResult
+
+class SelfKillingDetector:
+    name = "self_kill"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        os._exit(1)
+
+DETECTOR = SelfKillingDetector()
+"""
+
+
+def test_pool_timeout_resolver_receives_the_prepared_array_and_overrides_the_deadline():
+    """The resolver must be called with the ACTUAL prepared time array (not the raw submitted
+    item), and its return value -- not the flat `timeout_seconds` argument -- must govern the
+    deadline. Proven by submitting with a long flat timeout_seconds but a resolver that returns a
+    much shorter one: the hanging detector must be killed on the resolver's schedule."""
+    seen_lengths = []
+
+    def resolver(time_arr):
+        seen_lengths.append(len(time_arr))
+        return 1.0  # much shorter than the flat timeout_seconds=20.0 passed to submit()
+
+    with CandidateWorkerPool(_HANGING_CANDIDATE_SOURCE, n_workers=1) as pool:
+        start = time_module.monotonic()
+        future = pool.submit(
+            (0, 0, 0), _prepare_ok, timeout_seconds=20.0, timeout_resolver=resolver
+        )
+        result = future.result(timeout=30.0)
+        elapsed_wall = time_module.monotonic() - start
+
+    assert seen_lengths == [200]  # length of _synthetic_arrays()'s time_arr
+    assert result is not None
+    _entry, _case, _sd, _true_period, sandbox_result = result
+    assert sandbox_result.timed_out is True
+    # Killed around the resolver's 1.0s, nowhere near the flat 20.0s -- generous margin for
+    # monitor-thread poll granularity and process teardown.
+    assert elapsed_wall < 10.0
+    assert sandbox_result.elapsed_seconds == pytest.approx(1.0)
+
+
+def test_pool_timeout_resolver_raising_degrades_to_flat_timeout_seconds():
+    """A resolver bug must never lose an item -- degrade to the flat timeout instead of hanging or
+    propagating. Proven by a resolver that always raises, submitted with a short flat
+    timeout_seconds against a hanging detector: it must still be killed, on the flat schedule."""
+
+    def bad_resolver(time_arr):
+        raise RuntimeError("resolver bug")
+
+    with CandidateWorkerPool(_HANGING_CANDIDATE_SOURCE, n_workers=1) as pool:
+        future = pool.submit(
+            (0, 0, 0), _prepare_ok, timeout_seconds=1.0, timeout_resolver=bad_resolver
+        )
+        result = future.result(timeout=30.0)
+
+    assert result is not None
+    _entry, _case, _sd, _true_period, sandbox_result = result
+    assert sandbox_result.timed_out is True
+    assert sandbox_result.elapsed_seconds == pytest.approx(1.0)
+
+
+def test_pool_timeout_resolver_non_finite_output_degrades_to_flat_timeout_seconds():
+    for bad_value in (0.0, -5.0, float("nan"), float("inf")):
+
+        def resolver(time_arr, _v=bad_value):
+            return _v
+
+        with CandidateWorkerPool(_HANGING_CANDIDATE_SOURCE, n_workers=1) as pool:
+            future = pool.submit(
+                (0, 0, 0), _prepare_ok, timeout_seconds=1.0, timeout_resolver=resolver
+            )
+            result = future.result(timeout=30.0)
+
+        assert result is not None
+        _entry, _case, _sd, _true_period, sandbox_result = result
+        assert sandbox_result.timed_out is True
+        assert sandbox_result.elapsed_seconds == pytest.approx(1.0)
+
+
+def test_pool_no_resolver_is_byte_identical_to_todays_flat_behavior():
+    """The default (timeout_resolver=None) path -- confirms the no-op guarantee end to end, not
+    just at the pure-function level (see test_timeout_scaling.py)."""
+    with CandidateWorkerPool(_HANGING_CANDIDATE_SOURCE, n_workers=1) as pool:
+        future = pool.submit((0, 0, 0), _prepare_ok, timeout_seconds=1.0)
+        result = future.result(timeout=30.0)
+
+    assert result is not None
+    _entry, _case, _sd, _true_period, sandbox_result = result
+    assert sandbox_result.timed_out is True
+    assert sandbox_result.elapsed_seconds == pytest.approx(1.0)
+
+
+def test_dead_worker_crash_charges_actual_elapsed_not_the_full_effective_timeout():
+    """Adversarial-review finding: a worker that dies almost instantly (a genuine crash, not a
+    timeout) must not be charged a full timeout's worth of elapsed_seconds -- that would inflate
+    max_candidate_runtime_seconds accounting for an event that cost almost no wall clock, and gets
+    worse as per-item timeouts scale up via timeout_resolver. Uses a real subprocess that kills
+    itself outright (os._exit) rather than raising inside detect() -- the latter is caught and
+    returned as a normal error response, not a dead-worker/EOF event."""
+    with CandidateWorkerPool(_KILLS_WORKER_CANDIDATE_SOURCE, n_workers=1) as pool:
+        future = pool.submit((0, 0, 0), _prepare_ok, timeout_seconds=150.0)
+        result = future.result(timeout=30.0)
+
+    assert result is not None
+    _entry, _case, _sd, _true_period, sandbox_result = result
+    assert sandbox_result.error is not None
+    # The crash was near-instant; charged elapsed must be far below the 150.0s it would have been
+    # charged if the dead-worker path blindly used the (effective) timeout instead of measured
+    # wall clock.
+    assert sandbox_result.elapsed_seconds < 10.0
