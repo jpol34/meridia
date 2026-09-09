@@ -191,3 +191,43 @@ download_seed_asset() {
     echo "[read_only_assets] baseline_cache seed installed at ${db_path}"
     return 0
 }
+
+# reset_run_mode_noop <log_prefix>
+#
+# Best-effort self-clear of the RUN_MODE service variable back to "noop", called as the LAST step
+# of a job script, after all real work (state upload, etc.) is already durably complete. Purely
+# defense-in-depth against a future stray boot replaying whatever mode was last armed -- the
+# primary safeguard is that evolve-job's GitHub source should NOT be autodeploy-connected (see
+# docs/RAILWAY_JOBS.md), so nothing should boot this container except a deliberate manual trigger
+# in the first place.
+#
+# `--skip-deploys` is load-bearing, not decoration: it updates the stored variable without
+# booting a new deployment, so there is no race with this container's own exit. An earlier design
+# (see git history) used a plain `--set`, which DOES trigger a redeploy and could race-kill the
+# container mid-exit -- that was the correct reason to reject it at the time. `--skip-deploys`
+# removes that race entirely, which is what makes self-clearing safe to ship now.
+#
+# No-op, non-fatal, and silent-by-design when RAILWAY_TOKEN is unset (the shipped default): the
+# manual "reset RUN_MODE after a run" runbook step in docs/RAILWAY_JOBS.md still applies until an
+# operator deliberately provisions a scoped Railway Project Token
+# (https://docs.railway.com/reference/public-api#tokens) as the RAILWAY_TOKEN service variable.
+# RAILWAY_PROJECT_ID / RAILWAY_ENVIRONMENT_ID / RAILWAY_SERVICE_ID are injected automatically by
+# Railway into every deployment -- not something an operator needs to set.
+reset_run_mode_noop() {
+    local prefix="${1:-job}"
+    if [ -z "${RAILWAY_TOKEN:-}" ]; then
+        echo "[${prefix}] RAILWAY_TOKEN not set -- skipping self-clear of RUN_MODE; reset it manually before the next trigger (see docs/RAILWAY_JOBS.md)"
+        return 0
+    fi
+    if railway variable set "RUN_MODE=noop" \
+        --skip-deploys \
+        --project "${RAILWAY_PROJECT_ID:?RAILWAY_PROJECT_ID missing -- Railway should inject this automatically}" \
+        --environment "${RAILWAY_ENVIRONMENT_ID:?RAILWAY_ENVIRONMENT_ID missing -- Railway should inject this automatically}" \
+        --service "${RAILWAY_SERVICE_ID:?RAILWAY_SERVICE_ID missing -- Railway should inject this automatically}" \
+        >/dev/null 2>&1; then
+        echo "[${prefix}] RUN_MODE reset to noop"
+    else
+        echo "[${prefix}] RUN_MODE self-clear failed (non-fatal) -- reset it manually before the next trigger" >&2
+    fi
+    return 0
+}

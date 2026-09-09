@@ -23,6 +23,20 @@ RUN curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/
     && mv "/tmp/gh_${GH_CLI_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh \
     && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_CLI_VERSION}_linux_amd64"
 
+# Pinned Railway CLI static binary (musl build -- portable to this glibc base image with no
+# runtime deps). Used only for the self-clearing RUN_MODE step at the very end of
+# run_evolve_job.sh/run_replay_job.sh (`railway variables --set RUN_MODE=noop --skip-deploys`) --
+# --skip-deploys is load-bearing: it updates the stored variable without booting a new deployment,
+# so there is no race with this container's own exit (see those scripts' final step for the full
+# reasoning). Best-effort only: both scripts skip this step gracefully when RAILWAY_TOKEN is unset.
+ARG RAILWAY_CLI_VERSION=5.50.2
+RUN curl -fsSL "https://github.com/railwayapp/cli/releases/download/v${RAILWAY_CLI_VERSION}/railway-v${RAILWAY_CLI_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+    -o /tmp/railway.tar.gz \
+    && tar -xzf /tmp/railway.tar.gz -C /tmp \
+    && mv /tmp/railway /usr/local/bin/railway \
+    && chmod +x /usr/local/bin/railway \
+    && rm -rf /tmp/railway.tar.gz
+
 # Dependency layer, split from the project layer for build-cache reuse. Previously this file did
 # `COPY src ./src` and THEN `pip install ".[serve]"`, so touching any file under src/ invalidated
 # the install layer and re-downloaded/rebuilt every third-party dependency -- ~50s of avoidable
