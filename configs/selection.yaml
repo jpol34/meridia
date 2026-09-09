@@ -26,12 +26,21 @@ rank_softmax_temperature: 2.0
 # cluster is never evicted). Far above realistic candidate counts at current budgets.
 archive_capacity: 32
 
-# Phase 2.4 (B1): novelty/admission test. "signature_exact" (default) is the original
-# exact-behavioral-signature clustering rule, unchanged. "grid" is the new MAP-Elites-style
-# descriptor-cell admission test -- NOT the default yet; see
-# src/meridia/evolution/archive.py::SelectionConfig.novelty_mode's docstring for the
-# selection_simulation.py replay finding this default is waiting on before flipping.
-novelty_mode: signature_exact
+# Phase 2.4 (B1): novelty/admission test. "signature_exact" was the original exact-behavioral-
+# signature clustering rule (nearly vacuous at this project's scale -- almost every candidate
+# reads as novel). Flipped to "grid" on 2026-09-08 despite that dial's own live gate coming back
+# NO-GO (RESEARCH_LOG.md's 2026-09-08 B1 entries): the gate's -0.142 pAUC delta was found to be
+# confounded by an unrelated B4c racing-near-tie veto blocking a legitimate promotion in the grid
+# arm, and the design as tested is admittedly underpowered -- only 4 x 3 = 12 cells
+# (novelty_grid_pauc_bins x novelty_grid_easy_recall_bins), since Phase 3's <approach> axis
+# (archive.py::Archive._approach_axis) hasn't landed yet to give the grid real dimensionality.
+# Explicit user call: ship it now rather than wait, on the strength of the structural
+# archive-sparsity finding (grid mode's admission is mechanically coarser regardless of run
+# length -- that part of the gate wasn't confounded) balanced against the unconfirmed magnitude.
+# NOTE FOR A FUTURE SESSION: re-evaluate this default once Phase 3's approach axis lands --
+# that's the config this dial was actually designed for, and the one it hasn't been tested in.
+# If Phase 3 work doesn't naturally prompt a revisit, treat this comment as the prompt to do so.
+novelty_mode: grid
 novelty_grid_pauc_bins: 4
 novelty_grid_easy_recall_bins: 3
 novelty_grid_knn_k: 3

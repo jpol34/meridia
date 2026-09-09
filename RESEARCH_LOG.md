@@ -2418,3 +2418,22 @@ once Phase 3's `<approach>` axis gives the grid real dimensionality) should hold
 already done, but with awareness that a near-tie veto landing asymmetrically is a real, if low-
 probability, source of gate noise worth a larger population/more generations to average out, not a
 protocol bug to fix.
+
+## 2026-09-08 — Explicit override: `novelty_mode` flipped to "grid" despite the B1 NO-GO
+
+**User decision, recorded for the record.** After the confound writeup above, discussed whether
+grid novelty had genuinely "had its due" as a methodology. Assessment: the structural finding
+(grid's admission is mechanically coarser -- 5 vs 15 archive entries) is trustworthy regardless of
+sample size, but the *quantitative* verdict (-0.142 pAUC) rests on one confounded, small
+(population 4, generations 4) run, and the design as tested is admittedly underpowered -- only
+4 x 3 = 12 cells, since Phase 3's `<approach>` axis (which the grid design was actually built to
+use) hasn't landed. User's explicit call: ship `novelty_mode: grid` now rather than wait for
+another gate, with a note to revisit once Phase 3 lands -- see `configs/selection.yaml`'s inline
+comment, which is written as the trigger for that future revisit if Phase 3 work doesn't naturally
+prompt it. This is a deliberate departure from this project's usual "only a passing gate flips a
+default" rule (Phase 0/1/Track A precedent) -- justified here specifically because the one gate
+result available is known-confounded, not because the rule itself is being abandoned.
+
+Full test suite re-run after the flip: all non-skipped tests pass (no test asserts
+`configs/selection.yaml`'s value directly, unlike `configs/prompting.yaml`'s coverage in
+`tests/test_prompt_config.py`).
