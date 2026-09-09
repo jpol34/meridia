@@ -285,6 +285,49 @@ items are not superseded, just relocated:
   above, not a champion that happened to survive a plateaued, narrow-injection, unverified-metric
   search. Should land after Phase 5 (real-planet validation), not before.
 
+## Cross-run continuity ("Scope stability rule", relocated from the archived roadmap)
+
+Several in-code comments (`evolution/loop.py`'s auto-carry-over block, `cli/main.py`'s
+`--no-carry-over` help text) point here for this rule; it previously only lived in
+`docs/ROADMAP_ARCHIVE_2026-08.md` (2026-08-25 entry), a stale cross-reference. Restated here so
+this document is actually where those pointers land.
+
+**The rule.** The archive is keyed by `scope_key = manifest_hash:funnel_config_hash:seed`
+(`archive.py`). Any change to the star manifest, funnel config, or seed resets the archive to a
+fresh scope — this has silently orphaned a champion lineage twice in this project's history (once
+via a manifest expansion, once via a funnel_config change) before the rule was named. `evolve` now
+auto-detects a cold new scope and carries forward the prior scope's surviving archive
+representatives automatically, **re-evaluated against the new universe** rather than trusting
+their old scores (`evolution/carry_over.py`) — the person making the scope-changing edit must
+still call out in the RESEARCH_LOG entry what carried over and what didn't, not rely on the log
+output alone.
+
+**Where this sits relative to the rest of the project's continuity design** (mapped explicitly
+this session, prompted by a question about whether repeated `evolve` invocations start from
+scratch): one canonical lineage (the main `evolve-state.tar.gz` STATE_ASSET) accumulates
+indefinitely across real research runs — a fresh invocation auto-inherits the prior promoted
+champion (`get_resumable_champion`) scoped to `(manifest, funnel_config, seed)`. A/B gates
+(like Phase 2's B1 or Phase 3's re-gate) are disposable forks on their own throwaway STATE_ASSET
+names, never merged back into the canonical lineage — this matches the closest published prior
+art (FunSearch, AlphaEvolve, OpenEvolve, classical evolutionary-computation checkpointing all
+treat "resume" as crash-recovery/lineage-continuation, never as a methodology-comparison
+mechanism), and meridia's carry-over already does the one thing OpenEvolve's own checkpoint/resume
+implementation notably does *not*: it re-scores carried candidates under the current evaluator
+rather than trusting stored scores verbatim across a harness change.
+
+**Follow-up identified but not built (real design decision, not a quick fix):** promoted
+champions get de-biasing re-evaluation (`champion_reeval_enabled`, Phase 2.4/B4b) to correct the
+optimizer's-curse upward bias in a single stored score, but the rest of the archive never gets
+re-validated just because time has passed — only a scope change triggers re-scoring (via
+carry-over), and even then only for the entries carried across. The uncertain-quality-diversity
+literature (Flageat & Cully, arXiv:2302.00463 and arXiv:2006.14253) treats this as a real risk in
+any noisy-evaluator archive: a lucky evaluation can let a candidate occupy an archive cell (or in
+this project's case, a novelty-grid cell) it doesn't deserve, and the standard mitigation is
+periodic re-evaluation of archive elites (not just the champion) with re-placement by the
+corrected score. Worth considering if this project's archive is ever observed to hold entries
+whose recorded fitness looks implausibly stale or lucky in a live run's `analyze-run` output — not
+worth building speculatively ahead of that signal.
+
 ## Sequencing notes
 
 - Phase 0 blocks everything — several items are bugs, not enhancements.

@@ -416,8 +416,9 @@ def evolve(
         False,
         "--no-carry-over",
         help=(
-            "Skip the automatic scope-change carry-over (see docs/ROADMAP.md's 'Scope stability' "
-            "note): normally, if this run's own scope has no active archive entries yet, evolve "
+            "Skip the automatic scope-change carry-over (see docs/ROADMAP.md's 'Cross-run "
+            "continuity / Scope stability rule' section): normally, if this run's own scope has "
+            "no active archive entries yet, evolve "
             "auto-carries-over the most recent other-scope run's surviving representatives before "
             "generation 1. Pass this for a deliberate cold start (e.g. the confirmatory holdout "
             "campaign, which needs a frozen scope with no inherited history by design). Implied "
