@@ -241,6 +241,60 @@ def test_insert_metrics_stdout_stderr_default_to_null(store):
     assert row["stderr"] is None
 
 
+def test_insert_candidate_approach_axis_round_trip(store):
+    """Phase 3.1 (docs/ROADMAP.md): candidates.approach_axis persists the candidate's own
+    <approach> self-declaration, read back by archive.py::Archive._approach_axis via
+    get_active_archive's LEFT JOIN."""
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending", approach_axis="search")
+
+    row = store._conn.execute(
+        "SELECT approach_axis FROM candidates WHERE id = ?", (candidate_id,)
+    ).fetchone()
+    assert row["approach_axis"] == "search"
+
+
+def test_insert_candidate_approach_axis_defaults_to_null(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+
+    row = store._conn.execute(
+        "SELECT approach_axis FROM candidates WHERE id = ?", (candidate_id,)
+    ).fetchone()
+    assert row["approach_axis"] is None
+
+
+def test_insert_metrics_property_violations_round_trip(store):
+    """Phase 3.2: candidate_metrics.property_violations is a JSON list of PropertyCheckKind
+    strings for a stage1 rejection distinct from a bare crash."""
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_metrics(
+        candidate_id,
+        "stage1",
+        {},
+        None,
+        1.0,
+        3,
+        error="property check failed: constant_score (...)",
+        property_violations=["constant_score"],
+    )
+
+    row = store._conn.execute(
+        "SELECT property_violations FROM candidate_metrics WHERE candidate_id = ?",
+        (candidate_id,),
+    ).fetchone()
+    assert json.loads(row["property_violations"]) == ["constant_score"]
+
+
+def test_insert_metrics_property_violations_default_to_null(store):
+    candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
+    store.insert_metrics(candidate_id, "stage2", {"case": "weak"}, 0.4, 12.0, 9)
+
+    row = store._conn.execute(
+        "SELECT property_violations FROM candidate_metrics WHERE candidate_id = ?",
+        (candidate_id,),
+    ).fetchone()
+    assert row["property_violations"] is None
+
+
 def test_insert_evaluation_event_round_trip(store):
     candidate_id = store.insert_candidate(1, None, "hyp", "code", "pending")
     store.insert_evaluation_event(
@@ -736,6 +790,25 @@ def test_insert_run_persists_selection_config_hash(store):
         "SELECT selection_config_hash FROM runs WHERE run_id = ?", ("run1",)
     ).fetchone()
     assert row["selection_config_hash"] == "selhash-a"
+
+
+def test_insert_run_persists_property_check_config_hash(store):
+    """Phase 3.2: runs.property_check_config_hash, alongside prompting_config_hash -- lets
+    --resume detect a property-check config change mid-run. NULL is "unknown, allow"."""
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        3,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        property_check_config_hash="prophash-a",
+    )
+    row = store._conn.execute(
+        "SELECT property_check_config_hash FROM runs WHERE run_id = ?", ("run1",)
+    ).fetchone()
+    assert row["property_check_config_hash"] == "prophash-a"
 
 
 # --- Per-evaluation idempotent resume -----------------------------------------------------
