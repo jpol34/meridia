@@ -555,8 +555,14 @@ preventing recurrence).
   evaluations, so the existing ~636s/46-star reliability-check cost is plausibly affordable per
   promotion event even unchanged; a cheaper subset (e.g. the open real-planet-set split, or a
   smaller VALIDATION sample) is the fallback if it isn't.
-- **5.5-C: demote/replace candidate 245** as a one-time cleanup action once 5.5-A/B land, so the
-  live champion isn't left in its current known-degenerate state indefinitely.
+- **5.5-C: reset, don't surgically fix, the existing archive.** No real search has run under
+  production stakes yet — this is a pre-production system finding a real gap in itself, which is
+  the point of Phase 5. Once 5.5-A/B's guardrails land, wipe the archive DB (`evolve.db` and its
+  `archive`/`candidates`/`generations` tables — the whole thing, not a targeted delete of just
+  candidate 245's row) and start a fresh `evolve` run under the hardened gate, rather than trying to
+  carefully demote/replace one contaminated champion inside state that predates the fix. Simpler and
+  lower-risk than surgical cleanup, and avoids leaving other not-yet-discovered rot in the same
+  archive from before this gap was known about.
 - Sequencing: needs its own plan + adversarial `plan-review` pass before building (this is a real
   change to the promotion gate, not a small fix) — do not build directly from this roadmap entry
   alone.
