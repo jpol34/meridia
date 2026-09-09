@@ -40,10 +40,14 @@ this roadmap:
   Much of the "weak" difficulty tier (15.8% recall) likely lives at the few-transit end.
 - **Injection geometry is realistic on some axes, fixed/exploitable on others** (`sampling.py`,
   `inject.py`, verified directly): period/impact-parameter/inclination are randomized per star+seed
-  and geometrically consistent (good); but **limb-darkening coefficients are hardcoded to (0.3, 0.2)
-  and eccentricity to 0.0 for every single injection**, and impact parameter is capped at b≤0.5 (no
-  grazing transits ever injected). This is a real, verified overfitting surface — a candidate could
-  specialize on one fixed transit shape/geometry family that no real population of planets shares.
+  and geometrically consistent (good). **Stale as of Phase 0.3 landing (verified 2026-09-09 while
+  scoping Phase 4.1 — see below): limb-darkening coefficients and eccentricity are no longer fixed
+  constants, and impact parameter is no longer capped at 0.5.** `injection/inject.py` v2 (2026-09)
+  samples limb-darkening coefficients from a Kipping (2013) triangular-space distribution
+  approximating Claret (2017) TESS-band values, eccentricity from a Kipping (2013) Beta prior
+  (capped at 0.4), and impact parameter uniformly in [0, 1.0] (including grazing transits). This
+  paragraph is left here, corrected, as a record of the overfitting surface Phase 0.3 closed —
+  see Phase 0.3's entry below and Phase 4.1's entry for the periodic-re-draw half of this concern.
 - Most classic per-event vetoes (odd/even, Chases, Kepler DV tests) were designed and validated for
   Kepler's many-transit regime and **do not straightforwardly apply** at 1-3 observed events — several
   literal recipes (e.g. "remove the strongest event, check if SNR² drops >50%") are actively wrong at
@@ -67,13 +71,14 @@ artifacts that would silently corrupt any of the later phases if left in place.
   guard has different (and wrong) semantics from `Archive.insert`'s in-memory guard — a non-challenger
   archive replace can silently null out a previously-set `fpr_gated=True` flag in the DB while memory
   disagrees, reintroducing the exact PR #43 regression. Needs a real partial-column UPDATE.
-- **0.3 Diversify synthetic injections.** Sample limb-darkening coefficients per-injection (e.g. drawn
-  from a plausible Teff-conditioned range via Claret-table lookup, or at minimum randomized within a
-  realistic band, not one fixed pair), give eccentricity a real distribution (small values via a
-  Kipping-style beta prior, not always exactly 0), and allow impact parameter up to near-grazing
-  (today capped at 0.5) so the evaluation harness isn't teaching detectors to expect one narrow
-  transit-shape family. This directly targets the verified overfitting surface above and is a
-  precondition for anything found in Phase 5 (real-planet validation) to be meaningful.
+- **0.3 Diversify synthetic injections. DONE (`injection/inject.py`/`sampling.py` v2, 2026-09;
+  confirmed still live 2026-09-09 while scoping Phase 4.1).** Limb-darkening coefficients are now
+  sampled per-injection from a Kipping (2013) triangular-space distribution approximating Claret
+  (2017) TESS-band quadratic coefficients (was: fixed at (0.3, 0.2)); eccentricity gets a real
+  Kipping (2013) Beta-prior distribution capped at 0.4 (was: always 0.0); impact parameter is
+  sampled uniformly in [0, 1.0], including grazing transits (was: capped at 0.5). This directly
+  targeted the verified overfitting surface above and is a precondition for anything found in
+  Phase 5 (real-planet validation) to be meaningful.
 - **0.4 Delete confirmed-dead code.** `context.py::summarize_recent_candidates`/`build_champion_summary`/
   `weakest_case` (superseded by the archive digest); the legacy McNemar `paired_significance_test` if
   truly unused now that `paired_bootstrap_delta` is the live promotion gate (verify first — do not
@@ -268,9 +273,52 @@ specifically (one recent survey found frameworks losing >1500 points on private 
 gaining on public scores). A dev/validation split does **not** guard against this on its own, because
 both splits share the same injection generator.
 
-- **4.1** (Overlaps Phase 0.3) Diversify the injection generator itself, and periodically re-draw which
-  specific injection realizations are used (not the whole procedure, just which draws) so no fixed
-  artifact persists indefinitely.
+- **4.1 ADDRESSED 2026-09-09 (Overlaps Phase 0.3) — revised approach, see below.** Diversify the
+  injection generator itself, and periodically re-draw which specific injection realizations are
+  used (not the whole procedure, just which draws) so no fixed artifact persists indefinitely.
+  - *"Diversify the generator itself"* was already done by Phase 0.3 (see above) — per-injection
+    limb-darkening/eccentricity/impact-parameter are real distributions, not fixed constants, as of
+    the 2026-09 `injection/inject.py` v2 rewrite.
+  - *"Periodically re-draw realizations"*: the original plan for this half was a new cross-invocation
+    "seed epoch" mechanism that would rotate the entire stage3 seed set on a schedule across separate
+    `evolve` launches. An adversarial plan review (2026-09-09) rejected it as fatally flawed: it
+    assumed seed-epoch bookkeeping that doesn't exist, would silently reset the champion's comparison
+    baseline back toward the pre-Phase-0.3-diversification state on every fresh launch (no persistent
+    "which epoch are we on" state across invocations), and would multiply per-run stage3 compute cost
+    with no budget allocated for it.
+  - The review's research turned up an existing, already-built, already-tested, already-enabled
+    mechanism that satisfies the actual roadmap wording without any of that risk:
+    `evolution/champion_reeval.py::reevaluate_champion`, gated by
+    `SelectionConfig.champion_reeval_enabled`. After every promotion, it re-scores the new champion's
+    stored `source_code` under a **fresh injection seed** (`_hash64(seed, "champion_reeval", gen,
+    candidate_id)`, disjoint from the run's stage3 seeds) — i.e. it genuinely re-draws which specific
+    injection realizations the champion is measured against, mid-run, on a real cadence (every
+    promotion), with no new machinery needed. Its item-universe-mismatch handling (re-eval rows come
+    from a different `(tic_id, seed)` universe than the run's own stage3 rows) is deliberately worked
+    out in the module docstring and covered by
+    `tests/test_champion_reeval.py::test_reeval_and_challenger_from_disjoint_seeds_pair_by_tic_id_with_no_spurious_delta`,
+    which asserts that pairing two behaviorally-identical candidates scored under disjoint seed sets
+    produces a bootstrap CI covering 0 (the seed-set mismatch alone must never manufacture a spurious
+    delta). Cost is one extra stage3 funnel pass per promotion — bounded and already budgeted-for
+    policy per the 2026-09-08 Track B close-out (see `configs/selection.yaml`'s comment on this dial).
+    `champion_reeval_enabled: true` (and its complement `racing_near_tie_enabled: true`, which spends
+    extra seeds specifically at promotion near-ties — the other place a single fixed-seed draw is
+    least trustworthy) were **already flipped on in `configs/selection.yaml` as of commit
+    e123235/2026-09-08**, ahead of and independent of this Phase 4.1 write-up — this entry documents
+    and closes out that decision rather than newly shipping it.
+  - **Known residual limitation, left as a note rather than new unreviewed machinery**: re-eval is
+    deliberately "measurement only" — `reeval_fitness`/`reeval_pauc` are persisted on the archive row
+    for display and for future promotion attempts to consult explicitly, but are never fed back into
+    `fitness`/eviction/admission/sampling (see `archive.py`'s `ArchiveEntry.reeval_fitness` docstring
+    and `loop.py`'s promotion-block comment). So a champion whose fresh-seed score drops is *flagged*
+    (visible in logs/DB/dashboards), not automatically demoted — and stage3's per-run seed set is
+    still fixed across the whole population during a run, so within-run parent-selection pressure
+    still compares candidates on one fixed draw. Full population-wide seed rotation was the more
+    invasive approach the plan review rejected on cost/safety grounds; champion-level periodic
+    re-draw plus an already-diversified generator (Phase 0.3) was judged the right scope for what
+    4.1 actually asks for. If future evidence (e.g. a real live gate showing champions with a large
+    promotion-score/reeval-score gap) suggests flagging isn't enough, revisit whether reeval should
+    gain an explicit auto-demotion path — do not add one speculatively.
 - **4.2 Never expose the raw evaluation/injection code to the LLM**, and audit that this boundary is
   real (the harness, injection parameters, and metric code should be structurally outside anything a
   mutation could read or influence).
