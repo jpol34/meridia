@@ -89,12 +89,15 @@ def test_real_catalogued_period_falls_within_the_68pct_shape_posterior(tic_id):
 def test_default_density_prior_can_undershoot_a_fast_rotator_m_dwarf():
     """Documented real-data miss, pinned rather than silently excluded: TIC 278892590 is a
     20s-fast-cadence M dwarf (real, per `datasets/real_planets.json`'s `cadence` field) with a
-    very short (0.64h) transit duration. The broad default density prior undershoots its true
-    3.31 solar-density-implied period is short enough that the shape-only posterior's 68% CI
-    misses the real 1.51d catalogued period -- a genuine, disclosed limitation of the broad
-    default prior for compact fast rotators, not a module defect (a star-specific density prior,
-    were one available, would fix this -- see `period_posterior_from_shape`'s
-    `stellar_density_solar` parameter)."""
+    very short (0.64h) transit duration and a short (1.51d) real catalogued period. M dwarfs are
+    genuinely much denser than the Sun, but the broad default density prior is centred near solar
+    density and only reaches down to short periods at its low end -- for this star the real
+    period sits too far into that prior's short-period tail for the 16-84th percentile CI to
+    cover it, even though the prior's full support does include it (see
+    `test_shape_posterior_min_period_is_never_above_the_real_catalogued_period` below). A genuine,
+    disclosed limitation of the broad default prior for compact fast rotators, not a module defect
+    (a star-specific density prior, were one available, would fix this -- see
+    `period_posterior_from_shape`'s `stellar_density_solar` parameter)."""
     star = next(s for s in _open_stars() if s["tic_id"] == "278892590")
     result = _posterior_for(star)
     in_ci = result.period_p16_days <= star["period_days"] <= result.period_p84_days
