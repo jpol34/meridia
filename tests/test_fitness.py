@@ -9,6 +9,9 @@ reason F(q) exists.
 
 from __future__ import annotations
 
+import math
+import random
+
 import pandas as pd
 import pytest
 
@@ -130,13 +133,14 @@ def test_score_blind_separated_only_by_thresholding():
     assert fitness(bls_rows, 0.1) > fitness(blind_rows, 0.1)
 
 
-def test_threshold_uses_higher_interpolation_and_null_is_neg_inf():
+def test_threshold_is_smallest_control_score_meeting_the_bound_and_null_is_neg_inf():
     rows = [
         {"tic_id": "T1", "seed": 1, "case": "control", "status": None, "top_score": None},
         {"tic_id": "T2", "seed": 1, "case": "control", "status": None, "top_score": 3.0},
         {"tic_id": "T3", "seed": 1, "case": "control", "status": None, "top_score": 7.0},
     ]
-    # 90th percentile with "higher" interpolation over [-inf, 3, 7] -> 7 (conservative).
+    # Controls are [-inf, 3, 7]. mean(s > 3) = 1/3 > 0.1, so 3 is not admissible; 7 is the
+    # smallest observed value with mean(s > v) = 0 <= 0.1.
     assert matched_fpr_threshold(rows, 0.1) == 7.0
     # No control rows at all -> undefined, never silently unthresholded.
     assert (
@@ -145,6 +149,145 @@ def test_threshold_uses_higher_interpolation_and_null_is_neg_inf():
         )
         is None
     )
+
+
+# --- Phase 5.5-A2: the matched-FPR bound must hold by construction, ties included ---------------
+#
+# The bug these cover: `tau` used to be `np.quantile(controls, 1 - q, method="higher")` compared
+# with a non-strict `score >= tau`. When the control distribution has a point-mass at the selected
+# quantile -- exactly what a detector that falls back to a hardcoded constant score on real,
+# signal-free data produces (docs/ROADMAP.md Phase 5.5, candidate 245) -- `>=` admits the whole
+# tied mass, so the realized false-alarm rate is ~1.0 while the metric claims it is bounded by q.
+
+
+def _realized_far(control_score_values: list[float], tau: float) -> float:
+    """The quantity `matched_fpr_threshold` is supposed to bound: the fraction of this candidate's
+    OWN control scores that a detection rule of `score > tau` would flag."""
+    return sum(1 for s in control_score_values if s > tau) / len(control_score_values)
+
+
+def _tied_control_rows(value: float, n: int) -> list[dict]:
+    return [
+        {"tic_id": f"T{i}", "seed": 1, "case": "control", "status": None, "top_score": value}
+        for i in range(n)
+    ]
+
+
+def test_fully_tied_controls_realize_zero_false_alarm_rate():
+    """The actual bug, reproduced: every control scores the same constant (a detector's fallback
+    value). tau must land ON that value and NOTHING at it may count as a detection."""
+    q = 0.1
+    controls = _tied_control_rows(0.01, 40)
+    tau = matched_fpr_threshold(controls, q)
+    assert tau == 0.01
+    assert _realized_far([0.01] * 40, tau) == 0.0
+
+    # ...and an injected row scoring that same fallback value is NOT a recovery, however good its
+    # status looks. Under the old `>=` rule this scored recall 1.0 on pure noise.
+    rows = controls + [
+        {"tic_id": f"S{i}", "seed": 1, "case": case, "status": "exact", "top_score": 0.01}
+        for i in range(4)
+        for case in ("weak", "moderate")
+    ]
+    assert fitness(rows, q) == 0.0
+    by_case = thresholded_recall_by_case(rows, q)
+    assert by_case["weak"]["recall"] == 0.0
+    assert by_case["moderate"]["recall"] == 0.0
+
+
+def test_partially_tied_controls_still_respect_the_bound():
+    """90% of controls tied at a low fallback value, 10% spread higher -- the realistic shape of
+    the degeneracy (a detector that mostly falls back but occasionally produces a real score)."""
+    q = 0.1
+    values = [0.01] * 89 + [float(i) for i in range(1, 12)]
+    rows = [
+        {"tic_id": f"T{i}", "seed": 1, "case": "control", "status": None, "top_score": v}
+        for i, v in enumerate(values)
+    ]
+    tau = matched_fpr_threshold(rows, q)
+    far = _realized_far(values, tau)
+    assert far <= q
+    # 11 of 100 controls sit above the tied mass -- one more than the q budget allows -- so the
+    # threshold stops at the lowest of them rather than dropping onto the tied value.
+    assert tau == 1.0
+    assert far == pytest.approx(0.10)
+
+
+def test_well_separated_controls_preserve_discrimination():
+    """The non-degenerate case must be unaffected: a spread-out control distribution still yields
+    a threshold that sits between noise and signal, and still separates the ladder's detectors."""
+    q = 0.1
+    control_values = [float(i) for i in range(20)]  # 0..19, no ties
+    rows = [
+        {"tic_id": f"T{i}", "seed": 1, "case": "control", "status": None, "top_score": v}
+        for i, v in enumerate(control_values)
+    ] + [
+        {"tic_id": "S1", "seed": 1, "case": "weak", "status": "exact", "top_score": 50.0},
+        {"tic_id": "S2", "seed": 1, "case": "weak", "status": "exact", "top_score": 5.0},
+        {"tic_id": "S3", "seed": 1, "case": "moderate", "status": "exact", "top_score": 50.0},
+        {"tic_id": "S4", "seed": 1, "case": "moderate", "status": "exact", "top_score": 5.0},
+    ]
+    tau = matched_fpr_threshold(rows, q)
+    assert tau == 17.0  # floor(0.1 * 20) = 2 controls (18, 19) may exceed it
+    assert _realized_far(control_values, tau) == pytest.approx(0.1)
+    # High-scoring injections clear it, noise-level ones do not -- discrimination intact.
+    assert fitness(rows, q) == 0.5
+
+    # And the metric's own falsifier still holds end to end (same assertion as the ladder test).
+    assert fitness(_oracle(), q) > fitness(_bls_like(), q) > fitness(_score_blind(), q)
+
+
+@pytest.mark.parametrize("q", [0.01, 0.05, 0.1, 0.25, 0.5])
+def test_realized_far_never_exceeds_q_over_random_distributions(q):
+    """Property: for ANY control-score distribution -- heavy ties, light ties, continuous, all
+    identical, single-element, no-candidate -infs mixed in -- the realized false-alarm rate over
+    the control set tau was derived from is <= q. This is the guarantee the old quantile-based
+    threshold silently failed to provide."""
+    rng = random.Random(20260909)
+    for _ in range(300):
+        n = rng.randint(1, 120)
+        shape = rng.choice(("continuous", "heavy_tie", "all_tied", "few_values", "with_neg_inf"))
+        if shape == "continuous":
+            values = [rng.gauss(0.0, 1.0) for _ in range(n)]
+        elif shape == "heavy_tie":
+            tied = rng.choice((0.01, 0.0, -3.0))
+            values = [tied if rng.random() < 0.85 else rng.gauss(5.0, 2.0) for _ in range(n)]
+        elif shape == "all_tied":
+            values = [rng.choice((0.01, 7.0, -1.0))] * n
+        elif shape == "few_values":
+            values = [rng.choice((1.0, 2.0, 3.0)) for _ in range(n)]
+        else:
+            values = [-math.inf if rng.random() < 0.3 else rng.gauss(0.0, 1.0) for _ in range(n)]
+        rows = [
+            {"tic_id": f"T{i}", "seed": 1, "case": "control", "status": None, "top_score": v}
+            for i, v in enumerate(values)
+        ]
+        tau = matched_fpr_threshold(rows, q)
+        assert tau is not None
+        assert _realized_far(values, tau) <= q, (shape, n, q, tau)
+        # tau is always an OBSERVED control score, never an interpolated one.
+        assert any(v == tau for v in values)
+
+
+def test_threshold_edge_cases():
+    q = 0.1
+    # Single control row -> tau is that score, realized FAR 0.
+    assert matched_fpr_threshold(_tied_control_rows(4.0, 1), q) == 4.0
+    # Every control a no-candidate (-inf): tau is -inf, which no control exceeds, but any finite
+    # injected score does.
+    all_null = [
+        {"tic_id": f"T{i}", "seed": 1, "case": "control", "status": None, "top_score": None}
+        for i in range(5)
+    ]
+    tau = matched_fpr_threshold(all_null, q)
+    assert tau == -math.inf
+    assert _realized_far([-math.inf] * 5, tau) == 0.0
+    # A NaN control score is treated as +inf (conservative), never silently mis-sorted: with
+    # n = 5 the budget is floor(0.1 * 5) = 0 exceedances, so tau is pushed all the way to +inf.
+    nan_rows = _tied_control_rows(1.0, 4) + [
+        {"tic_id": "Tn", "seed": 1, "case": "control", "status": None, "top_score": float("nan")}
+    ]
+    assert matched_fpr_threshold(nan_rows, q) == math.inf
 
 
 def test_partial_auc_perfect_separation_is_one():

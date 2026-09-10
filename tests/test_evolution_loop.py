@@ -1641,8 +1641,12 @@ def test_pauc_regression_beyond_tolerance_is_not_promoted(monkeypatch, store):
     results = iter(
         [
             _stage3_result_with_control_score(0.5, control_top_score=1.0),  # gen1: clean champion
-            # gen2: controls at the same score as the recovered items -> pauc(q=0.1) 0.5 -> 0.05
-            _stage3_result_with_control_score(0.99, control_top_score=50.0),
+            # gen2: 95/1000 controls contaminated -> pauc(q=0.1) = 1 - (95/1000)/0.1 = 0.05, a
+            # 0.45 regression vs the champion's 0.5. (This used to put every control at exactly
+            # the recovered items' score; Phase 5.5-A2 made that fixture score F(q) = 0 -- the
+            # tied mass now sits ON tau and no longer counts as recovered -- so it could not act
+            # as a high-F, low-pAUC candidate any more. Fractional contamination keeps F high.)
+            _stage3_result_with_fractional_fpr(0.99, n_control_flagged=95, n_control_total=1000),
         ]
     )
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
@@ -1680,9 +1684,9 @@ def test_pauc_gated_candidate_is_tagged_in_archive_not_just_promotion_attempts(m
     results = iter(
         [
             _stage3_result_with_control_score(0.5, control_top_score=1.0),  # gen1: clean champion
-            _stage3_result_with_control_score(
-                0.99, control_top_score=50.0
-            ),  # gen2: pauc 0.5 -> 0.05
+            _stage3_result_with_fractional_fpr(  # gen2: pauc 0.5 -> 0.05
+                0.99, n_control_flagged=95, n_control_total=1000
+            ),
         ]
     )
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
@@ -1772,14 +1776,14 @@ def test_pauc_gating_prefers_clean_lower_fitness_over_flagged_higher_fitness(mon
     # fake baseline), clean controls -- establishes a champion with pauc=0.5.
     # Gen2 (population=2): one candidate is a clean improvement (F=0.7, pauc=0.75); the other is
     # an even bigger improvement (F=0.99) but with pauc regressed well beyond tolerance (pauc=0.05,
-    # from controls scoring exactly at its recovered items' score) -- higher F, but must lose to
-    # the clean one rather than blocking promotion outright.
+    # from 95/1000 contaminated controls) -- higher F, but must lose to the clean one rather than
+    # blocking promotion outright.
     results = iter(
         [
             _stage3_result_with_control_score(0.5, control_top_score=1.0),
             _stage3_result_with_control_score(0.5, control_top_score=1.0),
             _stage3_result_with_control_score(0.7, control_top_score=1.0),
-            _stage3_result_with_control_score(0.99, control_top_score=50.0),
+            _stage3_result_with_fractional_fpr(0.99, n_control_flagged=95, n_control_total=1000),
         ]
     )
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: next(results))
