@@ -603,11 +603,71 @@ def test_baseline_workers_reaches_the_baseline_benchmark_process_pool(monkeypatc
         budgets=budgets,
         funnel_config=funnel_config,
         pricing=_PRICING,
-        baseline_workers=17,
+        baseline_workers_override=17,
     )
 
     assert captured_max_workers, "run_baseline_benchmark was never called"
     assert all(w == 17 for w in captured_max_workers)
+
+
+def test_omitted_baseline_workers_falls_through_to_the_resolved_default(monkeypatch, store):
+    """Companion to the test above, for the other half of the 2026-09-08 fix: `evolve --workers`
+    used to default to `os.cpu_count() or 4`, so this parameter was ALWAYS set and the
+    auto-detection path in `concurrency.py::resolve_concurrency` could never fire for the baseline
+    pass. With the override omitted, the resolved value must reach the pool instead -- 1 under the
+    default `cpu_scaling.mode: fixed`, matching `ensure_baseline_rows`' own default, i.e. no
+    behavior change for any caller that never passed the flag."""
+    captured_max_workers: list[int | None] = []
+
+    def fake_run_baseline_benchmark(
+        manifest, cache_dir, detector, seed, splits=(SplitName.DEV, SplitName.VALIDATION), **kw
+    ):
+        captured_max_workers.append(kw.get("max_workers"))
+        df = _fake_baseline_combined_df()
+        split_values = {s.value for s in splits}
+        return df[df["split"].isin(split_values)].reset_index(drop=True), []
+
+    def fake_baseline_control_rows(
+        manifest, cache_dir, detector, seed, n_realizations, star_cache, split=None, pool=None
+    ):
+        return [
+            {
+                "tic_id": tic,
+                "seed": seed + 500_000 * i,
+                "case": "control",
+                "injected_rp_rs": None,
+                "true_period_days": None,
+                "recovered_period_days": None,
+                "status": None,
+                "top_score": 1.0 + 0.1 * i,
+            }
+            for tic in ("v0", "v1")
+            for i in range(max(1, n_realizations))
+        ]
+
+    monkeypatch.setattr(loop_module, "run_baseline_benchmark", fake_run_baseline_benchmark)
+    monkeypatch.setattr(loop_module, "_baseline_control_rows", fake_baseline_control_rows)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.5))
+
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=Path("."),
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=Budgets(
+            max_llm_calls_per_generation=100,
+            max_external_spend_usd=1000.0,
+            max_concurrent_candidates=1,
+        ),
+        funnel_config=FunnelConfig(min_champion_margin=0.0625),
+        pricing=_PRICING,
+    )
+
+    assert captured_max_workers, "run_baseline_benchmark was never called"
+    assert all(w == 1 for w in captured_max_workers)
 
 
 class _OneSlotRaisesLLMProvider:

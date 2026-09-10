@@ -37,3 +37,10 @@ llm_max_output_tokens: 20000
 llm_max_repair_attempts: 2
 max_llm_calls_per_generation: 10
 skip_duplicate_candidates: true
+# `fixed`: the 24-way split above is hand-tuned for this job specifically (one candidate, no
+# `serve` sidecar, memory rather than CPU as the binding constraint -- see the
+# max_concurrent_evaluations_per_candidate comment above), and auto-derivation has no way to know
+# any of that. A diagnostic replay is also the wrong place to introduce a variable this run's
+# whole purpose is to hold constant. See src/meridia/evolution/concurrency.py.
+cpu_scaling:
+  mode: fixed

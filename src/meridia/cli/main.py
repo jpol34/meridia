@@ -424,12 +424,18 @@ def evolve(
             "by --fresh-start."
         ),
     ),
-    workers: int = typer.Option(
-        os.cpu_count() or 4,
+    workers: int | None = typer.Option(
+        # Was `os.cpu_count() or 4`, which meant this option was NEVER None and therefore always
+        # overrode the auto-detection path -- inside a container os.cpu_count() reports the host's
+        # cores, so the baseline pass was sized for a machine the job does not have. Defaulting to
+        # None hands the decision to evolution/concurrency.py::resolve_concurrency instead.
+        None,
         "--workers",
         help="Per-star process pool size for the one-time BLS baseline benchmark pass ONLY -- "
         "candidate funnel evaluation itself is concurrency-controlled separately by "
         "--budgets-config's max_concurrent_candidates/max_concurrent_evaluations_per_candidate. "
+        "Default: auto-detect from container CPU limits (cgroup quota / CPU affinity / "
+        "MERIDIA_CPU_BUDGET, see src/meridia/utils/cpu.py); pass explicitly to override. "
         "Found (2026-09-08) that this command never exposed a --workers flag at all, unlike "
         "benchmark/carry-over -- ensure_baseline_rows silently defaulted to max_workers=1, so "
         "every `evolve` run's baseline pass ran fully serial across the whole manifest regardless "
@@ -509,7 +515,9 @@ def evolve(
             fresh_start=fresh_start,
             resume=resume,
             no_carry_over=no_carry_over or fresh_start,
-            baseline_workers=workers,
+            # `0` is treated as unset, not as a literal zero-worker request -- see
+            # concurrency.py::_override_or.
+            baseline_workers_override=workers,
         )
     except (ResumeTargetNotFoundError, RunAlreadyInProgressError, ResumeConfigMismatchError) as exc:
         store.close()
@@ -575,6 +583,8 @@ def benchmark_reference(
     ),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
     workers: int = typer.Option(
+        # Left as-is by the dynamic CPU-scaling change: separate operator-invoked command, not
+        # part of an `evolve` run's fan-out.
         os.cpu_count() or 4,
         "--workers",
         help="Per-star process pool size for the BLS baseline + reference benchmark passes "
@@ -704,6 +714,8 @@ def evaluate_holdout(
     budgets_config: Path = typer.Option(Path("configs/budgets.yaml"), help="Budget limits YAML"),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
     workers: int = typer.Option(
+        # Left as-is by the dynamic CPU-scaling change: separate operator-invoked command, not
+        # part of an `evolve` run's fan-out.
         os.cpu_count() or 4,
         "--workers",
         help="Per-star process pool size for the trusted-detector passes",
@@ -1048,6 +1060,8 @@ def replay_candidate(
     ),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
     workers: int = typer.Option(
+        # Left as-is by the dynamic CPU-scaling change: separate operator-invoked command, not
+        # part of an `evolve` run's fan-out.
         os.cpu_count() or 4,
         "--workers",
         help="Per-star process pool size for the baseline pass ONLY -- the funnel replay itself "
@@ -1295,7 +1309,11 @@ def carry_over_archive_cmd(
     budgets_config: Path = typer.Option(Path("configs/budgets.yaml"), help="Budget limits YAML"),
     seed: int = typer.Option(42, help="Injection-parameter sampling seed for the NEW scope"),
     workers: int = typer.Option(
-        os.cpu_count() or 4, "--workers", help="Per-star process pool size for the baseline pass"
+        # Left as-is by the dynamic CPU-scaling change: separate operator-invoked command, not
+        # part of an `evolve` run's fan-out.
+        os.cpu_count() or 4,
+        "--workers",
+        help="Per-star process pool size for the baseline pass",
     ),
     top_k: int | None = typer.Option(
         None,
