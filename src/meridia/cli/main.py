@@ -832,6 +832,193 @@ def quality_gap_check_command(
     typer.echo(f"done: {len(checks)}/{len(entries)} stars checked (seed={seed})")
 
 
+@app.command(name="gap-recall-impact")
+def gap_recall_impact_command(
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/meridia/datasets/smoke.json"), help="Manifest produced by prepare-data"
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
+    seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"),
+        "--funnel-config",
+        help="Staged funnel config YAML -- needed to derive the same cache key "
+        "ensure_baseline_rows/ensure_reference_rows use, NOT to run a fresh funnel pass.",
+    ),
+    detector: str = typer.Option(
+        "baseline",
+        "--detector",
+        help="Which already-cached row set to read: 'baseline' (BLS, via baseline_cache) or a "
+        "trusted reference detector name -- 'tls' or 'tls-like' -- read from reference_cache "
+        "(mirrors `benchmark-reference`'s --detector option).",
+    ),
+    min_fraction_to_exclude: float = typer.Option(
+        None,
+        "--min-fraction-to-exclude",
+        help="fraction_transits_affected threshold at/above which an item is excluded "
+        "(default: data/quality_gaps.py's DEFAULT_AGGREGATE_FLAG_FRACTION, 0.5)",
+    ),
+    q: float = typer.Option(
+        0.10, "--q", help="Matched-FPR quantile, same convention as fitness.py/selection.yaml"
+    ),
+) -> None:
+    """OFFLINE ANALYSIS, NOT a live scoring change (follow-up to PR #110's quality-gap
+    diagnostic). Measures how much BLS/TLS-reference recall would shift if injected-transit items
+    whose ground-truth transit window overlaps a quality-mask data gap were excluded or
+    down-weighted from scoring -- a go/no-go input for a later, separate decision about whether to
+    build a real scoring-path fix. Never triggers a fresh funnel/benchmark pass: reads
+    `baseline_cache`/`reference_cache` rows already computed by `benchmark-reference`/
+    `tls-correlation-check`/an `evolve` run sharing the same (manifest, seed, funnel-config) scope,
+    and fails with a clear message (telling the operator what to run first) on a cache miss.
+
+    SCOPE NOTE: scoped to BLS/TLS-REFERENCE recall (candidate-independent, run uniformly across
+    every star), not necessarily representative of any specific evolved candidate's own stage3
+    recall shift -- don't over-read this as universal."""
+    from meridia.data.quality_gaps import DEFAULT_AGGREGATE_FLAG_FRACTION
+    from meridia.evolution.gap_recall_impact import compute_gap_recall_impact
+    from meridia.evolution.loop import _hash_funnel_config, _hash_manifest, _reference_cache_key
+
+    threshold = (
+        min_fraction_to_exclude
+        if min_fraction_to_exclude is not None
+        else DEFAULT_AGGREGATE_FLAG_FRACTION
+    )
+
+    funnel_config = load_funnel_config(funnel_config_path)
+    manifest = DatasetManifest.load(dataset_manifest)
+    manifest_hash = _hash_manifest(manifest)
+    funnel_config_hash = _hash_funnel_config(funnel_config)
+
+    store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
+    store.init_schema()
+    try:
+        if detector == "baseline":
+            cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}"
+            cached = store.get_cached_baseline(cache_key)
+            if cached is None:
+                typer.echo(
+                    "No cached baseline rows found for this (manifest, seed, funnel-config) "
+                    "scope. Run `meridia benchmark-reference` or `meridia tls-correlation-check` "
+                    "first (either populates baseline_cache), or an `evolve` run over this same "
+                    "manifest/seed/funnel-config -- this command never triggers a fresh compute "
+                    f"pass itself. cache_key={cache_key!r}",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            rows = cached["val_raw_rows"]
+            detector_name = "baseline"
+        else:
+            if detector == "tls":
+                from meridia.detectors.reference import tls_reference
+
+                chosen_detector = tls_reference.TLSReferenceDetector()
+            elif detector == "tls-like":
+                from meridia.detectors.reference import tls_like
+
+                chosen_detector = tls_like.TLSLikeDetector()
+            else:
+                typer.echo(
+                    f"Unknown --detector {detector!r}: expected 'baseline', 'tls', or 'tls-like'.",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            cache_key = _reference_cache_key(
+                chosen_detector, manifest_hash, seed, funnel_config_hash
+            )
+            rows = store.get_cached_reference_rows(cache_key)
+            if rows is None:
+                typer.echo(
+                    f"No cached reference rows found for detector {detector!r} on this "
+                    "(manifest, seed, funnel-config) scope. Run `meridia benchmark-reference "
+                    f"--detector {detector}` or `meridia tls-correlation-check` first (either "
+                    "populates reference_cache) -- this command never triggers a fresh compute "
+                    f"pass itself. cache_key={cache_key!r}",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            detector_name = chosen_detector.name
+
+        quality_gap_rows = store.iter_quality_gap_checks(seed=seed)
+        if not quality_gap_rows:
+            typer.echo(
+                "WARNING: no quality_gap_checks rows found for this seed -- every item will "
+                "read as n_no_gap_data. Run `meridia quality-gap-check` first.",
+                err=True,
+            )
+
+        stats = compute_gap_recall_impact(
+            rows,
+            quality_gap_rows,
+            q,
+            detector_name,
+            seed,
+            min_fraction_to_exclude=threshold,
+        )
+
+        typer.echo(
+            f"\ndetector={stats.detector_name} seed={stats.seed} "
+            f"min_fraction_to_exclude={stats.min_fraction_to_exclude:.2f} q={q}\n"
+        )
+        header = (
+            f"{'case':<10} {'n_base':>7} {'n_excl':>7} {'recall_base':>12} "
+            f"{'recall_excl':>12} {'delta':>8} {'recall_dw':>10} {'ci_base':>18} "
+            f"{'stars_excl':>10} verdict"
+        )
+        typer.echo(header)
+        for tier in stats.per_case:
+            recall_base = "n/a" if tier.recall_baseline is None else f"{tier.recall_baseline:.3f}"
+            recall_excl = "n/a" if tier.recall_excluded is None else f"{tier.recall_excluded:.3f}"
+            delta_s = "n/a" if tier.delta is None else f"{tier.delta:+.3f}"
+            recall_dw = (
+                "n/a" if tier.recall_downweighted is None else f"{tier.recall_downweighted:.3f}"
+            )
+            ci_s = (
+                "n/a"
+                if tier.bootstrap_ci_baseline is None
+                else f"[{tier.bootstrap_ci_baseline[0]:.3f},{tier.bootstrap_ci_baseline[1]:.3f}]"
+            )
+            typer.echo(
+                f"{tier.case:<10} {tier.n_baseline:>7} {tier.n_excluded:>7} {recall_base:>12} "
+                f"{recall_excl:>12} {delta_s:>8} {recall_dw:>10} {ci_s:>18} "
+                f"{tier.n_unique_stars_excluded:>10} {tier.verdict}"
+            )
+            typer.echo(
+                f"    n_no_gap_data={tier.n_no_gap_data} "
+                f"n_zero_transits_observed={tier.n_zero_transits_observed} "
+                f"n_unique_stars_baseline={tier.n_unique_stars_baseline} "
+                f"bootstrap_viable={tier.bootstrap_viable}"
+            )
+
+            store.insert_gap_recall_impact_check(
+                detector_name=stats.detector_name,
+                seed=stats.seed,
+                min_fraction_to_exclude=stats.min_fraction_to_exclude,
+                manifest_hash=manifest_hash,
+                funnel_config_hash=funnel_config_hash,
+                case=tier.case,
+                n_baseline=tier.n_baseline,
+                n_excluded=tier.n_excluded,
+                n_no_gap_data=tier.n_no_gap_data,
+                n_zero_transits_observed=tier.n_zero_transits_observed,
+                recall_baseline=tier.recall_baseline,
+                recall_excluded=tier.recall_excluded,
+                recall_downweighted=tier.recall_downweighted,
+                delta=tier.delta,
+                n_unique_stars_baseline=tier.n_unique_stars_baseline,
+                n_unique_stars_excluded=tier.n_unique_stars_excluded,
+                bootstrap_viable=tier.bootstrap_viable,
+                bootstrap_ci_low=(
+                    None if tier.bootstrap_ci_baseline is None else tier.bootstrap_ci_baseline[0]
+                ),
+                bootstrap_ci_high=(
+                    None if tier.bootstrap_ci_baseline is None else tier.bootstrap_ci_baseline[1]
+                ),
+                verdict=tier.verdict,
+            )
+    finally:
+        store.close()
+
+
 @app.command(name="evaluate-holdout")
 def evaluate_holdout(
     dataset_manifest: Path = typer.Option(

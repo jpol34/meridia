@@ -632,6 +632,33 @@ def test_prompts_module_never_imports_quality_gaps():
     )
 
 
+def test_prompts_module_never_imports_gap_recall_impact():
+    """Sibling to `test_prompts_module_never_imports_tls_correlation`/
+    `test_prompts_module_never_imports_quality_gaps` above, for the gap-recall-impact offline
+    analysis tool (`evolution/gap_recall_impact.py`, follow-up to PR #110's quality-gap
+    diagnostic) -- same quarantine invariant, same structural (AST import-check) defense, and the
+    same documented residual gap (a pre-formatted string crossing the module boundary as inert
+    data, which this check cannot catch): see `gap_recall_impact.py`'s module docstring."""
+    import ast
+    import inspect
+
+    from meridia.llm import prompts as prompts_module
+
+    source = inspect.getsource(prompts_module)
+    tree = ast.parse(source)
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.append(node.module)
+
+    assert not any("gap_recall_impact" in name for name in imported_modules), (
+        f"prompts.py must never import meridia.evolution.gap_recall_impact -- found: "
+        f"{[n for n in imported_modules if 'gap_recall_impact' in n]}"
+    )
+
+
 def test_prompt_functions_never_take_a_tls_correlation_or_bare_tau_rho_parameter():
     """Signature-level companion to the import-check above: none of `build_program_block`/
     `build_generation_prompt`/`build_system_prompt`'s parameters may be named or typed for a
