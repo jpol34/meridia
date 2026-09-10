@@ -15,6 +15,7 @@ entrypoint actually does.
 | `benchmark` | Dispatches to `scripts/run_benchmark_job.sh` — sandbox-throughput measurement inside the real container. Zero LLM calls. See "Measuring throughput" below. |
 | `build-star-cache` | Dispatches to `scripts/build_star_cache_asset.sh` — publishes the read-only MAST FITS cache asset. Zero LLM calls. |
 | `build-baseline-seed` | Dispatches to `scripts/build_baseline_seed_asset.sh` — publishes a read-only `baseline_cache` seed asset. Zero LLM calls. |
+| `tls-correlation-check` | Dispatches to `scripts/run_tls_correlation_job.sh` — Phase A diagnostic (PR #108): measures BLS-rank vs TLS-rank correlation on the validation split. Zero LLM calls. Unlike every other non-`evolve` mode, this one DOES write back to `STATE_RELEASE_TAG` (see that script's header for why). |
 
 **`RUN_MODE` is one variable on one service — a `replay` job and a population `evolve` run can
 never both be armed at the same time.**
@@ -260,6 +261,29 @@ and **the ≥ timeout count must not increase**; record the observed change in t
 The P4-4 pre-check is `BENCHMARK_EVALS_SWEEP="4 8"`. It produces the measurement; it does **not**
 authorize editing `configs/budgets.railway.yaml`. Raising that dial would still need its own
 clean-arm A/B gate — costing a gate rather than saving one.
+
+## Measuring BLS↔TLS correlation: `RUN_MODE=tls-correlation-check`
+
+Phase A (docs/ROADMAP.md, PR #108): joins the BLS baseline's and TLS reference's already-cached
+validation-split row sets on `(tic_id, case, seed)` and reports a rank correlation — the diagnostic
+for whether the search's BLS-relative selection pressure is actually tracking the project's
+TLS-relative confirmatory endpoint claim. Zero LLM calls. Real one-time cost: ~0.5-1.9h at
+~28-30-way parallelism on a 32-vCPU container (both row sets are computed once per
+`manifest_hash:funnel_config_hash:seed` scope and cached — a cache hit on either side is
+near-instant).
+
+Required: `DATASET_MANIFEST`, `STATE_REPO` (same as `evolve`). Optional:
+`TLS_CORRELATION_SEED` (default 42, must match the scope you want to check), `FUNNEL_CONFIG`/
+`SELECTION_CONFIG` (defaults mirror `evolve`'s), `TLS_CORRELATION_WORKERS` (default
+`os.cpu_count()`, the container's real core count — this mode's own `--workers` flag, unrelated
+to `evolve`'s CPU-scaling machinery from PR #105), `FORCE_RECOMPUTE=1` to bypass both caches.
+
+Unlike `benchmark`, this mode DOES write back to `STATE_RELEASE_TAG` — the point is exactly that
+the expensive TLS computation becomes a reusable cache row, the same way `evolve`'s own BLS
+baseline pass does (`ensure_baseline_rows`). The printed Kendall's tau (also persisted to the
+`tls_correlation_checks` table, surfaced by `analyze-run`) is the go/no-go input for whether
+Phase B (periodic re-anchoring during search) gets scoped at all — see the plan referenced in
+PR #108's description.
 
 ## Deploy triggering: no automatic redeploy on push
 

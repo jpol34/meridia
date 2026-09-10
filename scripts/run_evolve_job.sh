@@ -100,13 +100,17 @@ if [ "${RUN_MODE}" = "replay" ]; then
     exec bash "$(dirname "$0")/run_replay_job.sh"
 fi
 
-# Three more dispatch modes, all sharing `replay`'s central safety property: ZERO LLM calls, so
+# Four more dispatch modes, all sharing `replay`'s central safety property: ZERO LLM calls, so
 # Anthropic spend is exactly $0.00 and they bill Railway compute only.
-#   benchmark          -- scripts/benchmark_eval_throughput.py inside the real container. The only
-#                         way to answer "does this change move how many evals cross the 20s
-#                         sandbox timeout" for the machine that actually runs the gate.
-#   build-star-cache   -- publish the P2-1 read-only FITS cache asset.
-#   build-baseline-seed-- publish the P2-2 read-only baseline_cache seed asset.
+#   benchmark            -- scripts/benchmark_eval_throughput.py inside the real container. The
+#                            only way to answer "does this change move how many evals cross the
+#                            20s sandbox timeout" for the machine that actually runs the gate.
+#   build-star-cache     -- publish the P2-1 read-only FITS cache asset.
+#   build-baseline-seed  -- publish the P2-2 read-only baseline_cache seed asset.
+#   tls-correlation-check-- Phase A diagnostic (docs/ROADMAP.md, PR #108): measure BLS-rank vs
+#                            TLS-rank correlation on the validation split. Unlike the other three,
+#                            this DOES write back to STATE_RELEASE_TAG -- see
+#                            run_tls_correlation_job.sh's header for why.
 # The two build modes must run in a container because CacheManifestEntry.local_path is absolute
 # and float scores can differ in their last digits across architectures.
 if [ "${RUN_MODE}" = "benchmark" ]; then
@@ -124,8 +128,13 @@ if [ "${RUN_MODE}" = "build-baseline-seed" ]; then
     exec bash "$(dirname "$0")/build_baseline_seed_asset.sh"
 fi
 
+if [ "${RUN_MODE}" = "tls-correlation-check" ]; then
+    echo "[run_evolve_job] RUN_MODE='tls-correlation-check' -- dispatching to run_tls_correlation_job.sh (zero LLM calls, Phase A diagnostic, PR #108)"
+    exec bash "$(dirname "$0")/run_tls_correlation_job.sh"
+fi
+
 if [ "${RUN_MODE}" != "evolve" ]; then
-    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not one of: evolve, replay, benchmark, build-star-cache, build-baseline-seed) -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job."
+    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not one of: evolve, replay, benchmark, build-star-cache, build-baseline-seed, tls-correlation-check) -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job."
     exit 0
 fi
 
