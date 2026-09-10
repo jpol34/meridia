@@ -5013,15 +5013,17 @@ def test_promotion_gate_disabled_by_default_never_invoked(monkeypatch, store, tm
     monkeypatch.setattr(
         loop_module,
         "check_promotion_candidate",
-        lambda *a, **kw: calls.append(1)
-        or PromotionGateResult(
-            ran=True,
-            passed=False,
-            inverted_far=1.0,
-            inverted_scrambled_far=1.0,
-            n_stars_evaluated=15,
-            wall_clock_seconds=0.1,
-            infra_error=None,
+        lambda *a, **kw: (
+            calls.append(1)
+            or PromotionGateResult(
+                ran=True,
+                passed=False,
+                inverted_far=1.0,
+                inverted_scrambled_far=1.0,
+                n_stars_evaluated=15,
+                wall_clock_seconds=0.1,
+                infra_error=None,
+            )
         ),
     )
     summary = _run_one_promotable_generation(
@@ -5111,15 +5113,17 @@ def test_promotion_gate_skipped_when_racing_already_vetoes(monkeypatch, store, t
     monkeypatch.setattr(
         loop_module,
         "check_promotion_candidate",
-        lambda *a, **kw: calls.append(1)
-        or PromotionGateResult(
-            ran=True,
-            passed=True,
-            inverted_far=0.0,
-            inverted_scrambled_far=0.0,
-            n_stars_evaluated=15,
-            wall_clock_seconds=0.1,
-            infra_error=None,
+        lambda *a, **kw: (
+            calls.append(1)
+            or PromotionGateResult(
+                ran=True,
+                passed=True,
+                inverted_far=0.0,
+                inverted_scrambled_far=0.0,
+                n_stars_evaluated=15,
+                wall_clock_seconds=0.1,
+                infra_error=None,
+            )
         ),
     )
     summary = _run_one_promotable_generation(
