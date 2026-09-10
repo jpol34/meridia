@@ -17,6 +17,7 @@ entrypoint actually does.
 | `build-baseline-seed` | Dispatches to `scripts/build_baseline_seed_asset.sh` — publishes a read-only `baseline_cache` seed asset. Zero LLM calls. |
 | `tls-correlation-check` | Dispatches to `scripts/run_tls_correlation_job.sh` — Phase A diagnostic (PR #108): measures BLS-rank vs TLS-rank correlation on the validation split. Zero LLM calls. Unlike every other non-`evolve` mode, this one DOES write back to `STATE_RELEASE_TAG` (see that script's header for why). |
 | `quality-gap-check` | Dispatches to `scripts/run_quality_gap_check_job.sh` — diagnostic (PR #110): measures whether this pipeline's real cadence-exclusion behavior overlaps injected transit windows. Zero LLM calls. Also writes back to `STATE_RELEASE_TAG`, same reasoning as `tls-correlation-check`. |
+| `gap-recall-impact` | Dispatches to `scripts/run_gap_recall_impact_job.sh` — diagnostic (PR #112): measures how much recall would shift if gap-affected items were excluded/down-weighted from scoring. Zero LLM calls, zero fresh compute (reads already-cached rows only — expect seconds to low minutes). Also writes back to `STATE_RELEASE_TAG`. |
 
 **`RUN_MODE` is one variable on one service — a `replay` job and a population `evolve` run can
 never both be armed at the same time.**
@@ -306,6 +307,27 @@ never a gate — see `run_health.py`'s `_quality_gap_summary`) and for future sw
 The printed aggregate summary (mean/median/max fraction of cadences excluded, per-case-tier
 transit-overlap counts, worst-offender TIC IDs) is the actual point of running this — see PR #110's
 description for the decision criteria on whether this warrants becoming an active gate later.
+
+## Measuring gap-exclusion recall impact: `RUN_MODE=gap-recall-impact`
+
+PR #112: measures how much BLS/TLS-reference recall would shift if injected-transit items whose
+ground-truth transit window overlaps a quality-mask gap (PR #110) were excluded or down-weighted
+from scoring — the go/no-go input for whether a real scoring-path fix is worth building. Zero LLM
+calls, and unlike its two siblings, **zero fresh compute expected**: it only reads
+`baseline_cache`/`reference_cache`/`quality_gap_checks` rows already computed by earlier
+`tls-correlation-check`/`quality-gap-check` runs sharing the same `(manifest, seed,
+funnel-config)` scope — no star-cache prewarm even runs. Expect seconds to low minutes, not hours.
+
+Required: `DATASET_MANIFEST`, `STATE_REPO` (same as `evolve`). Optional: `GAP_RECALL_SEED`
+(default 42, must match the scope already cached), `GAP_RECALL_DETECTORS` (space-separated,
+default `"baseline tls"` — runs the diagnostic once per detector), `GAP_RECALL_MIN_FRACTION`
+(default `quality_gaps.py`'s `DEFAULT_AGGREGATE_FLAG_FRACTION`, 0.5), `GAP_RECALL_Q` (default 0.10,
+matched-FPR quantile).
+
+**If `tls-correlation-check` and/or `quality-gap-check` have not already been run for the exact
+same `(manifest, seed, funnel-config)` scope, this job fails fast with a clear message rather than
+computing anything expensive** — run those first. Also writes back to `STATE_RELEASE_TAG`,
+persisting the new `gap_recall_impact_checks` rows for future reference.
 
 ## Deploy triggering: no automatic redeploy on push
 
