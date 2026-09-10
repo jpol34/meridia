@@ -345,6 +345,41 @@ CREATE TABLE IF NOT EXISTS quality_gap_checks (
 );
 CREATE INDEX IF NOT EXISTS idx_quality_gap_checks_star ON quality_gap_checks
     (tic_id, resolved_sector, seed, case_label, id);
+
+-- Gap-recall-impact diagnostic (`evolution/gap_recall_impact.py`, `meridia gap-recall-impact`).
+-- Analysis-only, follow-up to PR #110's quality-gap diagnostic: joins an already-computed BLS/TLS
+-- reference row set (baseline_cache/reference_cache) against quality_gap_checks and measures how
+-- much recall shifts if gap-affected injected items were excluded/down-weighted. No dedup guard,
+-- deliberately (same reasoning as tls_correlation_checks/quality_gap_checks): freely re-runnable,
+-- each call a fresh set of rows -- history read via iter_gap_recall_impact_checks, not overwritten
+-- in place. One row per DISPLAY_CASES tier per invocation (mirrors quality_gap_checks having one
+-- row per star per case, not one giant JSON blob).
+CREATE TABLE IF NOT EXISTS gap_recall_impact_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    detector_name TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    min_fraction_to_exclude REAL NOT NULL,
+    manifest_hash TEXT,
+    funnel_config_hash TEXT,
+    "case" TEXT NOT NULL,
+    n_baseline INTEGER NOT NULL,
+    n_excluded INTEGER NOT NULL,
+    n_no_gap_data INTEGER NOT NULL,
+    n_zero_transits_observed INTEGER NOT NULL,
+    recall_baseline REAL,
+    recall_excluded REAL,
+    recall_downweighted REAL,
+    delta REAL,
+    n_unique_stars_baseline INTEGER NOT NULL,
+    n_unique_stars_excluded INTEGER NOT NULL,
+    bootstrap_viable INTEGER NOT NULL,
+    bootstrap_ci_low REAL,
+    bootstrap_ci_high REAL,
+    verdict TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gap_recall_impact_checks_scope
+    ON gap_recall_impact_checks (detector_name, seed, id);
 """
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
@@ -1995,6 +2030,92 @@ class EvolutionStore:
                 rows = self._conn.execute(
                     "SELECT * FROM quality_gap_checks WHERE seed = ? ORDER BY id DESC", (seed,)
                 ).fetchall()
+        return [dict(row) for row in rows]
+
+    def insert_gap_recall_impact_check(
+        self,
+        detector_name: str,
+        seed: int,
+        min_fraction_to_exclude: float,
+        manifest_hash: str | None,
+        funnel_config_hash: str | None,
+        case: str,
+        n_baseline: int,
+        n_excluded: int,
+        n_no_gap_data: int,
+        n_zero_transits_observed: int,
+        recall_baseline: float | None,
+        recall_excluded: float | None,
+        recall_downweighted: float | None,
+        delta: float | None,
+        n_unique_stars_baseline: int,
+        n_unique_stars_excluded: int,
+        bootstrap_viable: bool,
+        bootstrap_ci_low: float | None,
+        bootstrap_ci_high: float | None,
+        verdict: str,
+    ) -> int:
+        """Insert one gap-recall-impact diagnostic row (`evolution/gap_recall_impact.py`,
+        `meridia gap-recall-impact`), one row per `DISPLAY_CASES` tier per invocation. No dedup
+        guard, deliberately (same reasoning as `insert_tls_correlation_check`/
+        `insert_quality_gap_check`): this diagnostic is meant to be freely re-runnable, and each
+        call is a fresh, independent set of rows -- history is read via
+        `iter_gap_recall_impact_checks`, not overwritten in place."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO gap_recall_impact_checks (detector_name, seed, "
+                ' min_fraction_to_exclude, manifest_hash, funnel_config_hash, "case", n_baseline, '
+                " n_excluded, n_no_gap_data, n_zero_transits_observed, recall_baseline, "
+                " recall_excluded, recall_downweighted, delta, n_unique_stars_baseline, "
+                " n_unique_stars_excluded, bootstrap_viable, bootstrap_ci_low, "
+                " bootstrap_ci_high, verdict, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    detector_name,
+                    seed,
+                    min_fraction_to_exclude,
+                    manifest_hash,
+                    funnel_config_hash,
+                    case,
+                    n_baseline,
+                    n_excluded,
+                    n_no_gap_data,
+                    n_zero_transits_observed,
+                    recall_baseline,
+                    recall_excluded,
+                    recall_downweighted,
+                    delta,
+                    n_unique_stars_baseline,
+                    n_unique_stars_excluded,
+                    int(bootstrap_viable),
+                    bootstrap_ci_low,
+                    bootstrap_ci_high,
+                    verdict,
+                    datetime.now().isoformat(),
+                ),
+            )
+            self._conn.commit()
+        return cur.lastrowid
+
+    def iter_gap_recall_impact_checks(
+        self, *, seed: int | None = None, detector_name: str | None = None
+    ) -> list[dict]:
+        """All gap-recall-impact check rows, newest first, optionally filtered to one seed and/or
+        one detector_name -- display/debug/aggregation use (e.g. `run_health.py`'s informational
+        line), same treatment as `iter_quality_gap_checks`/`get_tls_correlation_history`."""
+        clauses = []
+        params: list = []
+        if seed is not None:
+            clauses.append("seed = ?")
+            params.append(seed)
+        if detector_name is not None:
+            clauses.append("detector_name = ?")
+            params.append(detector_name)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM gap_recall_impact_checks{where} ORDER BY id DESC", params
+            ).fetchall()
         return [dict(row) for row in rows]
 
     def get_active_archive(self, scope_key: str) -> list[dict]:
