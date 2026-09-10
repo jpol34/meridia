@@ -912,27 +912,15 @@ def test_degenerate_candidate_gets_a_perfect_far_real_which_must_not_be_rewarded
     assert fitness(rows, 0.1) == pytest.approx(recall_fitness(rows, 0.1))
 
 
-def test_degenerate_candidate_collapses_to_zero_under_the_strict_bound(monkeypatch):
-    """DEPENDENCY PIN for Phase 5.5-A2 (PR #99, unmerged at the time of writing).
+def test_degenerate_candidate_collapses_to_zero_under_the_strict_bound():
+    """Phase 5.5-A2 (PR #99) merged: `_clears_tau`'s comparator is now the strict `>`, so a
+    candidate whose injections sit exactly ON tau (the tied point-mass that promoted candidate
+    245 under the old non-strict `>=`) no longer counts as a recovery -- f_recall collapses to 0,
+    making F' = 0 absorbing regardless of far_penalty.
 
-    Zeroing the degenerate candidate is 5.5-A2's job, not 5.5-F's, and it hinges entirely on the
-    comparator: with the CURRENT non-strict `>=`, its injections sit exactly ON tau and count as
-    recoveries, so f_recall reads a perfect 1.0 (this is precisely the bug that promoted
-    candidate 245). With A2's strict `>`, the tied mass stops counting and f_recall falls to 0,
-    making F' = 0 absorbing.
-
-    5.5-F routes both `_row_recovered` and `real_far_rate` through the single `_clears_tau`
-    helper, so flipping that one function is enough to simulate A2 -- which is exactly the
-    property that makes the rebase a one-line change. If this test starts failing because
-    `fitness` already returns 0.0 on the first assertion, A2 has merged and this test should be
-    simplified to assert that unconditionally."""
-    import meridia.evolution.fitness as fitness_module
-
+    5.5-F routes both `_row_recovered` and `real_far_rate` through the same `_clears_tau` helper,
+    so this zeroing is automatic rather than something 5.5-F has to reimplement."""
     rows = _degenerate_rows()
-    # Today (non-strict `>=`): the tied mass counts, so the degenerate detector looks perfect.
-    assert recall_fitness(rows, 0.1) == pytest.approx(1.0)
-
-    monkeypatch.setattr(fitness_module, "_clears_tau", lambda score, tau: score > tau)
     assert recall_fitness(rows, 0.1) == pytest.approx(0.0)
     assert fitness(rows, 0.1) == pytest.approx(0.0)
     # And the product keeps it at zero even though its far_penalty is a full 1.0.
