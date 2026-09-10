@@ -332,6 +332,12 @@ def benchmark_baseline(
         f"Throughput: {throughput['end_to_end_evals_per_hour']:.1f} evals/hr end-to-end, "
         f"{throughput['detector_only_evals_per_hour']:.1f} evals/hr detector-only."
     )
+    # Roadmap 6.0.4: the recall table above is a mixed-N aggregate, not a few-transit completeness
+    # estimate. Printed in the real output, not just in --help.
+    from meridia.evaluation.completeness_regimes import BENCHMARK_REGIME_CAVEAT
+
+    typer.echo("")
+    typer.echo(BENCHMARK_REGIME_CAVEAT)
 
     csv_path = output_dir / "benchmark_results.csv"
     combined_df.to_csv(csv_path, index=False)
@@ -546,6 +552,12 @@ def evolve(
         f"\nTotal cost: ${summary.total_cost_usd:.4f} | LLM calls: {summary.total_llm_calls} | "
         f"stop_reason={summary.stop_reason or 'completed all generations'}"
     )
+    # Roadmap 6.0.4: printed ONCE at the end of the run, deliberately not per-generation -- every
+    # recall_score/F(q) above is a mixed-N aggregate.
+    from meridia.evaluation.completeness_regimes import BENCHMARK_REGIME_CAVEAT
+
+    typer.echo("")
+    typer.echo(BENCHMARK_REGIME_CAVEAT)
 
     summary_payload = {
         "generations_run": summary.generations_run,
@@ -819,6 +831,149 @@ def quality_gap_check_command(
     typer.echo(f"done: {len(checks)}/{len(entries)} stars checked")
 
 
+def _load_cached_detector_rows(
+    store: EvolutionStore,
+    detector: str,
+    manifest_hash: str,
+    seed: int,
+    funnel_config_hash: str,
+) -> tuple[list[dict], str]:
+    """Shared by `gap-recall-impact` and `benchmark-n-mix` (6.0.4): resolve `--detector` to an
+    ALREADY-CACHED `val_raw_rows` set plus its canonical detector name. Never triggers a fresh
+    compute pass -- exits with the same operator-facing "run X first" message on a cache miss that
+    `gap-recall-impact` printed before this was extracted."""
+    if detector == "baseline":
+        cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}"
+        cached = store.get_cached_baseline(cache_key)
+        if cached is None:
+            typer.echo(
+                "No cached baseline rows found for this (manifest, seed, funnel-config) "
+                "scope. Run `meridia benchmark-reference` or `meridia tls-correlation-check` "
+                "first (either populates baseline_cache), or an `evolve` run over this same "
+                "manifest/seed/funnel-config -- this command never triggers a fresh compute "
+                f"pass itself. cache_key={cache_key!r}",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        return cached["val_raw_rows"], "baseline"
+
+    from meridia.evolution.loop import _reference_cache_key
+
+    if detector == "tls":
+        from meridia.detectors.reference import tls_reference
+
+        chosen_detector = tls_reference.TLSReferenceDetector()
+    elif detector == "tls-like":
+        from meridia.detectors.reference import tls_like
+
+        chosen_detector = tls_like.TLSLikeDetector()
+    else:
+        typer.echo(
+            f"Unknown --detector {detector!r}: expected 'baseline', 'tls', or 'tls-like'.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    cache_key = _reference_cache_key(chosen_detector, manifest_hash, seed, funnel_config_hash)
+    rows = store.get_cached_reference_rows(cache_key)
+    if rows is None:
+        typer.echo(
+            f"No cached reference rows found for detector {detector!r} on this "
+            "(manifest, seed, funnel-config) scope. Run `meridia benchmark-reference "
+            f"--detector {detector}` or `meridia tls-correlation-check` first (either "
+            "populates reference_cache) -- this command never triggers a fresh compute "
+            f"pass itself. cache_key={cache_key!r}",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    return rows, chosen_detector.name
+
+
+@app.command(name="benchmark-n-mix")
+def benchmark_n_mix_command(
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/meridia/datasets/smoke.json"), help="Manifest produced by prepare-data"
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
+    seed: int = typer.Option(
+        42,
+        "--base-seed",
+        "--seed",
+        help="Which cached baseline/reference SCOPE to read (matches `ensure_baseline_rows`'s own "
+        "cache-key seed) -- NOT a filter on individual items.",
+    ),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"),
+        "--funnel-config",
+        help="Staged funnel config YAML -- needed to derive the same cache key "
+        "ensure_baseline_rows/ensure_reference_rows use, NOT to run a fresh funnel pass.",
+    ),
+    detector: str = typer.Option(
+        "baseline",
+        "--detector",
+        help="Which already-cached row set to read: 'baseline' (BLS) or 'tls'/'tls-like'.",
+    ),
+    q: float = typer.Option(
+        0.10, "--q", help="Matched-FPR quantile, same convention as fitness.py/selection.yaml"
+    ),
+) -> None:
+    """Roadmap 6.0.4: report this benchmark's own POPULATION MIX by observed-transit count -- what
+    fraction of injected case-rows sit at N<=2 (the few-transit regime, where the achievable
+    completeness ceiling is ~50-60%) vs N>=3 -- plus each bucket's recovery rate at the matched-FPR
+    threshold.
+
+    This is the "calibrate" half of 6.0.4: everywhere else the fix is a caveat saying a figure is a
+    mixed-N aggregate; this command says by how much. It does NOT restratify F(q) itself (an
+    explicit non-goal -- a candidate's F(q) is averaged over many stars/cases/seeds spanning a
+    range of N and has no single principled N to bucket by).
+
+    The few-transit share is reported as a BRACKET across two counting bases, not a single number:
+    "nominal" counts every enumerated transit epoch in the observation window (including epochs
+    whose window overlaps a quality-mask gap), "gap-corrected" subtracts those. On real data the
+    difference is large -- PR #110 found 76-79% of stars have >=50% of their observed transits
+    gap-affected -- so quoting only the nominal figure would materially understate the few-transit
+    share. See `evolution/gap_recall_impact.py::NOMINAL_BASIS`/`GAP_CORRECTED_BASIS`.
+
+    OFFLINE ANALYSIS. Reads only already-cached `baseline_cache`/`reference_cache` rows; never
+    triggers a fresh funnel/benchmark pass, never downloads anything new. It does pay one FITS
+    read + `clean_light_curve` per UNIQUE star in scope to recompute each row's transit geometry
+    from that row's own real seed/injected_rp_rs -- the same per-star cost `gap-recall-impact`
+    pays, and for the same reason (a persisted `quality_gap_checks` join cannot supply this: since
+    PR #114 that table stores no transit counts at all, and its older rows were single-seed).
+
+    NOT YET RUN AGAINST REAL PRODUCTION STATE as of the 6.0.4 PR: no `evolve.db` in this checkout
+    has the populated rows this needs, and populating them requires a real Railway run. The
+    computation is unit-tested against fixture data; the numbers are for a human to produce."""
+    from meridia.evolution.gap_recall_impact import (
+        build_gap_lookup_for_rows,
+        compute_benchmark_n_mix,
+        format_benchmark_n_mix_report,
+    )
+    from meridia.evolution.loop import _hash_funnel_config, _hash_manifest
+
+    funnel_config = load_funnel_config(funnel_config_path)
+    manifest = DatasetManifest.load(dataset_manifest)
+    manifest_hash = _hash_manifest(manifest)
+    funnel_config_hash = _hash_funnel_config(funnel_config)
+
+    store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
+    store.init_schema()
+    try:
+        rows, detector_name = _load_cached_detector_rows(
+            store, detector, manifest_hash, seed, funnel_config_hash
+        )
+
+        gap_lookup = build_gap_lookup_for_rows(
+            rows, cache_dir, log=lambda msg: typer.echo(msg, err=True)
+        )
+
+        report = compute_benchmark_n_mix(rows, gap_lookup, q, detector_name, seed)
+        typer.echo("")
+        typer.echo(format_benchmark_n_mix_report(report))
+    finally:
+        store.close()
+
+
 @app.command(name="gap-recall-impact")
 def gap_recall_impact_command(
     dataset_manifest: Path = typer.Option(
@@ -888,7 +1043,7 @@ def gap_recall_impact_command(
         build_gap_lookup_for_rows,
         compute_gap_recall_impact,
     )
-    from meridia.evolution.loop import _hash_funnel_config, _hash_manifest, _reference_cache_key
+    from meridia.evolution.loop import _hash_funnel_config, _hash_manifest
 
     threshold = (
         min_fraction_to_exclude
@@ -904,51 +1059,9 @@ def gap_recall_impact_command(
     store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
     store.init_schema()
     try:
-        if detector == "baseline":
-            cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}"
-            cached = store.get_cached_baseline(cache_key)
-            if cached is None:
-                typer.echo(
-                    "No cached baseline rows found for this (manifest, seed, funnel-config) "
-                    "scope. Run `meridia benchmark-reference` or `meridia tls-correlation-check` "
-                    "first (either populates baseline_cache), or an `evolve` run over this same "
-                    "manifest/seed/funnel-config -- this command never triggers a fresh compute "
-                    f"pass itself. cache_key={cache_key!r}",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
-            rows = cached["val_raw_rows"]
-            detector_name = "baseline"
-        else:
-            if detector == "tls":
-                from meridia.detectors.reference import tls_reference
-
-                chosen_detector = tls_reference.TLSReferenceDetector()
-            elif detector == "tls-like":
-                from meridia.detectors.reference import tls_like
-
-                chosen_detector = tls_like.TLSLikeDetector()
-            else:
-                typer.echo(
-                    f"Unknown --detector {detector!r}: expected 'baseline', 'tls', or 'tls-like'.",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
-            cache_key = _reference_cache_key(
-                chosen_detector, manifest_hash, seed, funnel_config_hash
-            )
-            rows = store.get_cached_reference_rows(cache_key)
-            if rows is None:
-                typer.echo(
-                    f"No cached reference rows found for detector {detector!r} on this "
-                    "(manifest, seed, funnel-config) scope. Run `meridia benchmark-reference "
-                    f"--detector {detector}` or `meridia tls-correlation-check` first (either "
-                    "populates reference_cache) -- this command never triggers a fresh compute "
-                    f"pass itself. cache_key={cache_key!r}",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
-            detector_name = chosen_detector.name
+        rows, detector_name = _load_cached_detector_rows(
+            store, detector, manifest_hash, seed, funnel_config_hash
+        )
 
         gap_lookup = build_gap_lookup_for_rows(
             rows, cache_dir, log=lambda msg: typer.echo(msg, err=True)
@@ -1060,6 +1173,13 @@ def gap_recall_impact_command(
                 ),
                 significant=tier.significant,
             )
+
+        # Roadmap 6.0.4: every recall figure this command prints is a mixed-N aggregate. Say so in
+        # the OUTPUT, not only in --help.
+        from meridia.evaluation.completeness_regimes import BENCHMARK_REGIME_CAVEAT
+
+        typer.echo("")
+        typer.echo(BENCHMARK_REGIME_CAVEAT)
     finally:
         store.close()
 

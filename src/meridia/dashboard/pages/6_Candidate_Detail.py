@@ -7,6 +7,7 @@ import streamlit as st
 from meridia.dashboard import queries
 from meridia.dashboard.data_sources import resolve_db_path
 from meridia.dashboard.theme import configure_page, format_pct, format_seconds, format_usd
+from meridia.evaluation.completeness_regimes import BENCHMARK_REGIME_CAVEAT_SHORT
 
 configure_page("Candidate Detail")
 st.title("Candidate Detail")
@@ -96,6 +97,7 @@ with tab_metrics:
         '"n/a" means no control rows or no injected cases exist for this stage, not that data is '
         "missing."
     )
+    st.caption(BENCHMARK_REGIME_CAVEAT_SHORT)
     for m in detail["metrics"]:
         st.markdown(
             f"**{m['stage']}** — recall_score={m['recall_score']:.3f}"

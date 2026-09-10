@@ -8,6 +8,7 @@ import streamlit as st
 from meridia.dashboard import queries
 from meridia.dashboard.data_sources import resolve_db_path
 from meridia.dashboard.theme import configure_page
+from meridia.evaluation.completeness_regimes import BENCHMARK_REGIME_CAVEAT_SHORT
 from meridia.evolution.fitness import hamming_distance
 
 configure_page("Archive")
@@ -17,6 +18,7 @@ st.caption(
     "fitness F(q) = recall at matched false-positive rate. Cluster count vs. candidate count "
     "and the Hamming histogram are the duplicate-rate / fragmentation monitors from the plan."
 )
+st.caption(BENCHMARK_REGIME_CAVEAT_SHORT)
 
 db_path = resolve_db_path()
 if not db_path.exists():

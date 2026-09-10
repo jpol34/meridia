@@ -10,14 +10,26 @@ import numpy as np
 import pytest
 
 from meridia.data.real_planet_set import Cadence, RealPlanetSet, RealPlanetStar
+from meridia.evaluation.completeness_regimes import (
+    BENCHMARK_REGIME_CAVEAT,
+    BENCHMARK_REGIME_CAVEAT_SHORT,
+)
+
+# Deliberately still imported from `real_planet_recall` (not from `completeness_regimes`) even
+# though 6.0.4 moved their definitions: this import list IS the back-compat check that the
+# re-export keeps every pre-6.0.4 import site working verbatim.
 from meridia.evaluation.real_planet_recall import (
     FEW_EVENT_CEILING_HIGH,
     FEW_EVENT_CEILING_LOW,
     FEW_EVENT_LABEL,
+    FEW_EVENT_MAX_N,
     MANY_EVENT_LABEL,
+    MANY_EVENT_REFERENCE_COMPLETENESS,
     StarRecallRow,
     StratumBandStatus,
     build_real_planet_recall_report,
+    format_real_planet_recall_report,
+    regime_caveat_text,
     run_real_planet_recall,
     stratum_label_for,
     wilson_interval,
@@ -124,6 +136,104 @@ def test_stratum_undefined_when_empty():
 def test_ceiling_band_constants_match_roadmap_phase_1_5():
     assert FEW_EVENT_CEILING_LOW == pytest.approx(0.50)
     assert FEW_EVENT_CEILING_HIGH == pytest.approx(0.60)
+
+
+# ---------------------------------------------------------------------------- 6.0.4 regime caveat
+
+
+def test_regime_caveat_text_few_transit_names_the_50_60_ceiling_not_kepler_parity():
+    text = regime_caveat_text(1)
+    assert "FEW-TRANSIT" in text
+    assert "50%-60%" in text
+    # The many-transit reference appears only as the thing this regime is explicitly NOT.
+    assert "NOT" in text
+    assert ">85%" in text
+    # No accidental inflation: the few-transit ceiling must never be stated as the >85% figure.
+    assert "~85%" not in text
+
+
+def test_regime_caveat_text_boundary_matches_few_event_max_n():
+    assert "FEW-TRANSIT" in regime_caveat_text(FEW_EVENT_MAX_N)
+    assert "MANY-TRANSIT" in regime_caveat_text(FEW_EVENT_MAX_N + 1)
+
+
+def test_regime_caveat_text_many_transit_disclaims_the_few_transit_ceiling():
+    text = regime_caveat_text(12)
+    assert "MANY-TRANSIT" in text
+    assert "N=12" in text
+    assert "does not apply" in text
+
+
+def test_regime_caveat_text_unknown_n_claims_neither_regime():
+    text = regime_caveat_text(None)
+    assert "UNKNOWN" in text
+    assert "uncalibrated" in text
+    assert "FEW-TRANSIT regime" not in text
+    assert "MANY-TRANSIT regime" not in text
+
+
+def test_regime_caveat_percentages_are_derived_from_the_constants_not_retyped():
+    text = regime_caveat_text(1)
+    assert f"{FEW_EVENT_CEILING_LOW:.0%}" in text
+    assert f"{FEW_EVENT_CEILING_HIGH:.0%}" in text
+    assert f"{MANY_EVENT_REFERENCE_COMPLETENESS:.0%}" in text
+
+
+def test_benchmark_regime_caveat_surfaces_the_undefined_finding_honestly():
+    """6.0.4's central finding must be stated, not softened: the real-planet set's OPEN stars have
+    no N<=2 entries, so the band reports UNDEFINED rather than PASS."""
+    assert "UNDEFINED" in BENCHMARK_REGIME_CAVEAT
+    assert "ZERO" in BENCHMARK_REGIME_CAVEAT
+    assert "not PASS" in BENCHMARK_REGIME_CAVEAT
+    assert "no measured few-transit completeness number" in BENCHMARK_REGIME_CAVEAT
+    assert "N<=2" in BENCHMARK_REGIME_CAVEAT_SHORT
+
+
+def test_empty_few_event_stratum_is_formatted_as_undefined_not_as_a_pass():
+    report = build_real_planet_recall_report(
+        "scope-6", 1, False, 3, [_row("t0", MANY_EVENT_LABEL, recovered=True)]
+    )
+    text = format_real_planet_recall_report(report)
+    assert "NO STARS SCORED" in text
+    assert "UNDEFINED, NOT a pass" in text
+    assert "PASS --" not in text
+
+
+def test_real_planet_dataset_currently_has_no_open_few_event_stars():
+    """The finding itself, asserted against the real shipped dataset rather than only described in
+    prose. If someone later adds a genuine N<=2 open star this test fails LOUDLY -- at which point
+    the README/ROADMAP text saying the band is UNDEFINED must be updated too, which is exactly the
+    coupling we want."""
+    import json
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    data = json.loads((root / "datasets" / "real_planets.json").read_text(encoding="utf-8"))
+    open_few = [s for s in data["open"] if s["n_observed_events"] <= FEW_EVENT_MAX_N]
+    assert open_few == [], f"open few-event stars now exist ({open_few}); update the 6.0.4 docs"
+    sealed_few = [s["tic_id"] for s in data["sealed"] if s["n_observed_events"] <= FEW_EVENT_MAX_N]
+    assert sorted(sealed_few) == ["320411045", "332558858"]
+    all_stars = data["open"] + data["sealed"]
+    assert [s["tic_id"] for s in all_stars if s["n_observed_events"] <= 1] == []
+
+
+def test_completeness_regimes_module_is_import_light():
+    """The whole reason `completeness_regimes.py` exists apart from `real_planet_recall.py`: a
+    Streamlit caption must not drag in Archive/EvolutionStore/sandbox/batman. Enforced
+    structurally, the same AST style tests/test_llm_prompts.py uses for its quarantine check."""
+    import ast
+    import pathlib
+
+    import meridia.evaluation.completeness_regimes as cr
+
+    tree = ast.parse(pathlib.Path(cr.__file__).read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported <= {"__future__", "enum"}, f"unexpected imports: {sorted(imported)}"
 
 
 # ---------------------------------------------------------------------------- run_real_planet_recall

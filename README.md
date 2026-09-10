@@ -199,11 +199,39 @@ meridia evolve [--generations INT] [--population INT] [--dataset-manifest PATH]
 
 meridia evaluate-holdout [--dataset-manifest PATH] [--cache-dir PATH] [--funnel-config PATH]
     [--selection-config PATH] [--budgets-config PATH] [--seed INT] [--workers INT]
-    [--include-secondary-tls-like / --exclude-secondary-tls-like] [--allow-holdout]
+    [--include-secondary-bls / --exclude-secondary-bls] [--allow-holdout]
 
 meridia carry-over-archive [--from-run-id TEXT | --from-scope-key TEXT] [--dataset-manifest PATH]
     [--cache-dir PATH] [--funnel-config PATH] [--selection-config PATH] [--budgets-config PATH]
     [--seed INT] [--workers INT] [--top-k INT] [--dry-run] [--max-wall-seconds FLOAT]
+
+meridia benchmark-reference [--dataset-manifest PATH] [--cache-dir PATH] [--funnel-config PATH]
+    [--selection-config PATH] [--detector baseline|tls|tls-like] [--seed INT] [--workers INT]
+
+meridia replay [--cache-dir PATH] [--q FLOAT]
+
+meridia replay-candidate CANDIDATE_ID [--dataset-manifest PATH] [--cache-dir PATH]
+    [--funnel-config PATH] [--selection-config PATH] [--budgets-config PATH] [--seed INT]
+    [--workers INT] [--result-json PATH]
+
+meridia reliability-check [--dataset-manifest PATH] [--cache-dir PATH] [--funnel-config PATH]
+    [--selection-config PATH] [--budgets-config PATH] [--scope-key TEXT] [--seed INT]
+
+meridia real-planet-recall [--real-planet-set PATH] [--dataset-manifest PATH] [--cache-dir PATH]
+    [--funnel-config PATH] [--selection-config PATH] [--scope-key TEXT] [--seed INT]
+    [--allow-sealed]
+
+meridia tls-correlation-check [--dataset-manifest PATH] [--cache-dir PATH] [--funnel-config PATH]
+    [--selection-config PATH] [--seed INT] [--workers INT] [--force-recompute]
+
+meridia quality-gap-check [--dataset-manifest PATH] [--cache-dir PATH]
+
+meridia gap-recall-impact [--dataset-manifest PATH] [--cache-dir PATH] [--base-seed INT]
+    [--funnel-config PATH] [--detector baseline|tls|tls-like] [--min-fraction-to-exclude FLOAT]
+    [--q FLOAT]
+
+meridia benchmark-n-mix [--dataset-manifest PATH] [--cache-dir PATH] [--base-seed INT]
+    [--funnel-config PATH] [--detector baseline|tls|tls-like] [--q FLOAT]
 
 meridia analyze-run --run-id TEXT [--cache-dir PATH]
 
@@ -221,9 +249,9 @@ anywhere in the `evolve` code path accepts or can express `SplitName.HOLDOUT`, s
 to guard because there's no way to ask for it in the first place. `evaluate-holdout` (built, see
 `docs/ENDPOINT.md` for the preregistered procedure) is the one place holdout IS reachable, gated
 behind its own `--allow-holdout` safety flag — it selects the archive's best entrant, evaluates it
-and BLS on identical sealed-holdout items, and reports the paired-bootstrap primary decision plus
-(by default, since 2026-08-24) a non-primary entrant-vs-TLS-like contextual comparison. Not yet run
-for real as of this writing.
+and the real TLS reference on identical sealed-holdout items, and reports the paired-bootstrap
+primary decision plus (by default, since the 2026-09-09 amendment) a non-primary entrant-vs-BLS
+contextual comparison. Not yet run for real as of this writing.
 
 The archive is scoped by `manifest_hash:funnel_config_hash:seed` (see `evolution/archive.py`'s
 module docstring) — changing the star manifest, funnel config, or seed starts a fresh, disjoint
@@ -683,6 +711,28 @@ below. Total cost: $6.22, 32 LLM calls, `stop_reason=completed all generations`.
   star for the Kepler's-third-law `a_rs` derivation, regardless of the target's actual stellar
   parameters — a simplification acceptable for a smoke-scale benchmark, but a real "near detection
   threshold" study should eventually use each star's actual mass/radius.
+- **Every recall/F(q) figure this project reports is a benchmark-wide aggregate over stars with a
+  MIXED number of observed transits — it is not a calibrated few-transit completeness estimate, and
+  must not be read against a Kepler-parity number** (roadmap 6.0.4). On ~27-day single-sector TESS
+  baselines with a 0.5–15 day period search, a large share of injected cases yield only 1–2
+  observed transits. The achievable completeness ceiling there, from photometry and statistics
+  alone, is **~50–60% at N=1–2** — versus **>85% at N≥3**, which is the regime Kepler's
+  many-transit phase-folding operates in. The gap is a genuine physical degeneracy (one transit
+  constrains depth and duration but leaves period and eccentricity underdetermined), not merely
+  weaker statistics, so it is not closed by better software on the same data. `meridia
+  benchmark-n-mix` reports this benchmark's own N≤2-vs-N≥3 population mix and per-bucket recovery
+  rate; `meridia real-planet-recall` reports the banded few-transit recall stratum.
+- **The ~50–60% few-transit ceiling is currently UNMEASURED by this project, not passed.**
+  `meridia real-planet-recall` has the full banding machinery (`evaluation/real_planet_recall.py`:
+  a 1–2-event stratum, Wilson CIs, and an explicit PASS / BELOW_BAND / ABOVE_BAND verdict against
+  that band) — but it has **zero data points to fire on**. `datasets/real_planets.json` holds 100
+  stars; exactly **two** have `n_observed_events ≤ 2` (TIC 320411045 and TIC 332558858, both N=2),
+  there are **no true N=1 monotransits in the set at all**, and **both of those two stars are in
+  the `sealed` block**. The default invocation scores only `open` stars, whose minimum
+  `n_observed_events` is 3 — so the few-event stratum reports `n_stars=0 → recall=None →
+  StratumBandStatus.UNDEFINED` every time. **UNDEFINED is not a PASS.** This project has no
+  measured few-transit completeness number, and this gap is deliberately reported rather than
+  papered over by adding unverified N≤2 stars to the dataset.
 
 ## Next experiments
 

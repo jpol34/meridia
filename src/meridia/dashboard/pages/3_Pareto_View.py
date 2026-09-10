@@ -6,13 +6,14 @@ from meridia.dashboard import queries
 from meridia.dashboard.charts import pareto_chart
 from meridia.dashboard.data_sources import resolve_db_path
 from meridia.dashboard.theme import configure_page
+from meridia.evaluation.completeness_regimes import BENCHMARK_REGIME_CAVEAT_SHORT
 
 configure_page("Pareto View")
 st.title("Pareto View")
 st.caption(
     "Detection performance (UNTHRESHOLDED legacy recall_score) vs. total runtime/compute, per "
     "candidate. Selection now runs on the threshold-matched F(q) -- see the Archive page; this "
-    "view is kept for continuity with pre-redesign history."
+    "view is kept for continuity with pre-redesign history. " + BENCHMARK_REGIME_CAVEAT_SHORT
 )
 
 db_path = resolve_db_path()
