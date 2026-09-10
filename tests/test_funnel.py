@@ -11,8 +11,15 @@ from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from meridia.data.splits import SplitName, SplitRatios
 from meridia.detectors.base import Candidate, DetectionResult
 from meridia.evaluation.benchmark import DEFAULT_CASES
+from meridia.evaluation.controls import control_realization_seeds, real_far_realization_seeds
 from meridia.evolution import funnel as fn_module
-from meridia.evolution.funnel import FunnelConfig, _PreparedStarCache, run_funnel
+from meridia.evolution.fitness import real_far_rate
+from meridia.evolution.funnel import (
+    FunnelConfig,
+    _PreparedStarCache,
+    real_far_stars,
+    run_funnel,
+)
 from meridia.evolution.property_checks import PropertyCheckConfig
 from meridia.injection.inject import InjectionParams
 from meridia.preprocessing.clean import CleaningReport
@@ -449,7 +456,9 @@ def test_skip_control_before_stage3_reduces_eval_count_but_keeps_easy(
     """With the default dial on: stage1 (2 stars) + stage2 (3 dev stars) each run only 3 cases
     (easy/moderate/weak, dropping control), single-seed; stage3 (2 validation stars) runs the 3
     injected cases x default stage3_injection_seeds=2 plus the control case x default
-    stage3_control_seeds=8 realizations -- total evals = 2*3 + 3*3 + 2*(3*2 + 8) = 43. 'easy'
+    stage3_control_seeds=8 realizations, PLUS Phase 5.5-F's real_far sub-pass over the DEV stars
+    (real_far_n_stars=20 exceeds this manifest's 3 dev stars, so all 3 are drawn) x 2
+    realizations -- total evals = 2*3 + 3*3 + 2*(3*2 + 8) + 3*2 = 49. 'easy'
     (which feeds monotonicity_warning) must still show up in stage2's recall_by_case."""
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
     fake, count = _counting_sandbox_always_correct()
@@ -466,7 +475,7 @@ def test_skip_control_before_stage3_reduces_eval_count_but_keeps_easy(
         champion_recall_score=0.5,
     )
 
-    assert count["n"] == 43
+    assert count["n"] == 49
     stage2_cases = {row["case"] for row in result.recall_by_case["stage2"]}
     assert "easy" in stage2_cases
 
@@ -476,8 +485,8 @@ def test_skip_control_before_stage3_dial_off_preserves_full_battery(
 ):
     """skip_control_before_stage3=False should run the full 4-case battery at every stage:
     stage1/stage2 controls are single-realization (control realizations are a stage3-only dial),
-    so 2*4 + 3*4 + 2*(3*2 + 8) = 48 evals -- confirms this is a real, reversible dial independent
-    of the seed-count dials."""
+    so 2*4 + 3*4 + 2*(3*2 + 8) = 48 evals, plus real_far's 3*2 = 54 -- confirms this is a real,
+    reversible dial independent of the seed-count dials."""
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
     fake, count = _counting_sandbox_always_correct()
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
@@ -493,7 +502,7 @@ def test_skip_control_before_stage3_dial_off_preserves_full_battery(
         champion_recall_score=0.5,
     )
 
-    assert count["n"] == 48
+    assert count["n"] == 54
 
 
 def test_stage2_promotion_passes_above_threshold(monkeypatch, make_synthetic_light_curve):
@@ -1084,7 +1093,9 @@ def test_concurrent_evaluations_runtime_budget_still_bounded(
 def test_stage3_injection_seeds_dial_controls_eval_count(monkeypatch, make_synthetic_light_curve):
     """stage3_injection_seeds is a real, tunable dial -- 1 vs 3 seeds should scale stage3's
     injected-case eval count linearly (2 validation stars x 3 injected cases x seeds, plus the
-    control realizations at their own fixed dial of 8), with stage1/stage2 unaffected."""
+    control realizations at their own fixed dial of 8), with stage1/stage2 unaffected. The
+    real_far sub-pass (3 dev stars x 2 realizations = 6) is a FIXED addend under both settings --
+    it is deliberately independent of the injection-seed dial."""
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
     fake, count = _counting_sandbox_always_correct()
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake)
@@ -1099,7 +1110,7 @@ def test_stage3_injection_seeds_dial_controls_eval_count(monkeypatch, make_synth
         300.0,
         champion_recall_score=0.5,
     )
-    assert count["n"] == 6 + 9 + 22  # stage1 + stage2 + stage3(2*(3*1 + 8 controls))
+    assert count["n"] == 6 + 9 + 22 + 6  # stage1 + stage2 + stage3(2*(3*1 + 8)) + real_far(3*2)
 
     fake3, count3 = _counting_sandbox_always_correct()
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake3)
@@ -1112,7 +1123,7 @@ def test_stage3_injection_seeds_dial_controls_eval_count(monkeypatch, make_synth
         300.0,
         champion_recall_score=0.5,
     )
-    assert count3["n"] == 6 + 9 + 34  # stage1 + stage2 + stage3(2*(3*3 + 8 controls))
+    assert count3["n"] == 6 + 9 + 34 + 6  # stage1 + stage2 + stage3(2*(3*3 + 8)) + real_far(3*2)
 
 
 def test_stage3_rows_carry_tic_id_and_seed_identity(monkeypatch, make_synthetic_light_curve):
@@ -1134,13 +1145,25 @@ def test_stage3_rows_carry_tic_id_and_seed_identity(monkeypatch, make_synthetic_
     )
 
     assert result.stage3_raw_rows is not None
+    # Allowlist, not `!= "control"` -- real_far rows are also non-control (Phase 5.5-F).
     injected_keys = {
-        (row["tic_id"], row["seed"]) for row in result.stage3_raw_rows if row["case"] != "control"
+        (row["tic_id"], row["seed"])
+        for row in result.stage3_raw_rows
+        if row["case"] in ("easy", "moderate", "weak")
     }
     assert injected_keys == {("v1", 1), ("v1", 1001), ("v2", 1), ("v2", 1001)}
     # Control rows carry their own realization seeds (identity first, then scrambled variants).
     control_seeds_seen = {row["seed"] for row in result.stage3_raw_rows if row["case"] == "control"}
     assert control_seeds_seen == {1 + 500_000 * i for i in range(8)}
+    # real_far rows come from the DEV stars (NOT v1/v2) and carry the two 900_000-strided
+    # realization seeds -- distinct, so the (tic_id, case_label, seed) resume key can tell the
+    # "inverted" and "inverted_scrambled" realizations apart under one case label.
+    real_far_rows = [row for row in result.stage3_raw_rows if row["case"] == "real_far"]
+    assert {row["tic_id"] for row in real_far_rows} == {"d1", "d2", "d3"}
+    assert {row["seed"] for row in real_far_rows} == {1 + 900_000, 1 + 1_800_000}
+    assert len(real_far_rows) == 6
+    # No collision with the control stride, and none with the injection seeds.
+    assert not {row["seed"] for row in real_far_rows} & control_seeds_seen
 
 
 def test_stage3_rows_carry_geometry_and_star_noise_fields(monkeypatch, make_synthetic_light_curve):
@@ -1164,7 +1187,9 @@ def test_stage3_rows_carry_geometry_and_star_noise_fields(monkeypatch, make_synt
     )
     assert result.stage3_raw_rows is not None
 
-    injected_rows = [row for row in result.stage3_raw_rows if row["case"] != "control"]
+    injected_rows = [
+        row for row in result.stage3_raw_rows if row["case"] in ("easy", "moderate", "weak")
+    ]
     control_rows = [row for row in result.stage3_raw_rows if row["case"] == "control"]
     assert injected_rows and control_rows
 
@@ -1255,7 +1280,7 @@ def test_stage_runtimes_are_per_stage_not_cumulative(monkeypatch, make_synthetic
     )
 
     assert result.stage_reached == "stage3"
-    assert set(result.stage_runtimes) == {"stage1", "stage2", "stage3"}
+    assert set(result.stage_runtimes) == {"stage1", "stage2", "stage3", "stage3_real_far"}
     # stage1: 2 stars x 3 cases (control skipped pre-stage3) x 0.01s = 0.06s
     assert result.stage_runtimes["stage1"] == pytest.approx(0.06)
     # stage2: 3 stars x 3 cases x 0.01s = 0.09s
@@ -1263,6 +1288,10 @@ def test_stage_runtimes_are_per_stage_not_cumulative(monkeypatch, make_synthetic
     # stage3: 2 stars x (3 injected cases x 2 seeds + 8 control realizations) x 0.01s = 0.28s
     # -- NOT stage1+stage2+stage3 summed
     assert result.stage_runtimes["stage3"] == pytest.approx(0.28)
+    # Phase 5.5-F: the real_far pass gets its OWN key rather than being folded into "stage3", so
+    # stage3's number stays comparable with every run recorded before this feature existed.
+    # 3 dev stars x 2 realizations x 0.01s = 0.06s
+    assert result.stage_runtimes["stage3_real_far"] == pytest.approx(0.06)
 
 
 def test_on_evaluation_emits_one_event_per_work_item(monkeypatch, make_synthetic_light_curve):
@@ -1284,19 +1313,23 @@ def test_on_evaluation_emits_one_event_per_work_item(monkeypatch, make_synthetic
 
     assert result.stage_reached == "stage3"
     # stage1: 1 star x 3 cases = 3; stage2: 2 stars x 3 cases = 6;
-    # stage3: 1 star x (3 injected cases x 1 seed + 1 control realization) = 4
-    assert len(events) == 3 + 6 + 4
+    # stage3: 1 star x (3 injected cases x 1 seed + 1 control realization) = 4,
+    #   plus real_far's 2 dev stars x 2 realizations = 4. Same "stage3" stage name deliberately,
+    #   so both passes' rows land in one resume bucket -- see run_funnel's real_far sub-pass.
+    assert len(events) == 3 + 6 + 4 + 4
     assert all(e.stage in ("stage1", "stage2", "stage3") for e in events)
     stage_counts = {}
     for e in events:
         stage_counts[e.stage] = stage_counts.get(e.stage, 0) + 1
-    assert stage_counts == {"stage1": 3, "stage2": 6, "stage3": 4}
+    assert stage_counts == {"stage1": 3, "stage2": 6, "stage3": 8}
     # every injected-case event under the always-correct fake sandbox recovers exactly
-    assert all(e.status == "exact" for e in events if e.case != "control")
+    assert all(e.status == "exact" for e in events if e.case in ("easy", "moderate", "weak"))
+    # real_far events carry no ground truth at all, so no recovery status.
+    assert all(e.status is None for e in events if e.case == "real_far")
     # injected cases carry the full orbital geometry computed alongside true_period_days;
     # control cases (no injection -> no orbit) leave all three None, same as true_period_days
     for e in events:
-        if e.case == "control":
+        if e.case in ("control", "real_far"):
             assert e.inclination_deg is None
             assert e.a_rs is None
             assert e.duration_days is None
@@ -1770,7 +1803,7 @@ def test_property_config_none_is_a_byte_identical_noop(monkeypatch, make_synthet
         300.0,
         champion_recall_score=0.5,
     )
-    assert count["n"] == 43  # same total as test_skip_control_before_stage3_reduces_eval_count...
+    assert count["n"] == 49  # same total as test_skip_control_before_stage3_reduces_eval_count...
 
     fake2, count2 = _counting_sandbox_always_correct()
     monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake2)
@@ -1784,7 +1817,7 @@ def test_property_config_none_is_a_byte_identical_noop(monkeypatch, make_synthet
         champion_recall_score=0.5,
         property_config=None,
     )
-    assert count2["n"] == 43
+    assert count2["n"] == 49
     assert dataclasses.asdict(result) == dataclasses.asdict(result2)
     assert result.property_violations is None
 
@@ -1805,7 +1838,7 @@ def test_property_check_disabled_config_is_also_a_noop(monkeypatch, make_synthet
         champion_recall_score=0.5,
         property_config=PropertyCheckConfig(enabled=False),
     )
-    assert count["n"] == 43
+    assert count["n"] == 49
 
 
 def test_timeout_scaling_disabled_by_default_is_a_noop_on_the_effective_timeout(
@@ -2279,3 +2312,125 @@ def test_property_probe_overshoot_attributed_to_stage1_not_stage2(
     assert result.passed is False
     assert result.runtime_exceeded is True
     assert result.error == "candidate runtime budget exceeded"
+
+
+# --- Phase 5.5-F: the real_far sub-pass --------------------------------------------------------
+
+
+def test_real_far_stars_is_a_pure_function_of_run_seed_and_manifest():
+    """Load-bearing in three places: --resume must rebuild the identical list or its stored rows
+    stop matching the work items; separate processes must agree; and the set must be FIXED for a
+    whole run, because far_penalty is compared across archive entries from different generations
+    and a rotating star list would make those numbers incomparable."""
+    manifest = _manifest([f"d{i}" for i in range(40)], ["v1", "v2"])
+
+    first = [e.tic_id for e in real_far_stars(manifest, 42, 20)]
+    assert len(first) == 20
+    # Repeatable within a process...
+    assert [e.tic_id for e in real_far_stars(manifest, 42, 20)] == first
+    # ...and independent of the manifest's own entry ORDER (only of which stars are in DEV).
+    shuffled = _manifest(list(reversed([f"d{i}" for i in range(40)])), ["v1", "v2"])
+    assert [e.tic_id for e in real_far_stars(shuffled, 42, 20)] == first
+    # A different run seed draws a genuinely different set.
+    assert [e.tic_id for e in real_far_stars(manifest, 43, 20)] != first
+    # Only DEV stars are ever eligible.
+    assert all(tic.startswith("d") for tic in first)
+
+
+def test_real_far_stars_returns_every_dev_star_when_k_exceeds_the_split():
+    """K=20 against this project's smaller test manifests (and any dataset with fewer than K dev
+    stars) must degrade to "all of them", not raise or silently truncate."""
+    manifest = _manifest(["d1", "d2", "d3"], ["v1"])
+    assert [e.tic_id for e in real_far_stars(manifest, 42, 20)] == ["d1", "d2", "d3"]
+
+
+def test_real_far_realization_seeds_are_distinct_and_disjoint_from_control():
+    """Both realizations live under ONE case label, so the (tic_id, case_label, seed) resume key
+    and the store's unique index can only tell them apart via distinct seeds. Sharing a seed
+    would silently halve the axis to 20 rows on every --resume."""
+    inverted, inverted_scrambled = real_far_realization_seeds(42)
+    assert inverted != inverted_scrambled
+    controls = set(control_realization_seeds(42, 8))
+    assert inverted not in controls and inverted_scrambled not in controls
+    # And disjoint from stage3's injection seeds (seed + 1000*i).
+    injections = {42 + 1000 * i for i in range(8)}
+    assert not {inverted, inverted_scrambled} & injections
+
+
+def test_real_far_crash_rows_are_emitted_not_suppressed(monkeypatch, make_synthetic_light_curve):
+    """A crashed real_far row MUST reach stage3_raw_rows. Crashing on inverted flux (2.0 - flux,
+    values > 1) is a real failure on real data and counts as an alarm -- suppressing the row
+    would let such a candidate show ZERO real_far rows and therefore zero penalty, which is the
+    silent-exemption hole this whole item exists to close."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+
+    # Tag the real_far realizations with an unmistakable sentinel value so the fake sandbox can
+    # crash on exactly those and nothing else. (Real inverted flux is `2.0 - flux` on a
+    # median-1.0 curve, so it has the SAME median as its source and cannot be told apart by a
+    # simple statistic -- hence an explicit marker rather than a heuristic.)
+    _SENTINEL = 12345.0
+
+    def _sentinel_realizations(time, flux, tic_id, seed, warn_identity=True):
+        return {
+            "inverted": np.full_like(np.asarray(flux, dtype=float), _SENTINEL),
+            "inverted_scrambled": np.full_like(np.asarray(flux, dtype=float), _SENTINEL),
+        }
+
+    monkeypatch.setattr(fn_module, "real_far_realizations", _sentinel_realizations)
+
+    def _crash_on_real_far_only(source, time, flux, flux_err, timeout_seconds, **kwargs):
+        if float(flux[0]) == _SENTINEL:
+            return _fake_sandbox_crash(source, time, flux, flux_err, timeout_seconds, **kwargs)
+        return _fake_sandbox_always_correct(source, time, flux, flux_err, timeout_seconds)
+
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _crash_on_real_far_only)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2),
+        300.0,
+        champion_recall_score=0.5,
+    )
+
+    assert result.stage3_raw_rows is not None
+    real_far_rows = [r for r in result.stage3_raw_rows if r["case"] == "real_far"]
+    # All 6 rows present (3 dev stars x 2 realizations), every one marked crashed.
+    assert len(real_far_rows) == 6
+    assert all(r["crashed"] for r in real_far_rows)
+    assert all(r["top_score"] is None for r in real_far_rows)
+    # status is None, NOT "not_recovered" -- a real_far row has no ground truth to miss.
+    assert all(r["status"] is None for r in real_far_rows)
+    assert all(r["true_period_days"] is None for r in real_far_rows)
+    assert all(r["injected_rp_rs"] is None for r in real_far_rows)
+
+    # And the axis reads a full 1.0 -- measured and failed, not silently unmeasured.
+    assert real_far_rate(result.stage3_raw_rows, 0.1) == pytest.approx(1.0)
+    # Reported separately from the main stage3 crash fraction, so a candidate crashing ONLY on
+    # inverted flux cannot hide inside the pooled 0.5 max_crash_fraction denominator.
+    assert result.recall_by_case["real_far_crash_fraction"] == pytest.approx(1.0)
+
+
+def test_real_far_disabled_produces_no_rows_and_no_runtime_key(
+    monkeypatch, make_synthetic_light_curve
+):
+    """The flag is a real off switch: with it off the funnel is byte-identical to pre-5.5-F."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_always_correct)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2, real_far_enabled=False),
+        300.0,
+        champion_recall_score=0.5,
+    )
+    assert result.stage3_raw_rows is not None
+    assert not [r for r in result.stage3_raw_rows if r["case"] == "real_far"]
+    assert "stage3_real_far" not in result.stage_runtimes

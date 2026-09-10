@@ -42,7 +42,16 @@ max_storage_gb: 10.0
 # at the live 73/46 dev/validation split), scaled proportionally (16500 * 1700/1148 ~= 24500)
 # rather than re-measured, same "bump generously" precedent as above. Replace with a real
 # measurement (meridia replay-candidate against a known champion) before trusting this further.
-max_candidate_runtime_seconds: 24500.0
+# Raised 24500 -> 25200 (+2.7%) on 2026-09-09 alongside Phase 5.5-F's real_far sub-pass
+# (configs/funnel.yaml::real_far_enabled). That pass deliberately draws from the SAME remaining
+# per-candidate budget rather than getting its own allowance -- a candidate too slow to afford it
+# must score fitness=None, not be exempted from the real-noise penalty. But that also means
+# adding 40 evaluations on top of stage3's ~1,472 tightens the EFFECTIVE recall budget by ~2.7%,
+# which would silently change which candidates time out for reasons unrelated to this feature.
+# Scaling the budget by the same fraction in the same commit keeps the flag addition
+# behavior-neutral for timeouts. Same "scaled proportionally, not re-measured" precedent as the
+# three bumps above; still owed a real measurement.
+max_candidate_runtime_seconds: 25200.0
 # Doubled 170 -> 340 alongside max_candidate_runtime_seconds above, same reasoning: at 9600s
 # (160min) per candidate under max_concurrent_candidates=4 contention, keep the same ~2x headroom
 # ratio over the per-candidate budget rather than leaving it thin again.

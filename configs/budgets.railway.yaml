@@ -26,7 +26,9 @@
 # 2026-08-27 bump (16500->24500 / 550->820) ahead of stage3_injection_seeds going 4->8.
 max_external_spend_usd: 25.0
 max_storage_gb: 10.0
-max_candidate_runtime_seconds: 24500.0
+# Mirrors budgets.yaml's 24500 -> 25200 bump for Phase 5.5-F's real_far sub-pass -- see the full
+# rationale there. Kept in lockstep so the Railway job and local runs time out identically.
+max_candidate_runtime_seconds: 25200.0
 max_generation_runtime_minutes: 820.0
 llm_max_output_tokens: 30000
 llm_max_repair_attempts: 2

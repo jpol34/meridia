@@ -292,6 +292,12 @@ def load_promotion_attempts(db_path: Path, run_id: str | None = None) -> pd.Data
         conn.close()
 
 
+# A positive ALLOWLIST of injected difficulty cases, keyed to each one's injected depth. Note
+# this already excludes Phase 5.5-F's `real_far` case for free, and would exclude any future
+# non-injected case too -- `load_champion_recall_by_case` below skips any case not present here
+# (`if case_row["case"] not in _CASE_RP_RS: continue`), so a real-noise false-alarm row can never
+# be charted as if it were an injection-recall measurement. Kept as an allowlist deliberately;
+# do not "simplify" it into an exclusion of "control".
 _CASE_RP_RS = {"easy": 0.12, "moderate": 0.06, "weak": 0.025}
 
 

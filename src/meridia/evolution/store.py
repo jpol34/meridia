@@ -556,6 +556,30 @@ _MIGRATIONS = [
     # `classify_reeval_gap`'s staleness check (`reeval_candidate_id != candidate_id`), which is the
     # actual fix for that gap, applied at report time rather than by mutating history here.
     "ALTER TABLE archive ADD COLUMN reeval_status TEXT",
+    # Phase 5.5-F (docs/ROADMAP.md): the three factors behind the threshold-matched fitness, now
+    # that F'(q) = f_recall(q) * far_penalty(far_real) rather than recall alone.
+    #
+    # Stored as three columns, not just the product, because the product alone cannot distinguish
+    # three failures that need three different fixes: `f_recall == 0` (found nothing -- a
+    # capability problem), `far_penalty == 0` (found things but fires on real transit-free noise
+    # -- a reliability problem), and `far_real == 1.0` with every real_far row crashed (cannot
+    # even execute on inverted real flux -- a robustness problem). Candidate 245 was promoted
+    # precisely because only the recall half of this was ever visible to selection.
+    #
+    # `far_real` is the fraction of the candidate's real_far rows (K DEV stars x 2
+    # signal-destroying realizations) that clear its OWN control-derived tau, with CRASHED rows
+    # counted as alarms in both numerator and denominator. NULL for every legacy row, for runs
+    # with funnel_config.real_far_enabled off, and for any candidate whose real_far sub-pass never
+    # produced rows.
+    "ALTER TABLE candidate_metrics ADD COLUMN f_recall REAL",
+    "ALTER TABLE candidate_metrics ADD COLUMN far_real REAL",
+    "ALTER TABLE candidate_metrics ADD COLUMN far_penalty REAL",
+    # Mirrored onto the archive row so the digest/prompt layer and `analyze-run` can render the
+    # breakdown without re-joining candidate_metrics for every entry (and so baseline/reference
+    # entries, which have no candidate row at all, can still carry theirs).
+    "ALTER TABLE archive ADD COLUMN f_recall REAL",
+    "ALTER TABLE archive ADD COLUMN far_real REAL",
+    "ALTER TABLE archive ADD COLUMN far_penalty REAL",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -1423,13 +1447,19 @@ class EvolutionStore:
         pauc_gated_vs_champion_pauc: float | None = None,
         pauc_gated: bool | None = None,
         recall_easy: float | None = None,
+        # Phase 5.5-F: the factors behind `fitness` -- see the migration comment for why the
+        # product alone is not enough. None whenever the real_far axis produced no rows.
+        f_recall: float | None = None,
+        far_real: float | None = None,
+        far_penalty: float | None = None,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO archive (scope_key, cluster_signature, candidate_id, fitness, q, threshold, "
                 " recall_weak, recall_moderate, source_len, status, inserted_generation, run_id, created_at, "
-                " pauc, pauc_gated_vs_champion_pauc, pauc_gated, recall_easy) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " pauc, pauc_gated_vs_champion_pauc, pauc_gated, recall_easy, "
+                " f_recall, far_real, far_penalty) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     scope_key,
                     cluster_signature,
@@ -1448,6 +1478,9 @@ class EvolutionStore:
                     pauc_gated_vs_champion_pauc,
                     None if pauc_gated is None else int(pauc_gated),
                     recall_easy,
+                    f_recall,
+                    far_real,
+                    far_penalty,
                 ),
             )
             self._conn.commit()
@@ -1699,7 +1732,10 @@ class EvolutionStore:
                 "       a.source_len, a.status, c.hypothesis, c.source_code, c.approach_axis, "
                 "       a.pauc, a.pauc_gated_vs_champion_pauc, a.pauc_gated, "
                 "       a.reeval_fitness, a.reeval_pauc, a.reeval_candidate_id, a.reeval_at, "
-                "       a.reeval_status "
+                "       a.reeval_status, "
+                # Phase 5.5-F: the fitness factors, so the digest note and analyze-run can tell a
+                # real-noise-reliability zero from a found-nothing zero without a second query.
+                "       a.f_recall, a.far_real, a.far_penalty "
                 "FROM archive a LEFT JOIN candidates c ON c.id = a.candidate_id "
                 "WHERE a.scope_key = ? AND a.status != 'evicted' "
                 "ORDER BY a.id ASC",
@@ -1761,6 +1797,9 @@ class EvolutionStore:
         fitness_threshold: float | None,
         signature: str | None,
         pauc: float | None = None,
+        f_recall: float | None = None,
+        far_real: float | None = None,
+        far_penalty: float | None = None,
     ) -> None:
         """Attach the threshold-matched fitness to a candidate's stage3 metrics row (written by
         the worker before scoring happens in the slot-ordered reduction, hence an update).
@@ -1770,20 +1809,33 @@ class EvolutionStore:
         gate-triple semantics), this is a plain per-candidate metric column with no gating
         involved. Defaults to None so a caller that hasn't computed it yet (there shouldn't be
         one after Phase 1.2, but existing call sites/tests predating this param stay valid)
-        leaves the column untouched rather than nulling out a previously-written value."""
+        leaves the column untouched rather than nulling out a previously-written value.
+
+        `f_recall`/`far_real`/`far_penalty` (Phase 5.5-F): the three factors behind `fitness`,
+        stored as their own columns rather than only the product F' = f_recall * far_penalty. A
+        zero fitness is otherwise ambiguous between "found nothing", "fires on real noise", and
+        "crashed on every real-noise curve" -- three different diagnoses needing three different
+        fixes, and collapsing them is what made the candidate-245 failure invisible for weeks.
+        All three default to None (column untouched) so callers predating this feature, and runs
+        with the real_far axis disabled, behave exactly as before."""
+        sets = ["fitness = ?", "fitness_q = ?", "fitness_threshold = ?", "signature = ?"]
+        params: list = [fitness, fitness_q, fitness_threshold, signature]
+        for column, value in (
+            ("pauc", pauc),
+            ("f_recall", f_recall),
+            ("far_real", far_real),
+            ("far_penalty", far_penalty),
+        ):
+            if value is not None:
+                sets.append(f"{column} = ?")
+                params.append(value)
+        params.append(candidate_id)
         with self._lock:
-            if pauc is None:
-                self._conn.execute(
-                    "UPDATE candidate_metrics SET fitness = ?, fitness_q = ?, fitness_threshold = ?, "
-                    "signature = ? WHERE candidate_id = ? AND stage = 'stage3'",
-                    (fitness, fitness_q, fitness_threshold, signature, candidate_id),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE candidate_metrics SET fitness = ?, fitness_q = ?, fitness_threshold = ?, "
-                    "signature = ?, pauc = ? WHERE candidate_id = ? AND stage = 'stage3'",
-                    (fitness, fitness_q, fitness_threshold, signature, pauc, candidate_id),
-                )
+            self._conn.execute(
+                f"UPDATE candidate_metrics SET {', '.join(sets)} "
+                "WHERE candidate_id = ? AND stage = 'stage3'",
+                tuple(params),
+            )
             self._conn.commit()
 
     def get_stage3_candidates(self) -> list[dict]:
@@ -2139,7 +2191,7 @@ class EvolutionStore:
         in scoring), not a "needs retry" signal -- only the ABSENCE of a row means the process died
         before that work item's sandbox call returned.
 
-        Excludes rows for an injected (non-control) case with NULL `true_period_days` -- either a
+        Excludes rows for an injected case with NULL `true_period_days` -- either a
         pre-migration row this candidate's evaluation predates (see the `evaluation_events`
         migration comment and `scripts/backfill_evaluation_event_periods.py`) or one the backfill
         couldn't reconstruct. Treating those as "not resumable" and letting `_run_stage` re-run
@@ -2151,7 +2203,14 @@ class EvolutionStore:
                 "       injected_rp_rs, true_period_days, recovered_period_days, "
                 "       inclination_deg, a_rs, duration_days, star_noise_ppm "
                 "FROM evaluation_events WHERE candidate_id = ? AND stage = ? "
-                "AND (case_label = 'control' OR true_period_days IS NOT NULL)",
+                # Phase 5.5-F: an explicit NON-INJECTED-CASE ALLOWLIST, not a hardcoded
+                # 'control'. A real_far row has case_label='real_far' AND a NULL
+                # true_period_days, so the old two-armed condition matched neither arm and
+                # silently dropped every real_far row on --resume -- which would have re-run the
+                # whole sub-stage while the crash-fraction/budget bookkeeping still counted the
+                # originals. Keep this list in sync with evaluation/benchmark.py::CaseKind's
+                # non-INJECTED members.
+                "AND (case_label IN ('control', 'real_far') OR true_period_days IS NOT NULL)",
                 (candidate_id, stage),
             ).fetchall()
             return {(r["tic_id"], r["case_label"], r["seed"]): dict(r) for r in rows}

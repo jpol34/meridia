@@ -45,6 +45,18 @@ FITNESS_CASES = ("weak", "moderate")
 # invisible to the model even though the archive digest already had room to show it.
 DISPLAY_CASES = FITNESS_CASES + ("easy",)
 CONTROL_CASE = "control"
+# Phase 5.5-F. Spelled as a literal rather than imported from evaluation/benchmark.py's
+# REAL_FAR_CASE on purpose: this module is deliberately dependency-free (pure functions over row
+# dicts, no evaluation-layer imports) so it stays replayable straight from the SQLite store.
+# `tests/test_fitness.py` pins this string to `REAL_FAR_CASE.label` so the two cannot drift.
+REAL_FAR_CASE_LABEL = "real_far"
+
+# The real-noise false-alarm rate at which `far_penalty` reaches zero. Calibrated, not guessed:
+# an offline replay of all 278 archived stage3 candidates against this exact real_far battery
+# measured the `far_real` distribution first, and this cap was chosen against it so that the
+# fraction of currently-scoring candidates driven to F'=0 stays in the range Phase 5.5-F's
+# preregistered decision rule allows. See the PR for the measured value.
+FAR_CAP = 0.50
 
 
 def control_scores(rows: list[dict]) -> list[float]:
@@ -139,9 +151,10 @@ def partial_auc(stage3_raw_rows: list[dict], q: float) -> float | None:
     # exactly what this docstring above already claims), not by "anything that is not the control
     # case". The old `!= CONTROL_CASE` formulation was correct only because the injected cases
     # were the sole non-control rows that existed; the moment any other non-injected case appears
-    # in the same row set, a negation would silently enrol those rows as ROC positives -- i.e.
-    # score a false alarm as a true detection and corrupt pAUC (the promotion gate's own metric)
-    # without failing anything. This is a strict no-op on every row set that exists today; see
+    # in the same row set -- Phase 5.5-F's `real_far` rows are the first -- a negation would
+    # silently enrol real-noise rows as ROC positives, i.e. score a false alarm as a true
+    # detection and corrupt pAUC (the promotion gate's own metric) without failing anything.
+    # This is a strict no-op on every row set that exists today; see
     # `tests/test_fitness.py::test_partial_auc_positive_allowlist_is_a_no_op_on_current_cases`.
     positive_rows = [row for row in stage3_raw_rows if row.get("case") in DISPLAY_CASES]
     if not positive_rows:
@@ -244,6 +257,23 @@ def matched_fpr_threshold(rows: list[dict], q: float) -> float | None:
     return float(desc[k])
 
 
+def _clears_tau(score: float, tau: float) -> bool:
+    """THE single definition of "this score clears the matched-FPR threshold".
+
+    Extracted (Phase 5.5-F) so `_row_recovered` and `real_far_rate` cannot drift apart. They
+    measure opposite things -- a true detection versus a false alarm -- from the same threshold,
+    so if one used `>=` and the other `>`, a score sitting exactly ON tau would be counted as
+    both a recovery and not-an-alarm (or neither), and the real-noise penalty would stop being
+    the honest complement of the recall it multiplies. That tie is not a hypothetical: a tied
+    point-mass at tau is the precise shape of the candidate-245 degeneracy (docs/ROADMAP.md
+    Phase 5.5).
+
+    Phase 5.5-A2 (PR #99) changed the matched-FPR bound from a quantile to an exact construction
+    and flipped this comparison from `>=` to a strict `>`; this is that one line, and
+    `real_far_rate` follows automatically since it shares this helper."""
+    return score > tau
+
+
 def _row_recovered(row: dict, tau: float) -> bool:
     """A row counts as a detection only on a STRICT `top_score > tau`. Strictness is load-bearing,
     not stylistic: with `>=`, a control-score point-mass sitting exactly at tau (the degenerate
@@ -252,7 +282,7 @@ def _row_recovered(row: dict, tau: float) -> bool:
     return (
         row["status"] in _RECOVERED_STATUSES
         and row["top_score"] is not None
-        and float(row["top_score"]) > tau
+        and _clears_tau(float(row["top_score"]), tau)
     )
 
 
@@ -275,12 +305,15 @@ def thresholded_recall_by_case(rows: list[dict], q: float) -> dict[str, dict] | 
     return out
 
 
-def fitness(rows: list[dict], q: float) -> float | None:
-    """F(q) = mean of the thresholded weak and moderate recalls -- the same case weighting as
-    the legacy recall_score, so trajectories stay comparable across the metric change. None when
-    undefined (no control rows, or no weak/moderate rows). Only averages FITNESS_CASES entries --
-    thresholded_recall_by_case's output may also carry "easy" (DISPLAY_CASES), which must never
-    feed fitness/selection, just the prompt/archive display."""
+def recall_fitness(rows: list[dict], q: float) -> float | None:
+    """`f_recall(q)` -- the mean of the thresholded weak and moderate recalls. This is what
+    `fitness()` was in its entirety before Phase 5.5-F; it is now one of two factors, kept as its
+    own named function so the recall component stays separately computable, persistable and
+    displayable (a `far_penalty` zero must be distinguishable from a "found nothing" zero).
+
+    None when undefined (no control rows, or no weak/moderate rows). Only averages FITNESS_CASES
+    entries -- thresholded_recall_by_case's output may also carry "easy" (DISPLAY_CASES), which
+    must never feed fitness/selection, just the prompt/archive display."""
     by_case = thresholded_recall_by_case(rows, q)
     if not by_case:
         return None
@@ -288,6 +321,122 @@ def fitness(rows: list[dict], q: float) -> float | None:
     if not scores:
         return None
     return sum(scores) / len(scores)
+
+
+def real_far_rate(rows: list[dict], q: float) -> float | None:
+    """`far_real` -- the fraction of this candidate's REAL_FAR rows that raise an alarm against
+    its OWN control-derived `tau`. None when the candidate has no real_far rows at all.
+
+    A row is an alarm when it CLEARS tau under the same comparator `_row_recovered` uses (via the
+    shared `_clears_tau` helper, so the two can never disagree -- notably if the matched-FPR bound
+    changes from `>=` to a strict `>`), OR when it CRASHED.
+
+    Crashed rows counting as alarms is deliberate and load-bearing. Inverted flux is `2.0 - flux`,
+    i.e. values above 1.0 (evaluation/reliability_transforms.py) -- a plausible trip for a
+    detector written assuming normalized dips. A detector that crashes on real inverted flux has
+    FAILED on real data, which is exactly what this axis measures; treating a crash as "no data"
+    would hand the worst offenders the smallest penalty. They count in the numerator AND the
+    denominator, so an all-crashed candidate reads `far_real == 1.0`.
+
+    Note the asymmetry with `control_scores`, and why it is correct: there, a null top_score maps
+    to -inf because a non-detection on a signal-free curve is a CORRECT outcome that must not bias
+    tau upward. Here a null top_score from a NON-crashed row is likewise no alarm (it simply never
+    clears tau); only an actual crash is scored as failure."""
+    tau = matched_fpr_threshold(rows, q)
+    if tau is None:
+        return None
+    real_far_rows = [row for row in rows if row.get("case") == REAL_FAR_CASE_LABEL]
+    if not real_far_rows:
+        return None
+    alarms = sum(
+        1
+        for row in real_far_rows
+        if row.get("crashed", False)
+        or (row.get("top_score") is not None and _clears_tau(float(row["top_score"]), tau))
+    )
+    return alarms / len(real_far_rows)
+
+
+def far_penalty(far_real: float, q: float, far_cap: float = FAR_CAP) -> float:
+    """The multiplicative real-noise generalization penalty:
+    `clip((far_cap - far_real) / (far_cap - q), 0, 1)`.
+
+    Shape, and why each piece is what it is:
+
+    * **Flat at 1.0 for `far_real <= q`.** Deliberate, NOT an oversight to be smoothed later. `q`
+      is the protocol's declared operating point; a candidate whose held-out real-noise FAR is at
+      or under it has met the bar. Rewarding further improvement BELOW `q` would create pressure
+      to keep raising `tau` and trade recall away for a false-alarm rate nobody asked for -- the
+      timid-detector pathology. (At K=20 stars x 2 realizations the `far_real` grid is 0.025-wide
+      anyway, far too coarse for a sub-`q` ramp to resolve anything real.)
+    * **Linear ramp from 1.0 down to 0.0 across `far_real` in [q, far_cap].** Graded, so the
+      search feels a gradient rather than a cliff it can only fall off.
+    * **Hard 0.0 at/above `far_cap`.** An absorbing floor: at that point the detector is firing on
+      real noise more often than not, and no amount of synthetic recall should buy it a promotion.
+
+    MULTIPLICATIVE, not an additive bonus, and that choice is what keeps the degenerate case
+    absorbing. Under the matched-FPR tau, a constant-score candidate (the candidate-245 failure
+    mode) scores `far_real = 0` AND `f_recall = 0` -- nothing clears its own threshold. An
+    additive "low FAR" bonus would therefore hand the single worst detector in the archive a
+    positive score for free, re-rewarding the exact pathology the exact-bound fix removes. A
+    product leaves it at 0."""
+    if far_cap <= q:  # nonsense configuration; degenerate to a pure pass/fail at the cap.
+        return 1.0 if far_real <= q else 0.0
+    return float(min(1.0, max(0.0, (far_cap - far_real) / (far_cap - q))))
+
+
+def fitness(
+    rows: list[dict],
+    q: float,
+    far_cap: float = FAR_CAP,
+    require_real_far: bool = False,
+) -> float | None:
+    """F'(q) = `f_recall(q) * far_penalty(far_real)` -- Phase 5.5-F.
+
+    Before this, `fitness()` measured synthetic-injection recall ONLY, and real-world false-alarm
+    behavior was checked once at the very end of a run with zero feedback into selection. That is
+    how a champion with a 100% real-data false-alarm rate got promoted (docs/ROADMAP.md Phase
+    5.5). Folding the real-noise term in HERE -- into the one function that drives selection every
+    generation -- is the fix: the search itself is now pressured away from high-real-FAR
+    candidates instead of discovering the problem after the fact.
+
+    To be precise about what was and was not missing, because the framing matters for anyone
+    changing this later: stage3's `control` case is NOT synthetic. It is real, never-injected
+    VALIDATION flux, and `matched_fpr_threshold` already derives `tau` from it, which already
+    creates real selection gradient (score real noise highly and your own threshold rises,
+    costing you recall). What was missing is GENERALIZATION pressure -- nothing checked whether a
+    `tau` fitted to that in-sample pool still holds on real noise the candidate was never
+    thresholded against. Do not reintroduce any "control rows carry no gradient" claim here; it
+    is false.
+
+    This stays a PURE function of its full row set, so archive score, k-NN novelty, the prompt
+    display and the promotion gate all read the same number. `statistics.py::
+    paired_bootstrap_delta` is responsible for not resampling the real_far rows -- see its
+    docstring; that partitioning lives there, not here.
+
+    Undefined-value policy, two disjoint cases, deliberately different:
+      * **No real_far rows at all** -> None. The sub-stage never completed (budget exhaustion, or
+        crash-fraction rejection of the whole sub-stage), so the axis was not measured. Matches
+        `matched_fpr_threshold`'s existing precedent of returning None for missing control rows:
+        an unmeasured quantity is undefined, not zero.
+      * **Real_far rows exist but every one crashed** -> `far_real = 1.0` -> `F' = 0`. Measured
+        and failed, so penalized rather than dropped. This is the common case this item exists to
+        catch.
+    `require_real_far` is what separates those two branches, and it has to be a caller-supplied
+    flag rather than something inferred from the rows: "no real_far rows" is ALSO what a run with
+    the axis switched off looks like, and those two situations must not score the same. The live
+    stage3 path passes `require_real_far=funnel_config.real_far_enabled`, so a candidate that was
+    supposed to have real_far rows and doesn't scores None (undefined -- not silently unpenalized,
+    which would be the 5.5-F-shaped bug all over again). Everything else -- earlier stages, the
+    baseline/trusted-detector paths, and every pre-5.5-F test -- leaves it False and keeps exactly
+    the old behavior, `F' == f_recall`."""
+    f_recall = recall_fitness(rows, q)
+    if f_recall is None:
+        return None
+    far_real = real_far_rate(rows, q)
+    if far_real is None:
+        return None if require_real_far else f_recall
+    return f_recall * far_penalty(far_real, q, far_cap)
 
 
 ItemKey = tuple[str, int, str]  # (tic_id, seed, case)
@@ -367,18 +516,34 @@ class ScoredRows:
     fitness: float | None
     recall_by_case: dict[str, dict] | None
     signature: str | None
+    # Phase 5.5-F: the factors behind `fitness`, carried alongside the product so every consumer
+    # (store persistence, ArchiveEntry, analyze-run, the digest note) can tell a reliability zero
+    # apart from a capability zero. All None when the real_far axis produced no rows.
+    f_recall: float | None = None
+    far_real: float | None = None
+    far_penalty: float | None = None
 
 
-def score_rows(rows: list[dict], q: float, universe: list[ItemKey]) -> ScoredRows:
+def score_rows(
+    rows: list[dict],
+    q: float,
+    universe: list[ItemKey],
+    far_cap: float = FAR_CAP,
+    require_real_far: bool = False,
+) -> ScoredRows:
     tau = matched_fpr_threshold(rows, q)
     if tau is None:
         return ScoredRows(q, None, None, None, None)
+    far = real_far_rate(rows, q)
     return ScoredRows(
         q=q,
         threshold=tau,
-        fitness=fitness(rows, q),
+        fitness=fitness(rows, q, far_cap=far_cap, require_real_far=require_real_far),
         recall_by_case=thresholded_recall_by_case(rows, q),
         signature=behavioral_signature(rows, tau, universe),
+        f_recall=recall_fitness(rows, q),
+        far_real=far,
+        far_penalty=None if far is None else far_penalty(far, q, far_cap),
     )
 
 
@@ -520,9 +685,10 @@ def concrete_misses(rows: list[dict] | None, q: float, limit: int = 8) -> list[C
     misses_by_kind: dict[MissKind, list[ConcreteMiss]] = {k: [] for k in _MISS_KIND_ORDER}
     for row in rows:
         # Allowlist, not "skip the control case" -- same reasoning as `partial_auc`'s positive
-        # selection above. A future non-injected case has no ground-truth period and no injected
-        # depth, so classifying it as a "miss" and showing it to the LLM as a concrete example to
-        # fix would be actively misleading. No-op on today's row sets.
+        # selection above. A `real_far` row (Phase 5.5-F) has no ground-truth period and no
+        # injected depth, so classifying it as a "miss" and showing it to the LLM as a concrete
+        # example to fix would be actively misleading: not detecting anything on inverted real
+        # noise is the CORRECT outcome there. No-op on today's row sets.
         if row.get("case") not in DISPLAY_CASES:
             continue
         kind = classify_miss(row, tau)

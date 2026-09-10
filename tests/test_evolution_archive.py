@@ -1140,3 +1140,84 @@ def test_legacy_row_with_null_approach_axis_normalizes_to_unspecified_and_grid_u
     cell = archive._grid_cell(0.5, 0.5, None)
     assert cell[0] == UNSPECIFIED_AXIS
     store.close()
+
+
+# --- Phase 5.5-F: sampleable()'s zero-region far_real tie-break --------------------------------
+
+
+def _entry(archive_id, fitness, signature, far_real=None, status="active"):
+    from meridia.evolution.archive import ArchiveEntry
+
+    return ArchiveEntry(
+        archive_id=archive_id,
+        signature=signature,
+        candidate_id=archive_id,
+        fitness=fitness,
+        threshold=1.0,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status=status,
+        far_real=far_real,
+    )
+
+
+def _sampleable_of(entries):
+    """Exercise Archive.sampleable()'s ordering directly on a hand-built entry list."""
+    archive = Archive.__new__(Archive)
+    archive.entries = entries
+    return archive.sampleable()
+
+
+def test_far_real_tiebreak_is_a_noop_when_fitnesses_differ():
+    """The tie-break is a STRICT REFINEMENT: `far_real` is only consulted after `-fitness` ties,
+    so wherever fitnesses differ the order must be byte-identical to the old (-fitness, signature)
+    key -- including when the far_real ordering would have said the opposite."""
+    entries = [
+        _entry(1, fitness=0.5, signature="aa", far_real=0.9),  # worse far_real, better fitness
+        _entry(2, fitness=0.3, signature="bb", far_real=0.0),
+        _entry(3, fitness=0.9, signature="cc", far_real=1.0),
+    ]
+    got = [e.archive_id for e in _sampleable_of(entries)]
+    old_key_order = [e.archive_id for e in sorted(entries, key=lambda e: (-e.fitness, e.signature))]
+    assert got == old_key_order == [3, 1, 2]
+
+
+def test_far_real_tiebreak_orders_the_zero_region_closest_to_passing_first():
+    """Inside the zero region the penalty creates (every candidate at/above far_cap scores
+    exactly 0.0), ties must be broken by how badly the candidate actually failed -- NOT by the
+    signature hash, which is arbitrary with respect to quality."""
+    entries = [
+        _entry(1, fitness=0.0, signature="aaa", far_real=0.95),
+        _entry(2, fitness=0.0, signature="zzz", far_real=0.55),  # closest to passing
+        _entry(3, fitness=0.0, signature="mmm", far_real=0.75),
+    ]
+    assert [e.archive_id for e in _sampleable_of(entries)] == [2, 3, 1]
+    # Under the OLD key this would have been signature order -- i.e. the worst one first.
+    assert [e.archive_id for e in sorted(entries, key=lambda e: (-e.fitness, e.signature))] == [
+        1,
+        3,
+        2,
+    ]
+
+
+def test_unmeasured_far_real_sorts_ahead_of_every_measured_value():
+    """None (legacy rows, baseline/reference entries, real_far disabled) must not be treated as a
+    failure. An unmeasured entry sorts as -1.0, ahead of even a perfect 0.0 -- absence of
+    evidence is not evidence of a false-alarm problem."""
+    entries = [
+        _entry(1, fitness=0.4, signature="aaa", far_real=0.0),
+        _entry(2, fitness=0.4, signature="bbb", far_real=None),
+    ]
+    assert [e.archive_id for e in _sampleable_of(entries)] == [2, 1]
+
+
+def test_far_real_tiebreak_is_deterministic_and_total():
+    """Equal fitness AND equal far_real still falls through to `signature`, so the order stays a
+    total order and two runs cannot disagree."""
+    entries = [
+        _entry(1, fitness=0.0, signature="bbb", far_real=0.6),
+        _entry(2, fitness=0.0, signature="aaa", far_real=0.6),
+    ]
+    assert [e.archive_id for e in _sampleable_of(entries)] == [2, 1]
+    assert _sampleable_of(entries) == _sampleable_of(list(reversed(entries)))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from collections.abc import Callable
@@ -17,9 +18,19 @@ from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from meridia.data.download import DownloadError, download_light_curve
 from meridia.data.splits import SplitName
 from meridia.evaluation.baseline_benchmark import recall_by_case
-from meridia.evaluation.benchmark import DEFAULT_CASES, BenchmarkCase
-from meridia.evaluation.controls import control_realization_seeds, scramble_control_flux
+from meridia.evaluation.benchmark import (
+    DEFAULT_CASES,
+    REAL_FAR_CASE,
+    BenchmarkCase,
+    CaseKind,
+)
+from meridia.evaluation.controls import (
+    control_realization_seeds,
+    real_far_realization_seeds,
+    scramble_control_flux,
+)
 from meridia.evaluation.recovery import RecoveryStatus, classify_recovery
+from meridia.evaluation.reliability_transforms import real_far_realizations
 from meridia.evolution.property_checks import (
     PropertyCheckConfig,
     PropertyViolation,
@@ -73,6 +84,64 @@ def _capped_row_metadata(metadata: dict | None) -> dict | None:
     if len(encoded.encode("utf-8")) > _MAX_ROW_METADATA_BYTES:
         return {"_truncated": True, "_original_keys": sorted(metadata.keys())}
     return metadata
+
+
+def _hash64(*parts) -> int:
+    """First 8 bytes of sha256 over the repr of the parts -- the same deterministic RNG-seed
+    derivation `evolution/archive.py::_hash64` uses for parent sampling and digest subsampling.
+    Duplicated rather than imported to keep `funnel` free of an `archive` dependency (funnel is
+    the lower layer); `tests/test_funnel.py` pins the two to the same value."""
+    return int.from_bytes(hashlib.sha256(repr(parts).encode("utf-8")).digest()[:8], "big")
+
+
+def real_far_stars(manifest: DatasetManifest, run_seed: int, k: int) -> list[DatasetStarEntry]:
+    """The K DEV-split stars Phase 5.5-F's real-noise false-alarm axis is measured on.
+
+    DEV, not VALIDATION, on purpose: the whole point of this axis is GENERALIZATION pressure.
+    stage3's `control` case is already real, never-injected VALIDATION flux, and
+    `matched_fpr_threshold` already derives `tau` from it -- so a candidate that scores real noise
+    highly already loses recall through its own inflated threshold. What nothing checked before
+    is whether that in-sample-fitted `tau` still HOLDS on real noise the candidate was never
+    thresholded against. That mirrors `evaluation/reliability_check.py`'s own distinction between
+    its in-sample `scr_variant_far` ("a sanity axis") and its held-out `inverted_far` /
+    `inverted_scrambled_far` ("the genuinely new information").
+
+    Returns a deterministic draw that is a PURE FUNCTION of `(run_seed, manifest)` and nothing
+    else -- no wall clock, no generation counter, no candidate identity. That is load-bearing in
+    three separate places: `--resume` must reconstruct the identical star list or its stored rows
+    stop matching the work items; separate worker processes must agree on it; and the set must be
+    FIXED for the whole run, because `far_penalty` is compared across archive entries from
+    different generations and a rotating star list would make those numbers incomparable.
+
+    The candidate list is sorted by tic_id before drawing, so the result depends only on WHICH
+    stars are in the DEV split, never on their order in the manifest file."""
+    dev = sorted(manifest.stars_in_split(SplitName.DEV), key=lambda e: e.tic_id)
+    if k >= len(dev):
+        return dev
+    rng = np.random.default_rng(_hash64(run_seed, "real_far"))
+    chosen = rng.choice(len(dev), size=k, replace=False)
+    # Re-sorted so the returned order is the manifest's tic_id order, not the draw order.
+    return [dev[int(i)] for i in sorted(chosen)]
+
+
+def _seeds_for_case(
+    case: BenchmarkCase,
+    stage_seeds: tuple[int, ...],
+    control_seeds: tuple[int, ...] | None,
+    seed: int,
+) -> tuple[int, ...]:
+    """Which realization seeds a case is evaluated under -- an exhaustive three-way dispatch on
+    `case.kind` (Phase 5.5-F), replacing the old two-way `case.rp_rs is None` test.
+
+    INJECTED -> the stage's injection seeds. CONTROL -> the control-realization seeds when the
+    caller supplied them, else the stage seeds (pre-existing behavior, unchanged). REAL_FAR ->
+    its own fixed pair from `real_far_realization_seeds`, which is deliberately independent of
+    both of the others."""
+    if case.kind is CaseKind.REAL_FAR:
+        return real_far_realization_seeds(seed)
+    if case.kind is CaseKind.CONTROL:
+        return control_seeds if control_seeds is not None else stage_seeds
+    return stage_seeds
 
 
 def _estimate_star_noise_ppm(flux: np.ndarray) -> float | None:
@@ -207,6 +276,11 @@ class _PreparedStarCache:
         self._base_params_locks: dict[tuple[str, int | None, int], threading.Lock] = {}
         self._case_flux_entries: dict[tuple[str, int | None, str, int], tuple] = {}
         self._case_flux_locks: dict[tuple[str, int | None, str, int], threading.Lock] = {}
+        # Phase 5.5-F: stars whose real_far silent-identity check has already been run, so the
+        # warning fires at most once per (tic_id, resolved_sector) per run rather than once per
+        # candidate per generation (which would be ~hundreds of duplicate warnings). Guarded by
+        # `_meta_lock` like the other dicts here.
+        self._real_far_warned: set[tuple[str, int | None]] = set()
         self._meta_lock = threading.Lock()
 
     def _lock_for(self, locks: dict, key) -> threading.Lock:
@@ -309,8 +383,14 @@ class _PreparedStarCache:
         realization, i.e. `sd == control_seeds[0]`). Independent of `candidate_source`, so this is
         shared across every candidate/generation that evaluates the same (star, case, seed) triple
         -- see the class docstring."""
-        is_control = case.rp_rs is None
-        prepare_seed = seed if is_control else sd
+        # Dispatch on `case.kind`, NEVER on `case.rp_rs is None` -- REAL_FAR also carries
+        # rp_rs=None and must not fall into the control branch (see benchmark.py::CaseKind).
+        is_control = case.kind is CaseKind.CONTROL
+        is_real_far = case.kind is CaseKind.REAL_FAR
+        # real_far's flux is a pure function of the star (not of any injection realization), so
+        # like control it prepares against the ambient run seed; `sd` selects WHICH of its two
+        # realizations to build, below.
+        prepare_seed = seed if (is_control or is_real_far) else sd
         time_arr, flux_arr, flux_err, base_params, star_noise_ppm = self.get_or_prepare(
             entry, cache_dir, prepare_seed
         )
@@ -323,7 +403,34 @@ class _PreparedStarCache:
                 case_flux, result = cached
                 return time_arr, case_flux, flux_err, result
 
-            if is_control:
+            if is_real_far:
+                # Phase 5.5-F: REAL, never-injected DEV flux under the two DR25-style
+                # signal-destroying transforms. `sd` is one of real_far_realization_seeds(seed):
+                # index 0 -> "inverted", index 1 -> "inverted_scrambled". The two seeds are
+                # distinct so the (tic_id, case_label, seed) resume-dedup key and store unique
+                # index can tell the two realizations apart under one case label.
+                real_far_seeds = real_far_realization_seeds(seed)
+                label = "inverted" if sd == real_far_seeds[0] else "inverted_scrambled"
+                # The silent-identity guard is memoized per (tic_id, resolved_sector) so it warns
+                # once per star per run instead of once per candidate per generation.
+                warn_key = (entry.tic_id, entry.resolved_sector)
+                with self._meta_lock:
+                    should_warn = warn_key not in self._real_far_warned
+                    self._real_far_warned.add(warn_key)
+                case_flux = real_far_realizations(
+                    time_arr, flux_arr, entry.tic_id, sd, warn_identity=should_warn
+                )[label]
+                result = CaseFluxResult(
+                    time=time_arr,
+                    flux=case_flux,
+                    flux_err=flux_err,
+                    true_period_days=None,
+                    inclination_deg=None,
+                    a_rs=None,
+                    duration_days=None,
+                    star_noise_ppm=star_noise_ppm,
+                )
+            elif is_control:
                 if control_seeds is not None and sd != control_seeds[0]:
                     case_flux = scramble_control_flux(time_arr, flux_arr, sd, entry.tic_id)
                 else:
@@ -418,6 +525,21 @@ class FunnelConfig(BaseModel):
     # field does. See timeout_scaling.py's module docstring for the full rationale and revisit
     # trigger before ever setting `enabled: true`.
     timeout_scaling: TimeoutScalingConfig = Field(default_factory=TimeoutScalingConfig)
+    # Phase 5.5-F: the held-out real-noise false-alarm axis folded into fitness (see
+    # evolution/fitness.py::fitness). Shipped ON in the same commit that adds the field, and that
+    # is a deliberate sequencing decision, not haste: `_hash_funnel_config` hashes the WHOLE
+    # config, so merely ADDING this field busts `scope_key` regardless of its value. There is
+    # therefore no staging benefit to landing it `false` first -- doing so would pay the full
+    # cold-recompute cost for both trusted comparators and get nothing for it, then pay nothing
+    # extra to flip it later. Land it on, once.
+    real_far_enabled: bool = True
+    # How many DEV-split stars the real_far axis is measured on (x2 realizations each = 40 evals
+    # per candidate, ~2.7% on top of stage3's 1,472). Fixed for a whole run and drawn as a pure
+    # function of (run_seed, manifest) -- see funnel.real_far_stars.
+    real_far_n_stars: int = 20
+    # The far_real at which far_penalty reaches zero. See fitness.FAR_CAP: calibrated against an
+    # offline replay of the archived candidate population, not picked by feel.
+    real_far_cap: float = 0.50
 
 
 def load_funnel_config(path: Path) -> FunnelConfig:
@@ -550,6 +672,7 @@ def _run_stage(
     stage_name: str = "",
     on_evaluation: Callable[[EvaluationEvent], None] | None = None,
     completed_rows: dict[tuple[str, str, int], dict] | None = None,
+    crash_fraction_gate: bool = True,
 ) -> StageOutcome:
     """Returns a `StageOutcome`. A star that can't even be downloaded/cleaned is skipped (infra
     failure, same isolation philosophy as evaluation/baseline_benchmark.py). `crash_error` carries
@@ -569,6 +692,16 @@ def _run_stage(
     When `crash_tolerant=False` (Stage 1, the smoke test -- per the spec, its job is "detect
     crashes, reject catastrophically bad detectors" cheaply), any single sandbox error/timeout
     instantly rejects the whole candidate, as before.
+
+    `crash_fraction_gate=False` (Phase 5.5-F, used ONLY by the real_far sub-pass) keeps rows and
+    crash accounting exactly as they are but skips the `max_crash_fraction` REJECTION below.
+    Required, not cosmetic: on the real_far axis a crash IS the measurement -- a detector that
+    blows up on inverted real flux has failed on real data, and `real_far_rate` scores those rows
+    as alarms so the candidate lands at `far_real == 1.0` and `F' == 0`. With the ordinary gate
+    active, a candidate crashing on more than half its real_far evaluations would instead abort
+    the sub-stage and return NO rows, which reads downstream as "the axis was never measured" --
+    handing the very worst offenders an exemption from the penalty rather than the maximum one.
+    The crash rate is still reported (as `real_far_crash_fraction`), just not used to reject.
 
     When `crash_tolerant=True` (Stage 2/3), an individual star/case crash is instead scored as
     `not_recovered` (functionally: the candidate failed to detect that case, which is what a
@@ -629,11 +762,10 @@ def _run_stage(
         (entry, case, sd)
         for entry in star_entries
         for case in cases
-        for sd in (
-            (control_seeds if control_seeds is not None else stage_seeds)
-            if case.rp_rs is None
-            else stage_seeds
-        )
+        # Three-way dispatch on `case.kind` (Phase 5.5-F). REAL_FAR has its own fixed pair of
+        # realization seeds and must NOT inherit control_seeds (which would give it the control
+        # battery's 8 identity/scramble realizations) nor stage_seeds (the injection seeds).
+        for sd in _seeds_for_case(case, stage_seeds, control_seeds, seed)
     ]
 
     rows: list[dict] = []
@@ -661,7 +793,11 @@ def _run_stage(
                 last_crash_stderr = None
                 if not crash_tolerant:
                     return StageOutcome(rows, elapsed_added, True, False, crash_error)
-                if ev["true_period_days"] is not None:
+                # Phase 5.5-F: mirrors the live path's gate below -- a resumed real_far crash is
+                # still an alarm and must not be silently dropped, or a `--resume` would quietly
+                # erase the very penalty the original run measured.
+                is_real_far_row = case_label == REAL_FAR_CASE.label
+                if ev["true_period_days"] is not None or is_real_far_row:
                     rows.append(
                         {
                             "tic_id": tic_id,
@@ -670,7 +806,9 @@ def _run_stage(
                             "injected_rp_rs": ev["injected_rp_rs"],
                             "true_period_days": ev["true_period_days"],
                             "recovered_period_days": None,
-                            "status": RecoveryStatus.NOT_RECOVERED.value,
+                            "status": (
+                                None if is_real_far_row else RecoveryStatus.NOT_RECOVERED.value
+                            ),
                             "top_score": None,
                             # Phase 1.1 (evolution/fitness.py::classify_miss): marks this row as an
                             # in-worker crash, not a "no candidate returned" outcome. Non-crash rows
@@ -817,7 +955,13 @@ def _run_stage(
             last_crash_error = crash_error
             last_crash_stdout = sandbox_result.stdout
             last_crash_stderr = sandbox_result.stderr
-            if true_period is not None:
+            # Phase 5.5-F: a crashed REAL_FAR row MUST be emitted, not suppressed. Crashing on
+            # inverted flux (`2.0 - flux`, values > 1 -- a plausible trip for a detector that
+            # assumes normalized dips) IS a failure on real data, which is precisely what this
+            # axis exists to measure; dropping the row would let such a candidate show zero
+            # real_far rows and therefore zero penalty. `far_real` counts crashed rows as alarms
+            # in both numerator and denominator (see fitness.py::real_far_rate).
+            if true_period is not None or case.kind is CaseKind.REAL_FAR:
                 rows.append(
                     {
                         "tic_id": entry.tic_id,
@@ -826,7 +970,15 @@ def _run_stage(
                         "injected_rp_rs": case.rp_rs,
                         "true_period_days": true_period,
                         "recovered_period_days": None,
-                        "status": RecoveryStatus.NOT_RECOVERED.value,
+                        # A real_far row has no ground-truth period, so "not_recovered" would be
+                        # a category error (and would make it look like a missed injection to
+                        # every consumer keyed on status). None matches what a non-crashed
+                        # real_far/control row carries.
+                        "status": (
+                            None
+                            if case.kind is CaseKind.REAL_FAR
+                            else RecoveryStatus.NOT_RECOVERED.value
+                        ),
                         "top_score": None,
                         # Phase 1.1: see the resume-path append above for the marker's rationale.
                         "crashed": True,
@@ -891,6 +1043,7 @@ def _run_stage(
 
     if (
         crash_tolerant
+        and crash_fraction_gate
         and eval_count > 0
         and (crash_count / eval_count) > funnel_config.max_crash_fraction
     ):
@@ -1421,7 +1574,74 @@ def _run_funnel_stages(
             error_stderr=stage3_outcome.crash_stderr,
         )
 
-    stage3_recall_df = recall_by_case(pd.DataFrame(stage3_rows))
+    # --- Phase 5.5-F: the real_far sub-pass -----------------------------------------------------
+    #
+    # A SECOND `_run_stage` call, not a widening of the one above, because `_run_stage` builds its
+    # work items as `star_entries x cases x seeds` from ONE star list -- and this axis is measured
+    # on DEV stars while the pass above runs on VALIDATION stars. Enumerating both from a single
+    # widened star list would cross-produce every case against every star (injecting transits into
+    # DEV stars and inverting VALIDATION ones), which is not what either axis means.
+    #
+    # `stage_name="stage3"` so its rows land in the SAME resume bucket as the recall pass and a
+    # `--resume` reconstructs both together from one `get_completed_evaluation_rows` call.
+    if funnel_config.real_far_enabled:
+        real_far_outcome = _run_stage(
+            candidate_source,
+            real_far_stars(manifest, seed, funnel_config.real_far_n_stars),
+            cache_dir,
+            seed,
+            funnel_config,
+            # The SAME remaining budget, not a separate allowance. A candidate too slow to afford
+            # 40 more evaluations should score fitness=None, not be quietly exempted from the
+            # penalty -- an exemption would make "be slow" a way to dodge the real-noise axis.
+            max_candidate_runtime_seconds - cumulative_seconds,
+            star_cache,
+            crash_tolerant=True,
+            pool=pool,
+            cases=(REAL_FAR_CASE,),
+            seeds=real_far_realization_seeds(seed),
+            stage_name="stage3",
+            on_evaluation=on_evaluation,
+            completed_rows=(completed_by_stage or {}).get("stage3"),
+            # A crash here is the MEASUREMENT, not grounds to abort -- see _run_stage's docstring.
+            crash_fraction_gate=False,
+        )
+        stage3_rows = stage3_rows + real_far_outcome.rows
+        cumulative_seconds += real_far_outcome.elapsed_seconds_added
+        # A SEPARATE runtime key: "stage3" stays the recall pass alone so its value remains
+        # comparable with every historical run's stage3 timing.
+        stage_runtimes["stage3_real_far"] = real_far_outcome.elapsed_seconds_added
+        if real_far_outcome.runtime_exceeded:
+            return CandidateFunnelResult(
+                "stage3",
+                False,
+                stage_metrics,
+                stage2_score,
+                "candidate runtime budget exceeded during the real_far pass",
+                True,
+                [],
+                stage3_rows,
+                stage_runtimes=stage_runtimes,
+            )
+        # real_far's crash fraction is reported SEPARATELY and is deliberately NOT pooled into
+        # the main stage3 `max_crash_fraction` denominator (that pooling is why `_run_stage` is
+        # called twice rather than once): 40 real_far evals against stage3's 1,472 means a
+        # candidate that crashes on EVERY inverted curve and none of the injected ones would read
+        # a 2.7% pooled crash rate -- comfortably under the 0.5 threshold -- and sail through with
+        # zero real_far rows and therefore zero penalty. Exactly the silent-exemption hole this
+        # item exists to close.
+        n_real_far = len(real_far_outcome.rows)
+        stage_metrics["real_far_crash_fraction"] = (
+            sum(1 for r in real_far_outcome.rows if r.get("crashed", False)) / n_real_far
+            if n_real_far
+            else None
+        )
+
+    # Only the INJECTED/CONTROL rows feed recall_by_case: a real_far row has no ground truth, so
+    # including it would add a phantom "case" to the recall table.
+    stage3_recall_df = recall_by_case(
+        pd.DataFrame([r for r in stage3_rows if r["case"] != REAL_FAR_CASE.label])
+    )
     stage3_score = recall_score_from_recall_by_case(stage3_recall_df)
     stage_metrics["stage3"] = stage3_recall_df.to_dict(orient="records")
 

@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from meridia.evaluation.baseline_benchmark import recall_by_case
-from meridia.evolution.fitness import fitness
+from meridia.evolution.fitness import REAL_FAR_CASE_LABEL, fitness
 from meridia.evolution.funnel import recall_score_from_recall_by_case
 
 
@@ -66,6 +66,7 @@ def paired_bootstrap_delta(
     seed: int,
     n_resamples: int = 4000,
     alpha: float = 0.05,
+    require_real_far: bool = False,
 ) -> PairedBootstrapResult | None:
     """Paired star-level bootstrap for the difference in threshold-matched fitness,
     ΔF = F_a(q) - F_b(q), between two candidates evaluated on the same stars.
@@ -99,22 +100,57 @@ def paired_bootstrap_delta(
     if not rows_a or not rows_b:
         return None
 
+    # Phase 5.5-F: each candidate's rows are PARTITIONED into a resampled block and a fixed
+    # block before anything else happens.
+    #
+    #   resampled = INJECTED + CONTROL rows, keyed by tic_id exactly as before
+    #   fixed     = REAL_FAR rows, passed through untouched on every resample
+    #
+    # Three independent reasons the real_far rows must not join the star resample:
+    #
+    # 1. **They are not the same exchangeable unit.** real_far rows come from DEV stars; the
+    #    injected/control rows come from VALIDATION stars. Pooling them would silently take
+    #    `n_stars` from 46 to 66, corrupting both the gate's own bookkeeping and the MEANING of
+    #    "resample a star" -- the bootstrap would be mixing two different populations as if one.
+    # 2. **real_far is deliberately a FIXED quantity within a run** (a constant K-star DEV draw,
+    #    see funnel.real_far_stars). Resampling it would inject variance into the gate's CI that
+    #    corresponds to no real uncertainty the gate is entitled to average over.
+    # 3. **It makes `far_penalty` a provably constant scalar per candidate across all resamples**,
+    #    because the real_far rows are byte-identical in every resample. That is exactly the
+    #    desired semantics: the gate feels the ordinary recall bootstrap distribution SCALED by
+    #    each candidate's fixed penalty, rather than the penalty itself being (mis-)resampled.
+    #    `tests/test_evolution_statistics.py` asserts both halves of this -- n_stars == 46, and
+    #    the returned delta distribution equalling the recall-only one scaled by the two fixed
+    #    penalties.
+    #
+    # `fitness()` itself stays a pure function of whatever full row set it is handed (so the
+    # archive, k-NN novelty, the prompt and this gate all read one number); the partitioning is
+    # this function's responsibility alone.
     by_star_a: dict = {}
     by_star_b: dict = {}
+    fixed_a: list[dict] = []
+    fixed_b: list[dict] = []
     for row in rows_a:
-        by_star_a.setdefault(row["tic_id"], []).append(row)
+        if row.get("case") == REAL_FAR_CASE_LABEL:
+            fixed_a.append(row)
+        else:
+            by_star_a.setdefault(row["tic_id"], []).append(row)
     for row in rows_b:
-        by_star_b.setdefault(row["tic_id"], []).append(row)
+        if row.get("case") == REAL_FAR_CASE_LABEL:
+            fixed_b.append(row)
+        else:
+            by_star_b.setdefault(row["tic_id"], []).append(row)
 
+    # `shared` -- and therefore `n_stars` -- is built from the RESAMPLED block only.
     shared = sorted(set(by_star_a) & set(by_star_b))
     if len(shared) < 2:
         return None
 
     def _delta(star_ids) -> float | None:
-        pooled_a = [row for tic_id in star_ids for row in by_star_a[tic_id]]
-        pooled_b = [row for tic_id in star_ids for row in by_star_b[tic_id]]
-        f_a = fitness(pooled_a, q)
-        f_b = fitness(pooled_b, q)
+        pooled_a = [row for tic_id in star_ids for row in by_star_a[tic_id]] + fixed_a
+        pooled_b = [row for tic_id in star_ids for row in by_star_b[tic_id]] + fixed_b
+        f_a = fitness(pooled_a, q, require_real_far=require_real_far)
+        f_b = fitness(pooled_b, q, require_real_far=require_real_far)
         if f_a is None or f_b is None:
             return None
         return f_a - f_b

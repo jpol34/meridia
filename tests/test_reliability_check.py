@@ -24,6 +24,7 @@ from meridia.evaluation.reliability_transforms import (
     BATTERY_LABELS,
     dr25_style_realizations,
     invert_flux,
+    real_far_realizations,
 )
 from meridia.evolution import loop as loop_module
 from meridia.evolution.archive import SelectionConfig
@@ -67,6 +68,43 @@ def test_dr25_style_realizations_has_every_battery_label_and_is_deterministic():
     # not an accidental identity).
     r3 = dr25_style_realizations(time, flux, tic_id="TIC1", seed=43)
     assert not np.array_equal(r1["scrambled_scr1"], r3["scrambled_scr1"])
+
+
+def test_real_far_realizations_are_bitwise_identical_to_the_dr25_battery():
+    """Phase 5.5-F. `real_far_realizations` is a hand-narrowed reimplementation of two of the six
+    DR25 battery variants -- it exists purely to skip the four it doesn't need (and the
+    per-call identity warning) in the per-candidate hot loop. That optimization is only safe
+    while the two implementations agree EXACTLY, so this asserts bitwise equality rather than
+    approximate equality: if anyone retunes scr1's block_days, the `* 4` scramble-seed index, or
+    `invert_flux`, one of these two call sites would otherwise drift silently and the search-time
+    real-noise FAR would stop measuring the same thing the milestone reliability check does."""
+    time, flux = _synthetic_light_curve()
+    for seed in (42, 43, 900_042, 1_800_042):
+        full = dr25_style_realizations(time, flux, tic_id="TIC1", seed=seed)
+        narrow = real_far_realizations(time, flux, tic_id="TIC1", seed=seed)
+
+        assert set(narrow.keys()) == {"inverted", "inverted_scrambled"}
+        for label in ("inverted", "inverted_scrambled"):
+            np.testing.assert_array_equal(narrow[label], full[label])
+
+
+def test_real_far_realizations_can_suppress_the_identity_warning():
+    """The warning is caller-gated so the funnel can memoize it once per star instead of
+    re-emitting it for every candidate of every generation -- but it must still be available
+    (and on by default), or the silent-identity hazard goes unguarded."""
+    # A single-block curve: scramble_control_flux returns its input unchanged.
+    time = np.linspace(0.0, 0.5, 50)
+    flux = 1.0 + 0.001 * np.random.default_rng(0).standard_normal(50)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        real_far_realizations(time, flux, tic_id="TIC1", seed=42)
+    assert any("bitwise identical" in str(w.message) for w in caught)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        real_far_realizations(time, flux, tic_id="TIC1", seed=42, warn_identity=False)
+    assert not caught
 
 
 def test_dr25_style_realizations_scr_variants_are_real_permutations_not_identity():

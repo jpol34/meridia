@@ -19,16 +19,20 @@ from meridia.evaluation.baseline_benchmark import recall_by_case
 from meridia.evolution.fitness import (
     CONTROL_CASE,
     DISPLAY_CASES,
+    REAL_FAR_CASE_LABEL,
     ConcreteMiss,
     behavioral_signature,
     classify_miss,
     concrete_misses,
     control_score_summary,
+    far_penalty,
     fitness,
     hamming_distance,
     item_universe_from_rows,
     matched_fpr_threshold,
     partial_auc,
+    real_far_rate,
+    recall_fitness,
     score_rows,
     thresholded_recall_by_case,
 )
@@ -674,14 +678,15 @@ def test_concrete_miss_period_ratio_visible_for_wrong_period():
     assert misses[0].period_ratio == pytest.approx(1.5)
 
 
-# --- Landmine fix: negation -> explicit positive-case allowlist --------------------------------
+# --- Phase 5.5-F landmine fixes: negation -> explicit positive-case allowlist -------------------
 #
-# `partial_auc` selected ROC positives as `case != CONTROL_CASE`, and `concrete_misses` skipped
-# only `CONTROL_CASE`. Both now use the `DISPLAY_CASES` allowlist their own docstrings already
-# claimed. Both formulations agree on every row set that exists today (control/weak/moderate/easy
-# are the only cases ever produced), so this lands as a verified NO-OP ahead of any behavior
-# change -- but a negation would silently mis-handle any future non-injected case, scoring a
-# false alarm as a true detection in the promotion gate's own metric.
+# `partial_auc` used to select ROC positives as `case != CONTROL_CASE`, and `concrete_misses`
+# used to skip only `CONTROL_CASE`. Both now use the `DISPLAY_CASES` allowlist their own
+# docstrings already claimed. These tests exist to prove two separate things:
+#   1. the change is a genuine NO-OP on every row set that exists today (no `real_far` rows have
+#      ever been written), so it can land as its own commit ahead of any behavior change; and
+#   2. the change actually BITES once a non-injected, non-control case shows up -- otherwise the
+#      "fix" would be decorative.
 
 
 def _legacy_partial_auc_positive_rows(rows):
@@ -754,25 +759,30 @@ def test_concrete_misses_allowlist_is_a_no_op_on_current_cases():
         legacy = [row for row in rows if row.get("case") != CONTROL_CASE]
         new = [row for row in rows if row.get("case") in DISPLAY_CASES]
         assert legacy == new
+        # And the rendered misses are unchanged.
         assert concrete_misses(rows, q=0.5, limit=8) == concrete_misses(list(rows), q=0.5, limit=8)
 
 
-def test_partial_auc_allowlist_excludes_a_future_non_injected_case():
-    """The fix has teeth: a non-injected row scoring highly is a FALSE ALARM. Under the old
-    negation it would have been enrolled as a ROC positive and *raised* pAUC."""
+def test_partial_auc_allowlist_excludes_real_far_rows():
+    """The fix has teeth: a real_far row scoring highly on inverted real noise is a FALSE ALARM.
+    Under the old negation it would have been enrolled as a ROC positive and *raised* pAUC."""
     base = [{"case": "control", "top_score": 1.0}] * 4 + [
         {"case": "weak", "status": "exact", "top_score": 10.0}
     ] * 4
-    other = [{"case": "real_far", "status": None, "top_score": 99.0}] * 4
+    real_far = [
+        {"case": "real_far", "status": None, "top_score": 99.0, "true_period_days": None}
+    ] * 4
     assert partial_auc(base, 0.5) == 1.0
-    assert partial_auc(base + other, 0.5) == partial_auc(base, 0.5)
-    assert len(_legacy_partial_auc_positive_rows(base + other)) == 8
-    assert len(_new_partial_auc_positive_rows(base + other)) == 4
+    # Allowlist: real_far rows are simply not positives, so pAUC is untouched.
+    assert partial_auc(base + real_far, 0.5) == partial_auc(base, 0.5)
+    # The old negation would instead have counted them, changing the answer.
+    assert len(_legacy_partial_auc_positive_rows(base + real_far)) == 8
+    assert len(_new_partial_auc_positive_rows(base + real_far)) == 4
 
 
-def test_concrete_misses_excludes_a_future_non_injected_case():
-    """Such a row has no ground truth to miss -- showing it to the LLM as a concrete failure to
-    fix would teach exactly the wrong lesson."""
+def test_concrete_misses_excludes_real_far_rows():
+    """A real_far row has no ground truth to miss -- showing it to the LLM as a concrete failure
+    to fix would teach exactly the wrong lesson (not firing there is CORRECT)."""
     rows = [
         {"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": 1.0},
         {
@@ -787,3 +797,173 @@ def test_concrete_misses_excludes_a_future_non_injected_case():
         },
     ]
     assert concrete_misses(rows, q=0.5, limit=8) == []
+
+
+# --- Phase 5.5-F: F'(q) = f_recall(q) * far_penalty(far_real) ----------------------------------
+
+
+def test_real_far_case_label_matches_the_benchmark_case():
+    """fitness.py deliberately spells the label as a literal to stay import-free, so pin the two
+    together -- a rename on one side must fail here, not silently split the pipeline in half."""
+    from meridia.evaluation.benchmark import REAL_FAR_CASE
+
+    assert REAL_FAR_CASE_LABEL == REAL_FAR_CASE.label
+
+
+def _rf_rows(n_alarm, n_quiet, n_crashed=0, tau_clearing=10.0, below=0.5):
+    rows = []
+    for _ in range(n_alarm):
+        rows.append({"case": "real_far", "status": None, "top_score": tau_clearing})
+    for _ in range(n_quiet):
+        rows.append({"case": "real_far", "status": None, "top_score": below})
+    for _ in range(n_crashed):
+        rows.append({"case": "real_far", "status": None, "top_score": None, "crashed": True})
+    return rows
+
+
+def _recall_rows(recovered):
+    """4 controls at 1.0 (so tau == 1.0), plus weak+moderate rows."""
+    rows = [
+        {"tic_id": f"C{i}", "seed": 0, "case": "control", "status": None, "top_score": 1.0}
+        for i in range(4)
+    ]
+    for case in ("weak", "moderate"):
+        rows.append(
+            {
+                "tic_id": "T1",
+                "seed": 0,
+                "case": case,
+                "status": "exact" if recovered else "not_recovered",
+                "top_score": 10.0 if recovered else 0.5,
+                "true_period_days": 5.0,
+            }
+        )
+    return rows
+
+
+def test_far_penalty_shape_flat_then_linear_then_zero():
+    q, cap = 0.10, 0.50
+    # Flat 1.0 across the whole [0, q] region -- deliberate: q is the declared operating point,
+    # and rewarding improvement below it would pressure tau upward and trade away recall.
+    assert far_penalty(0.0, q, cap) == pytest.approx(1.0)
+    assert far_penalty(0.05, q, cap) == pytest.approx(1.0)
+    assert far_penalty(0.10, q, cap) == pytest.approx(1.0)
+    # Linear ramp across [q, cap].
+    assert far_penalty(0.20, q, cap) == pytest.approx(0.75)
+    assert far_penalty(0.30, q, cap) == pytest.approx(0.50)
+    assert far_penalty(0.40, q, cap) == pytest.approx(0.25)
+    # Absorbing zero at and beyond the cap.
+    assert far_penalty(0.50, q, cap) == pytest.approx(0.0)
+    assert far_penalty(0.99, q, cap) == pytest.approx(0.0)
+    assert far_penalty(1.0, q, cap) == pytest.approx(0.0)
+
+
+def test_crashed_real_far_rows_count_as_alarms():
+    """A detector that crashes on inverted real flux has FAILED on real data -- that is exactly
+    what this axis measures. Dropping the rows would hand the worst offenders no penalty."""
+    rows = _recall_rows(True) + _rf_rows(n_alarm=0, n_quiet=0, n_crashed=4)
+    assert real_far_rate(rows, 0.1) == pytest.approx(1.0)
+    # Crashes count in the DENOMINATOR too, not just the numerator.
+    mixed = _recall_rows(True) + _rf_rows(n_alarm=0, n_quiet=2, n_crashed=2)
+    assert real_far_rate(mixed, 0.1) == pytest.approx(0.5)
+
+
+def test_all_crashed_real_far_is_penalized_not_dropped():
+    """The common case this item exists to fix: rows exist but all crashed -> far_real 1.0 ->
+    F' = 0. Penalized, and specifically NOT undefined."""
+    rows = _recall_rows(True) + _rf_rows(0, 0, n_crashed=4)
+    assert recall_fitness(rows, 0.1) == pytest.approx(1.0)
+    assert fitness(rows, 0.1) == pytest.approx(0.0)
+    assert fitness(rows, 0.1) is not None
+
+
+def test_no_real_far_rows_is_undefined_only_when_the_axis_was_expected():
+    """Two DISJOINT undefined-value cases that must not collapse into one: the sub-stage never
+    completed (undefined) vs. the axis being switched off for the run (pre-5.5-F behavior)."""
+    rows = _recall_rows(True)
+    assert real_far_rate(rows, 0.1) is None
+    # Axis off / legacy caller: F' == f_recall, exactly as before this feature existed.
+    assert fitness(rows, 0.1) == pytest.approx(1.0)
+    # Axis expected but missing: undefined, NOT silently unpenalized.
+    assert fitness(rows, 0.1, require_real_far=True) is None
+
+
+def _degenerate_rows():
+    """The candidate-245 constant-score pathology: every score -- controls and injections alike
+    -- collapses to the same 0.01 fallback, and the derived tau lands on that same tied value."""
+    rows = [{"case": "control", "status": None, "top_score": 0.01}] * 4
+    for case in ("weak", "moderate"):
+        rows.append({"case": case, "status": "exact", "top_score": 0.01, "true_period_days": 5.0})
+    # It scores real noise at a value BELOW its own tau, so its measured far_real is a "perfect"
+    # 0.0 -- the point being that a low FAR is not on its own evidence of anything.
+    return rows + _rf_rows(n_alarm=0, n_quiet=4, below=0.0)
+
+
+def test_degenerate_candidate_gets_a_perfect_far_real_which_must_not_be_rewarded():
+    """far_real == 0.0 for the WORST detector in the archive, so far_penalty == 1.0 for it.
+
+    This is the whole reason the real-noise term is MULTIPLICATIVE rather than an additive bonus:
+    an additive "low FAR" reward would hand this candidate free score, re-rewarding the exact
+    pathology Phase 5.5 exists to eliminate. Under a product it can only ever be neutral."""
+    rows = _degenerate_rows()
+    assert real_far_rate(rows, 0.1) == pytest.approx(0.0)
+    assert far_penalty(0.0, 0.1) == pytest.approx(1.0)
+    # F' is exactly f_recall here -- the penalty neither helps nor hurts.
+    assert fitness(rows, 0.1) == pytest.approx(recall_fitness(rows, 0.1))
+
+
+def test_degenerate_candidate_collapses_to_zero_under_the_strict_bound(monkeypatch):
+    """DEPENDENCY PIN for Phase 5.5-A2 (PR #99, unmerged at the time of writing).
+
+    Zeroing the degenerate candidate is 5.5-A2's job, not 5.5-F's, and it hinges entirely on the
+    comparator: with the CURRENT non-strict `>=`, its injections sit exactly ON tau and count as
+    recoveries, so f_recall reads a perfect 1.0 (this is precisely the bug that promoted
+    candidate 245). With A2's strict `>`, the tied mass stops counting and f_recall falls to 0,
+    making F' = 0 absorbing.
+
+    5.5-F routes both `_row_recovered` and `real_far_rate` through the single `_clears_tau`
+    helper, so flipping that one function is enough to simulate A2 -- which is exactly the
+    property that makes the rebase a one-line change. If this test starts failing because
+    `fitness` already returns 0.0 on the first assertion, A2 has merged and this test should be
+    simplified to assert that unconditionally."""
+    import meridia.evolution.fitness as fitness_module
+
+    rows = _degenerate_rows()
+    # Today (non-strict `>=`): the tied mass counts, so the degenerate detector looks perfect.
+    assert recall_fitness(rows, 0.1) == pytest.approx(1.0)
+
+    monkeypatch.setattr(fitness_module, "_clears_tau", lambda score, tau: score > tau)
+    assert recall_fitness(rows, 0.1) == pytest.approx(0.0)
+    assert fitness(rows, 0.1) == pytest.approx(0.0)
+    # And the product keeps it at zero even though its far_penalty is a full 1.0.
+    assert far_penalty(real_far_rate(rows, 0.1), 0.1) == pytest.approx(1.0)
+
+
+def test_fitness_scales_recall_by_the_penalty():
+    rows = _recall_rows(True) + _rf_rows(n_alarm=1, n_quiet=3)  # far_real = 0.25
+    assert real_far_rate(rows, 0.1) == pytest.approx(0.25)
+    assert fitness(rows, 0.1) == pytest.approx(1.0 * far_penalty(0.25, 0.1))
+    assert fitness(rows, 0.1) == pytest.approx(0.625)
+
+
+def test_real_far_rows_do_not_contribute_to_tau_or_recall():
+    """real_far rows must be invisible to the threshold (control-only) and to the recall table
+    (DISPLAY_CASES only) -- they may ONLY act through far_penalty."""
+    base = _recall_rows(True)
+    with_rf = base + _rf_rows(n_alarm=4, n_quiet=0, tau_clearing=1e6)
+    assert matched_fpr_threshold(with_rf, 0.1) == matched_fpr_threshold(base, 0.1)
+    assert recall_fitness(with_rf, 0.1) == recall_fitness(base, 0.1)
+    assert "real_far" not in (thresholded_recall_by_case(with_rf, 0.1) or {})
+
+
+def test_score_rows_carries_the_three_factors():
+    rows = _recall_rows(True) + _rf_rows(n_alarm=1, n_quiet=3)
+    scored = score_rows(rows, 0.1, universe=[])
+    assert scored.f_recall == pytest.approx(1.0)
+    assert scored.far_real == pytest.approx(0.25)
+    assert scored.far_penalty == pytest.approx(0.625)
+    assert scored.fitness == pytest.approx(scored.f_recall * scored.far_penalty)
+    # And they are None (not 0.0) when the axis produced nothing -- a "found nothing" zero and an
+    # "unmeasured" None must stay distinguishable in the archive.
+    plain = score_rows(_recall_rows(True), 0.1, universe=[])
+    assert plain.far_real is None and plain.far_penalty is None

@@ -66,3 +66,22 @@ def control_realization_seeds(base_seed: int, n_realizations: int) -> tuple[int,
     rows); realizations 1..n-1 are scrambled. The 500_000 stride keeps these disjoint from the
     stage3 injection seeds (seed + 1000*i)."""
     return tuple(base_seed + 500_000 * i for i in range(max(1, n_realizations)))
+
+
+def real_far_realization_seeds(base_seed: int) -> tuple[int, int]:
+    """Phase 5.5-F's two real-noise false-alarm realization seeds: index 0 -> `"inverted"`,
+    index 1 -> `"inverted_scrambled"`.
+
+    Why two DISTINCT seeds rather than one seed for both realizations. The funnel's resume
+    dedup key (`_run_stage`'s `completed_rows`) and the store's unique index on
+    `evaluation_events` are both `(tic_id, case_label, seed)`. Both realizations live under the
+    single case label `"real_far"`, so sharing a seed would make them collide on that key: a
+    `--resume` would treat one realization's stored row as satisfying both, permanently halving
+    the axis to 20 rows and silently biasing `far_real` toward whichever transform happened to be
+    persisted first. Distinct seeds make the two rows distinguishable at every layer.
+
+    The 900_000 stride is registered in evaluation/reliability_transforms.py's seed-stride
+    registry alongside control's 500_000 and the reliability battery's 700_000 -- see that
+    comment block for the disjointness argument. Keep the registry, not just this docstring, in
+    sync if this ever changes."""
+    return (base_seed + 900_000, base_seed + 1_800_000)

@@ -93,9 +93,17 @@ def check_constant_score(
     stage1_rows: list[dict], cfg: PropertyCheckConfig
 ) -> PropertyViolation | None:
     """Violation iff there are `>= cfg.constant_score_min_items` non-None `top_score` values among
-    INJECTED (non-control) stage1 rows, and their spread is `<= cfg.constant_score_rel_spread *
-    max(1, |median|)`. A row counts as injected when `injected_rp_rs is not None` (mirrors
-    `BenchmarkCase.rp_rs is None` meaning "control" everywhere else in this codebase).
+    INJECTED stage1 rows, and their spread is `<= cfg.constant_score_rel_spread *
+    max(1, |median|)`. A row counts as injected when `injected_rp_rs is not None`.
+
+    That row-field test is safe HERE and is deliberately left as-is, but the reasoning it used to
+    give was wrong and would mislead anyone copying it: it claimed to mirror "`rp_rs is None`
+    means control everywhere in this codebase", which stopped being true when Phase 5.5-F added
+    the `real_far` case (also `rp_rs=None`, also `injected_rp_rs=None`, but NOT a control -- see
+    evaluation/benchmark.py::CaseKind). This function is unaffected only because it runs on
+    STAGE1 rows and real_far is a stage3-only sub-pass, so no real_far row can ever reach it. If
+    that ever changes, this must dispatch on the case kind, not on a null field. Do not
+    generalize this pattern to any function that sees stage3 rows.
 
     All-None scores (fewer than `min_items` non-None values, including zero) are NOT a violation --
     that's a detector that never found anything, a legitimate (if bad) outcome, not evidence of
