@@ -15,6 +15,7 @@ Two properties carry most of the weight here:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import NonCallableMock
 
@@ -84,9 +85,13 @@ def test_fixed_mode_returns_config_scalars_verbatim_for_every_shipped_config(con
         == budgets.max_concurrent_evaluations_per_candidate
     )
     assert resolved.bootstrap_workers == budgets.max_concurrent_candidates
-    # Matches ensure_baseline_rows' own default, i.e. unchanged behavior for callers that don't
-    # pass --workers.
-    assert resolved.baseline_workers == 1
+    # NOT ensure_baseline_rows' own bare-function default of 1 -- that default exists for callers
+    # that don't care about parallelizing at all, not for a real evolve run. Before this module
+    # existed, `evolve --workers` itself defaulted to `os.cpu_count() or 4` (main.py), so a caller
+    # that passes no override here (run_evolve_job.sh now omits --workers when EVOLVE_WORKERS is
+    # unset) must land on that same value, or "fixed mode is a behavior no-op" is false for anyone
+    # who doesn't pin an explicit worker count -- which is exactly what happened live on Railway.
+    assert resolved.baseline_workers == (os.cpu_count() or 4)
 
 
 def test_fixed_mode_never_reads_the_cpu_budget():
@@ -120,12 +125,13 @@ def test_fixed_mode_honours_an_explicit_baseline_workers_override():
 @pytest.mark.parametrize("override", [0, -3, None])
 def test_zero_or_negative_baseline_override_is_treated_as_unset(override):
     """Nobody means "run the baseline pass with no workers" -- honoring a literal 0 would build a
-    zero-wide pool."""
+    zero-wide pool. Falls back to os.cpu_count() or 4, not a literal 1 -- see the shipped-config
+    test above for why."""
     resolved = resolve_concurrency(
         Budgets(), population=4, cpu=_cpu(32), baseline_workers_override=override
     )
 
-    assert resolved.baseline_workers == 1
+    assert resolved.baseline_workers == (os.cpu_count() or 4)
 
 
 # --- auto mode: the dangerous knob -----------------------------------------------------------

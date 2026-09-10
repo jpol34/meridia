@@ -44,12 +44,19 @@ EVOLVE_FRESH_START="${EVOLVE_FRESH_START:-0}"
 #
 # DEFAULTS TO EMPTY, i.e. the --workers flag is OMITTED entirely below. It used to hardcode 32,
 # which meant this script always overrode `evolve`'s own sizing -- the very thing that made the
-# auto-detection path unreachable. `evolve --workers` now defaults to None and derives the value
-# from the container's real CPU budget (cgroup quota / CPU affinity / MERIDIA_CPU_BUDGET, see
-# src/meridia/utils/cpu.py), which is strictly better informed than a number hardcoded here
-# against a plan that can be resized without anyone editing this file. Set it to pin an explicit
-# value; the startup "CPU inventory" log line prints os.cpu_count() alongside both the detected
-# budget and the resolved widths, so any mismatch is visible in the deploy log either way.
+# auto-detection path unreachable. `evolve --workers` now defaults to None, which reaches
+# evolution/concurrency.py::resolve_concurrency as `baseline_workers_override=None`.
+#
+# IMPORTANT: under the shipped `cpu_scaling.mode: fixed` (every shipped config, see
+# budgets.railway.yaml), that does NOT derive from the container's cgroup-aware CPU budget --
+# fixed mode never reads CpuBudget at all (see concurrency.py's own docstring/tests for why). It
+# falls back to `os.cpu_count() or 4` instead, which is the HOST's core count, not the plan's vCPU
+# limit -- the same distinction the "CPU inventory" log line below exists to make visible. The
+# cgroup-aware auto-detected value only applies once `cpu_scaling.mode: auto` is actually flipped
+# (gated on the RUN_MODE=benchmark sweep, see that config's own comment). Set EVOLVE_WORKERS to
+# pin an explicit value regardless of mode; the startup "CPU inventory" log line prints
+# os.cpu_count() alongside both the detected budget and the resolved widths, so any mismatch is
+# visible in the deploy log either way.
 EVOLVE_WORKERS="${EVOLVE_WORKERS:-}"
 EVOLVE_EXTRA_ARGS="${EVOLVE_EXTRA_ARGS:-}"
 STATE_REPO="${STATE_REPO:?STATE_REPO env var is required (owner/repo)}"
