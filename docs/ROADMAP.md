@@ -684,6 +684,83 @@ preventing recurrence).
   change to the promotion gate, not a small fix) — do not build directly from this roadmap entry
   alone.
 
+## Phase 6.0 — Few-transit validation methodology (NEXT — closing the gap to long-baseline-survey confidence, within what single-sector data allows)
+
+Added this session, prompted by the gap-recall-impact work (Phase A/B follow-ups, PR #110-#115):
+a real Railway run found ~70-74% of injected-transit test cases have their transit window
+overlapping a TESS quality-mask gap. External research confirmed this magnitude is expected, not a
+bug — a structural consequence of single-sector (~27-day) TESS baselines combined with this
+project's 0.5-15 day period range, where longer periods often yield only 1-2 OBSERVED transit
+epochs per star. A star-resampled significance test (avoiding the per-row pseudo-replication a
+naive per-item test would introduce — rows from the same star are correlated) found NO
+statistically significant recovery-rate difference between gap-affected and unaffected items at
+current dataset scale (46 stars, all six case-tier/detector CIs included zero) — the gap-overlap
+finding is real and worth understanding, but isn't currently distorting benchmark recall.
+
+That result surfaced a deeper, separate question: with only 1-2 observed transits per star, is
+there enough signal to reliably distinguish a transit from noise at all, the way Kepler's
+many-transit (often dozens, across a 4-year baseline) phase-folding can? Researched this session —
+key finding: **the field does not close this gap with better statistics on the same single-sector
+data.** No published work claims Kepler-equivalent confidence from single-sector TESS photometry
+alone. Real confirmed single/few-transit TESS planets (e.g. TOI-4465b, the GOT'EM survey series)
+follow a two-stage pattern: flag cheaply and honestly from photometry alone, then spend real
+follow-up resources (RV, targeted ground photometry) to actually confirm. The achievable ceiling
+from software/statistics alone is real completeness ~50-60% at N=1-2 (vs. Kepler's >85% at N≥3),
+driven by a genuine physical degeneracy (one transit constrains depth/duration but leaves
+period/eccentricity underdetermined), not just weaker statistics.
+
+**What's actually worth building now** — closes the gap between "detector says something" and "a
+correctly-scoped, honestly-calibrated candidate flag," entirely from data already in hand:
+
+- **6.0.1** Adopt an FPP/NFPP-style validation statistic (`TRICERATOPS`-style, Giacalone & Dressing
+  2020: FPP<0.5%, NFPP<0.1%) as the real, field-accepted "credible candidate" bar — works without a
+  well-constrained period, unlike `vespa` (Morton), which needs phase-folded consistency and
+  doesn't apply cleanly to a genuine N=1 monotransit.
+- **6.0.2** Add shape-based period/eccentricity posterior estimation for N=1-2 candidates
+  (`MonoTools`-style, Osborn et al. 2016/2022: duration + depth + stellar-density prior → implied
+  orbital velocity via Kepler's third law → period posterior, agnostic to folding). Prerequisite
+  for 6.0.5 below — can't schedule a follow-up observation without a period estimate.
+- **6.0.3** Add per-transit, N-agnostic false-positive checks using data already available: pixel-
+  level centroid/difference-imaging offset checks (per-transit, doesn't require folding — same
+  technique LEO-Vetter, arXiv:2509.10619, uses), and a stellar-rotation/spot-crossing consistency
+  check (characterize the star's own out-of-transit variability/rotation period, test whether a
+  single dip's timing/shape is consistent with a spot-crossing rather than a transit — established
+  practice per K2-25/TOI-3884b spot-crossing literature).
+- **6.0.4** Explicitly calibrate and REPORT against the real ~50-60% completeness ceiling at N=1-2,
+  not an implied Kepler-parity number — a scoping/documentation fix as much as a code one. Anywhere
+  this project surfaces a confidence/completeness figure for a few-transit candidate should say
+  what regime it's in.
+
+Sequencing: 6.0.1-6.0.4 are software-only, use existing single-sector data, and don't require any
+new infrastructure or telescope time — do these regardless of whether Phase 6.0's addendum below is
+ever pursued. They're the concrete next step out of this session's gap-recall-impact investigation,
+not speculative.
+
+### Addendum — confirmation-grade follow-up (deferred, requires new data/infrastructure/time, not scoped)
+
+Recorded for future reference, NOT authorized or scoped as work yet. These are the field's actual
+path to closing the remaining gap (genuine confirmation-grade confidence, not just a well-calibrated
+candidate flag) — but per the research above, that gap is closed with new observations, not new
+code, and represents a real infrastructure/time/cost investment decision separate from anything
+Phase 6.0 above requires:
+
+- **6.0.5** Register with TFOP SG1 (TESS Follow-up Observing Program) and use the TESS Transit
+  Finder to schedule ground-based photometric recapture of a predicted transit for the strongest
+  candidates, once 6.0.2 provides a period posterior to schedule against. Established, real
+  community infrastructure (e.g. TOI-4465b's 13-site campaign, GOT'EM Survey VI, arXiv:2506.20019) —
+  but a predicted-transit window can be many hours wide, and this costs real coordination per
+  candidate.
+- **6.0.6** Radial-velocity follow-up as the primary independent confirmation route when
+  photometric recapture isn't practical (long periods, faint targets) — genuinely expensive
+  (telescope time, likely a collaboration), the GOT'EM survey's whole reason for existing. Reserve
+  for a small number of top candidates only, never a pipeline-wide strategy.
+- **6.0.7** Passively track which candidate host stars fall in TESS sectors scheduled for future
+  re-observation (TESS revisits the same ecliptic hemisphere roughly every ~2-3 years in extended
+  missions) — free, but slow (1-3+ year wait) and not directed by this project's own priorities, so
+  not something to actively wait on for a near-term discovery claim.
+
+---
+
 ## Phase 6 — Beyond evolution: actually searching for a real exoplanet (the point of all of this)
 
 Not previously part of any plan — added because of the reframed goal.
@@ -694,7 +771,8 @@ Not previously part of any plan — added because of the reframed goal.
 - **6.2** Build a vetting workflow for anything it flags: apply the same per-event vetoes from Phase 1.5
   as a real triage step, check against known-EB/known-variable catalogs, and apply standard
   false-positive checks (centroid/pixel-level check if/when that data becomes available, secondary-
-  eclipse search) before treating any flagged candidate as a real discovery lead.
+  eclipse search) before treating any flagged candidate as a real discovery lead. Phase 6.0 above
+  supplies the concrete methodology for the N=1-2 case this bullet previously left unspecified.
 - **6.3** This phase's infrastructure (a real-target corpus, a vetting pipeline, candidate tracking) is
   new work, not a byproduct of the evolutionary loop — budget it as its own effort once Phase 5 is
   cleared, not as something that falls out automatically from a good F(q).
