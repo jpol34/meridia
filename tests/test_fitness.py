@@ -17,6 +17,8 @@ import pytest
 
 from meridia.evaluation.baseline_benchmark import recall_by_case
 from meridia.evolution.fitness import (
+    CONTROL_CASE,
+    DISPLAY_CASES,
     ConcreteMiss,
     behavioral_signature,
     classify_miss,
@@ -670,3 +672,118 @@ def test_concrete_miss_period_ratio_visible_for_wrong_period():
     assert len(misses) == 1
     assert isinstance(misses[0], ConcreteMiss)
     assert misses[0].period_ratio == pytest.approx(1.5)
+
+
+# --- Landmine fix: negation -> explicit positive-case allowlist --------------------------------
+#
+# `partial_auc` selected ROC positives as `case != CONTROL_CASE`, and `concrete_misses` skipped
+# only `CONTROL_CASE`. Both now use the `DISPLAY_CASES` allowlist their own docstrings already
+# claimed. Both formulations agree on every row set that exists today (control/weak/moderate/easy
+# are the only cases ever produced), so this lands as a verified NO-OP ahead of any behavior
+# change -- but a negation would silently mis-handle any future non-injected case, scoring a
+# false alarm as a true detection in the promotion gate's own metric.
+
+
+def _legacy_partial_auc_positive_rows(rows):
+    """The pre-fix positive selection, verbatim: everything that is not the control case."""
+    return [row for row in rows if row.get("case") != CONTROL_CASE]
+
+
+def _new_partial_auc_positive_rows(rows):
+    return [row for row in rows if row.get("case") in DISPLAY_CASES]
+
+
+def _today_row_sets():
+    """Row sets spanning every case combination the live pipeline can currently produce --
+    stage3's full weak/moderate/easy/control battery and the partial sets earlier stages emit."""
+    control = [{"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": 1.0}]
+    control2 = [{"tic_id": "C2", "seed": 2, "case": "control", "status": None, "top_score": None}]
+    weak = [
+        {
+            "tic_id": "T1",
+            "seed": 1,
+            "case": "weak",
+            "status": "exact",
+            "top_score": 8.0,
+            "injected_rp_rs": 0.025,
+            "true_period_days": 5.0,
+        }
+    ]
+    moderate = [
+        {
+            "tic_id": "T1",
+            "seed": 1,
+            "case": "moderate",
+            "status": "not_recovered",
+            "top_score": 2.0,
+            "injected_rp_rs": 0.06,
+            "true_period_days": 5.0,
+        }
+    ]
+    easy = [
+        {
+            "tic_id": "T2",
+            "seed": 1,
+            "case": "easy",
+            "status": "harmonic",
+            "top_score": 20.0,
+            "injected_rp_rs": 0.12,
+            "true_period_days": 5.0,
+        }
+    ]
+    return [
+        control + control2 + weak + moderate + easy,
+        control + weak + moderate,
+        control + easy,
+        control * 3 + weak * 2 + easy,
+        control + weak,
+    ]
+
+
+@pytest.mark.parametrize("q", [0.1, 0.25, 0.5])
+def test_partial_auc_positive_allowlist_is_a_no_op_on_current_cases(q):
+    for rows in _today_row_sets():
+        # The selection itself is identical, element for element and in the same order...
+        assert _legacy_partial_auc_positive_rows(rows) == _new_partial_auc_positive_rows(rows)
+        # ...so the metric it feeds is bit-identical too (not merely approx-equal).
+        assert repr(partial_auc(rows, q)) == repr(partial_auc(list(rows), q))
+
+
+def test_concrete_misses_allowlist_is_a_no_op_on_current_cases():
+    for rows in _today_row_sets():
+        legacy = [row for row in rows if row.get("case") != CONTROL_CASE]
+        new = [row for row in rows if row.get("case") in DISPLAY_CASES]
+        assert legacy == new
+        assert concrete_misses(rows, q=0.5, limit=8) == concrete_misses(list(rows), q=0.5, limit=8)
+
+
+def test_partial_auc_allowlist_excludes_a_future_non_injected_case():
+    """The fix has teeth: a non-injected row scoring highly is a FALSE ALARM. Under the old
+    negation it would have been enrolled as a ROC positive and *raised* pAUC."""
+    base = [{"case": "control", "top_score": 1.0}] * 4 + [
+        {"case": "weak", "status": "exact", "top_score": 10.0}
+    ] * 4
+    other = [{"case": "real_far", "status": None, "top_score": 99.0}] * 4
+    assert partial_auc(base, 0.5) == 1.0
+    assert partial_auc(base + other, 0.5) == partial_auc(base, 0.5)
+    assert len(_legacy_partial_auc_positive_rows(base + other)) == 8
+    assert len(_new_partial_auc_positive_rows(base + other)) == 4
+
+
+def test_concrete_misses_excludes_a_future_non_injected_case():
+    """Such a row has no ground truth to miss -- showing it to the LLM as a concrete failure to
+    fix would teach exactly the wrong lesson."""
+    rows = [
+        {"tic_id": "C1", "seed": 1, "case": "control", "status": None, "top_score": 1.0},
+        {
+            "tic_id": "R1",
+            "seed": 942,
+            "case": "real_far",
+            "status": None,
+            "top_score": None,
+            "true_period_days": None,
+            "injected_rp_rs": None,
+            "crashed": True,
+        },
+    ]
+    assert concrete_misses(rows, q=0.5, limit=8) == []

@@ -135,15 +135,23 @@ def partial_auc(stage3_raw_rows: list[dict], q: float) -> float | None:
     if not negatives:
         return None
 
-    non_control_rows = [row for row in stage3_raw_rows if row.get("case") != CONTROL_CASE]
-    if not non_control_rows:
+    # Positives are selected by an explicit ALLOWLIST (`DISPLAY_CASES` = weak/moderate/easy --
+    # exactly what this docstring above already claims), not by "anything that is not the control
+    # case". The old `!= CONTROL_CASE` formulation was correct only because the injected cases
+    # were the sole non-control rows that existed; the moment any other non-injected case appears
+    # in the same row set, a negation would silently enrol those rows as ROC positives -- i.e.
+    # score a false alarm as a true detection and corrupt pAUC (the promotion gate's own metric)
+    # without failing anything. This is a strict no-op on every row set that exists today; see
+    # `tests/test_fitness.py::test_partial_auc_positive_allowlist_is_a_no_op_on_current_cases`.
+    positive_rows = [row for row in stage3_raw_rows if row.get("case") in DISPLAY_CASES]
+    if not positive_rows:
         return None
 
     positives = [
         float(row["top_score"])
         if row.get("status") in _RECOVERED_STATUSES and row.get("top_score") is not None
         else -math.inf
-        for row in non_control_rows
+        for row in positive_rows
     ]
 
     neg = np.asarray(negatives, dtype=float)
@@ -490,7 +498,8 @@ _MISS_KIND_ORDER: tuple[MissKind, ...] = (
 
 def concrete_misses(rows: list[dict] | None, q: float, limit: int = 8) -> list[ConcreteMiss]:
     """Up to `limit` concrete per-example misses from `rows` (a candidate's `stage3_raw_rows`),
-    for prompt display. Pure, deterministic, no RNG. Non-control rows only. `tau` is derived via
+    for prompt display. Pure, deterministic, no RNG. `DISPLAY_CASES` rows only (weak/moderate/
+    easy -- an allowlist, so no future non-injected case can leak in). `tau` is derived via
     `matched_fpr_threshold(rows, q)`; returns `[]` when `rows` is empty/None, when `limit <= 0`
     (the "0 = off" convention shared with `PromptingConfig.concrete_misses_limit`), or when `tau`
     is undefined (no control rows at all).
@@ -510,7 +519,11 @@ def concrete_misses(rows: list[dict] | None, q: float, limit: int = 8) -> list[C
 
     misses_by_kind: dict[MissKind, list[ConcreteMiss]] = {k: [] for k in _MISS_KIND_ORDER}
     for row in rows:
-        if row.get("case") == CONTROL_CASE:
+        # Allowlist, not "skip the control case" -- same reasoning as `partial_auc`'s positive
+        # selection above. A future non-injected case has no ground-truth period and no injected
+        # depth, so classifying it as a "miss" and showing it to the LLM as a concrete example to
+        # fix would be actively misleading. No-op on today's row sets.
+        if row.get("case") not in DISPLAY_CASES:
             continue
         kind = classify_miss(row, tau)
         if kind is None:
