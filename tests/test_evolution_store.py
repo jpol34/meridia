@@ -551,6 +551,110 @@ def test_tls_correlation_check_scoped_by_scope_key(store):
     assert len(store.get_tls_correlation_history("scope-a")) == 1
 
 
+def _insert_quality_gap_check(store, **overrides):
+    kwargs = dict(
+        tic_id="123456",
+        resolved_sector=7,
+        seed=42,
+        case_label="weak",
+        bitmask=65535,
+        n_cadences_total=1000,
+        n_cadences_excluded=25,
+        n_gap_intervals=2,
+        total_gap_days=0.5,
+        n_transits_observed=2,
+        n_transits_overlapping_gap=1,
+        fraction_transits_affected=0.5,
+        overlap_threshold_transit_durations=2.0,
+        rp_rs=0.025,
+        duration_days=0.06,
+        preprocessing_version="1.0.0",
+        cache_dir="/tmp/cache",
+        local_path="/tmp/cache/mastDownload/foo.fits",
+    )
+    kwargs.update(overrides)
+    return store.insert_quality_gap_check(**kwargs)
+
+
+def test_insert_and_get_latest_quality_gap_check_round_trips(store):
+    check_id = _insert_quality_gap_check(store)
+    assert check_id > 0
+
+    latest = store.get_latest_quality_gap_check("123456", 7, 42, "weak")
+    assert latest is not None
+    assert latest["tic_id"] == "123456"
+    assert latest["resolved_sector"] == 7
+    assert latest["seed"] == 42
+    assert latest["case_label"] == "weak"
+    assert latest["bitmask"] == 65535
+    assert latest["n_cadences_total"] == 1000
+    assert latest["n_cadences_excluded"] == 25
+    assert latest["n_gap_intervals"] == 2
+    assert latest["total_gap_days"] == pytest.approx(0.5)
+    assert latest["n_transits_observed"] == 2
+    assert latest["n_transits_overlapping_gap"] == 1
+    assert latest["fraction_transits_affected"] == pytest.approx(0.5)
+    assert latest["overlap_threshold_transit_durations"] == pytest.approx(2.0)
+    assert latest["rp_rs"] == pytest.approx(0.025)
+    assert latest["duration_days"] == pytest.approx(0.06)
+    assert latest["preprocessing_version"] == "1.0.0"
+    assert latest["cache_dir"] == "/tmp/cache"
+    assert latest["local_path"] == "/tmp/cache/mastDownload/foo.fits"
+    assert latest["created_at"]
+
+
+def test_get_latest_quality_gap_check_miss_returns_none(store):
+    assert store.get_latest_quality_gap_check("999999", 1, 42, "weak") is None
+
+
+def test_get_latest_quality_gap_check_null_seed_and_case_label_key_is_distinct(store):
+    """A row with seed=None, case_label=None (the gap-interval-only row) must be keyed
+    separately from a row with those set -- SQLite's `IS ?` (not `= ?`) comparison is what makes
+    this work correctly for NULL."""
+    gap_only_id = _insert_quality_gap_check(store, seed=None, case_label=None)
+    injected_id = _insert_quality_gap_check(store, seed=42, case_label="weak")
+    assert gap_only_id != injected_id
+
+    gap_only = store.get_latest_quality_gap_check("123456", 7, None, None)
+    assert gap_only is not None
+    assert gap_only["id"] == gap_only_id
+
+    injected = store.get_latest_quality_gap_check("123456", 7, 42, "weak")
+    assert injected is not None
+    assert injected["id"] == injected_id
+
+
+def test_get_latest_quality_gap_check_returns_most_recent_row(store):
+    _insert_quality_gap_check(store, fraction_transits_affected=0.1)
+    _insert_quality_gap_check(store, fraction_transits_affected=0.9)
+
+    latest = store.get_latest_quality_gap_check("123456", 7, 42, "weak")
+    assert latest["fraction_transits_affected"] == pytest.approx(0.9)
+
+
+def test_iter_quality_gap_checks_no_dedup_guard_returns_all_rows_newest_first(store):
+    """No dedup guard, deliberately (same reasoning as insert_tls_correlation_check): every call
+    is a fresh, independent row, and history is read back newest-first."""
+    _insert_quality_gap_check(store, fraction_transits_affected=0.1)
+    _insert_quality_gap_check(store, fraction_transits_affected=0.2)
+    _insert_quality_gap_check(store, fraction_transits_affected=0.3)
+
+    history = store.iter_quality_gap_checks()
+    assert [row["fraction_transits_affected"] for row in history] == pytest.approx([0.3, 0.2, 0.1])
+
+
+def test_iter_quality_gap_checks_filters_by_seed(store):
+    _insert_quality_gap_check(store, seed=42, fraction_transits_affected=0.1)
+    _insert_quality_gap_check(store, seed=7, fraction_transits_affected=0.9)
+
+    seed42_only = store.iter_quality_gap_checks(seed=42)
+    assert len(seed42_only) == 1
+    assert seed42_only[0]["fraction_transits_affected"] == pytest.approx(0.1)
+
+    all_rows = store.iter_quality_gap_checks()
+    assert len(all_rows) == 2
+
+
 def test_get_resumable_champion_returns_none_when_never_promoted(store):
     store.insert_run(
         "run1",
