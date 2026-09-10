@@ -5,10 +5,16 @@
 # next generation's prompt (evolution/failure_artifacts.py's existing mechanism).
 #
 # Landed fully functional but INERT by default (`enabled: false`) -- wiring this into
-# `meridia evolve`/the CLI is a deliberately deferred follow-up PR (see the PR that introduced this
-# file for why). Until that follow-up lands and flips `enabled: true` somewhere real, this file has
-# no effect on any live run.
-enabled: false
+# `meridia evolve`/the CLI was a deliberately deferred follow-up PR. That follow-up is
+# docs/ROADMAP.md Phase 5.5-A: before flipping this on, `scripts/replay_property_checks.py` was
+# used to offline-replay all three checks (constant-score, time-shift, determinism) against every
+# real archived candidate in the live evolve.db, specifically to measure the false-positive rate
+# of the two checks bundled in here alongside constant-score (time_shift/determinism) that had
+# never been exercised against real LLM-generated candidate code before -- see that PR's
+# description for the measured numbers. All three checks are now enabled for real; see
+# tests/test_property_checks.py::test_shipped_config_has_all_three_checks_enabled for the
+# regression guard against this silently drifting back to disabled.
+enabled: true
 
 constant_score_enabled: true
 # Stage1 (configs/funnel.yaml's stage1_n_dev_stars: 3) runs 3 dev stars x 3 injected pre-stage3

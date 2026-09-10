@@ -536,6 +536,54 @@ def test_stage2_promotion_rejects_below_threshold(monkeypatch, make_synthetic_li
     assert result.recall_score == pytest.approx(0.0)
 
 
+# --- 5.5-A: detector metadata threaded into row dicts -----------------------------------------
+
+
+def _fake_sandbox_with_fallback_metadata(source, time, flux, flux_err, timeout_seconds, **kwargs):
+    candidate = Candidate(
+        period_days=_FIXED_PERIOD,
+        epoch_btjd=0.0,
+        duration_days=0.1,
+        depth_ppm=100.0,
+        score=1.0,
+        rank=1,
+    )
+    result = DetectionResult(
+        detector_name="fake",
+        detector_version="0.1",
+        candidates=[candidate],
+        runtime_seconds=0.0,
+        metadata={"fallback": True, "reason": "grid_defaults"},
+    )
+    return SandboxResult(result, None, False, False, 0.01)
+
+
+def test_stage3_rows_carry_detector_metadata(monkeypatch, make_synthetic_light_curve):
+    """Regression test for docs/ROADMAP.md 5.5-A: `DetectionResult.metadata` was correctly
+    transported across the sandbox boundary but silently dropped when `_run_stage` built its row
+    dicts -- this asserts it now reaches `CandidateFunnelResult.stage3_raw_rows`."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", _fake_sandbox_with_fallback_metadata)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    result = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        FunnelConfig(stage1_n_dev_stars=2),
+        300.0,
+        champion_recall_score=0.5,
+    )
+
+    assert result.stage_reached == "stage3"
+    assert result.stage3_raw_rows
+    assert any(
+        row.get("metadata") == {"fallback": True, "reason": "grid_defaults"}
+        for row in result.stage3_raw_rows
+    )
+
+
 def test_candidate_runtime_budget_exceeded_stops_advancing(monkeypatch, make_synthetic_light_curve):
     _patch_data_layer(monkeypatch, make_synthetic_light_curve)
 
