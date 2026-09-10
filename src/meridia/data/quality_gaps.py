@@ -620,7 +620,7 @@ def format_quality_gap_sweep_summary(checks: list[StarQualityGapCheck]) -> str:
             and cr.fraction_transits_affected >= DEFAULT_AGGREGATE_FLAG_FRACTION
         )
         worst_case = sorted(
-            case_results, key=lambda t: (t[1].fraction_transits_affected or 0.0), reverse=True
+            case_results, key=lambda t: t[1].fraction_transits_affected or 0.0, reverse=True
         )[:5]
         lines.append(
             f"case={case_label}: n_stars_with_transit_overlap={n_with_overlap}, "
