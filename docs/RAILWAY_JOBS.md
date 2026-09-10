@@ -16,8 +16,8 @@ entrypoint actually does.
 | `build-star-cache` | Dispatches to `scripts/build_star_cache_asset.sh` — publishes the read-only MAST FITS cache asset. Zero LLM calls. |
 | `build-baseline-seed` | Dispatches to `scripts/build_baseline_seed_asset.sh` — publishes a read-only `baseline_cache` seed asset. Zero LLM calls. |
 | `tls-correlation-check` | Dispatches to `scripts/run_tls_correlation_job.sh` — Phase A diagnostic (PR #108): measures BLS-rank vs TLS-rank correlation on the validation split. Zero LLM calls. Unlike every other non-`evolve` mode, this one DOES write back to `STATE_RELEASE_TAG` (see that script's header for why). |
-| `quality-gap-check` | Dispatches to `scripts/run_quality_gap_check_job.sh` — diagnostic (PR #110): measures whether this pipeline's real cadence-exclusion behavior overlaps injected transit windows. Zero LLM calls. Also writes back to `STATE_RELEASE_TAG`, same reasoning as `tls-correlation-check`. |
-| `gap-recall-impact` | Dispatches to `scripts/run_gap_recall_impact_job.sh` — diagnostic (PR #112): measures how much recall would shift if gap-affected items were excluded/down-weighted from scoring. Zero LLM calls, zero fresh compute (reads already-cached rows only — expect seconds to low minutes). Also writes back to `STATE_RELEASE_TAG`. |
+| `quality-gap-check` | Dispatches to `scripts/run_quality_gap_check_job.sh` — diagnostic (PR #110): computes this pipeline's real cadence-exclusion behavior as seed-independent quality-gap intervals (per PR #110/#112's redesign — no longer computes transit-overlap, see `gap-recall-impact` below). Zero LLM calls. Also writes back to `STATE_RELEASE_TAG`, same reasoning as `tls-correlation-check`. |
+| `gap-recall-impact` | Dispatches to `scripts/run_gap_recall_impact_job.sh` — diagnostic (PR #112, redesigned in its PR #110 follow-up): measures how much recall would shift if gap-affected items were excluded/down-weighted from scoring. Zero LLM calls; DOES do fresh compute now (one FITS-read + one `clean_light_curve` pass per unique star in scope — expect ~2-16 minutes, not seconds). Also writes back to `STATE_RELEASE_TAG`. |
 
 **`RUN_MODE` is one variable on one service — a `replay` job and a population `evolve` run can
 never both be armed at the same time.**
@@ -287,47 +287,58 @@ baseline pass does (`ensure_baseline_rows`). The printed Kendall's tau (also per
 Phase B (periodic re-anchoring during search) gets scoped at all — see the plan referenced in
 PR #108's description.
 
-## Measuring quality-gap/transit overlap: `RUN_MODE=quality-gap-check`
+## Measuring quality-gap intervals: `RUN_MODE=quality-gap-check`
 
-PR #110: measures whether this pipeline's real cadence-exclusion behavior (`quality_raw != 0`,
-stricter than lightkurve's advertised "default" bitmask — see `src/meridia/data/quality_gaps.py`'s
-module docstring) drops cadences overlapping an injected transit's window, for every `ok` star in
-`DATASET_MANIFEST`, per `DEFAULT_CASES` difficulty tier. Zero LLM calls. Diagnostic only — no
-gate, no change to any detector/candidate/search-time behavior.
+PR #110 (redesigned by its PR #112 follow-up, 2026-09): computes whether this pipeline's real
+cadence-exclusion behavior (`quality_raw != 0`, stricter than lightkurve's advertised "default"
+bitmask — see `src/meridia/data/quality_gaps.py`'s module docstring) drops cadences at all, for
+every `ok` star in `DATASET_MANIFEST` — seed-independent quality-gap INTERVALS only. As of the
+redesign, this mode no longer computes transit-overlap against an injected transit's window; that
+moved to `gap-recall-impact` (below), which computes it fresh per row from each row's own real
+seed instead of one hardcoded sweep seed here. Zero LLM calls. Diagnostic only — no gate, no
+change to any detector/candidate/search-time behavior.
 
-Required: `DATASET_MANIFEST`, `STATE_REPO` (same as `evolve`). Optional: `QUALITY_GAP_SEED`
-(default 42, must match the scope you want to check — the same seed `sample_base_params` uses),
-`QUALITY_GAP_OVERLAP_THRESHOLD` (transit-window half-width in transit durations used to test
-overlap with a gap; default is `quality_gaps.py`'s own `DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS`,
-currently 2.0, mirroring LEO-Vetter's arXiv:2509.10619 Data Gap Test convention).
+Required: `DATASET_MANIFEST`, `STATE_REPO` (same as `evolve`). No `--seed`/`--overlap-threshold`
+options anymore (both were removed along with the transit-overlap computation they configured).
 
 Unlike `benchmark`, this mode DOES write back to `STATE_RELEASE_TAG` — the computed
 `quality_gap_checks` rows persist in `evolve.db` for `analyze-run` to surface (informational only,
 never a gate — see `run_health.py`'s `_quality_gap_summary`) and for future sweeps to build on.
-The printed aggregate summary (mean/median/max fraction of cadences excluded, per-case-tier
-transit-overlap counts, worst-offender TIC IDs) is the actual point of running this — see PR #110's
-description for the decision criteria on whether this warrants becoming an active gate later.
+The printed aggregate summary (mean/median/max fraction of cadences excluded, worst-offender TIC
+IDs) is the actual point of running this.
 
 ## Measuring gap-exclusion recall impact: `RUN_MODE=gap-recall-impact`
 
-PR #112: measures how much BLS/TLS-reference recall would shift if injected-transit items whose
+PR #112, redesigned in its own follow-up (2026-09, fixing a real bug a real Railway run
+confirmed): measures how much BLS/TLS-reference recall would shift if injected-transit items whose
 ground-truth transit window overlaps a quality-mask gap (PR #110) were excluded or down-weighted
 from scoring — the go/no-go input for whether a real scoring-path fix is worth building. Zero LLM
-calls, and unlike its two siblings, **zero fresh compute expected**: it only reads
-`baseline_cache`/`reference_cache`/`quality_gap_checks` rows already computed by earlier
-`tls-correlation-check`/`quality-gap-check` runs sharing the same `(manifest, seed,
-funnel-config)` scope — no star-cache prewarm even runs. Expect seconds to low minutes, not hours.
+calls. **NOT zero fresh compute anymore** (the original design's claim, since retired — see the
+module docstring in `evolution/gap_recall_impact.py` for the root cause): it now reads
+`baseline_cache`/`reference_cache` rows already computed by earlier `tls-correlation-check` runs,
+then computes transit-gap overlap FRESH for every row, using that row's own real per-item seed and
+real `injected_rp_rs` (one FITS-read + one `clean_light_curve` pass per UNIQUE star in scope, not
+per row). Realistically ~2-16 minutes for 46-119 stars at a conservative few-seconds-per-star
+estimate — still well within an interactive/CI-friendly budget, just not "instant." Needs a warm
+star cache (see the prewarm step in `run_gap_recall_impact_job.sh`), same as its siblings.
 
 Required: `DATASET_MANIFEST`, `STATE_REPO` (same as `evolve`). Optional: `GAP_RECALL_SEED`
-(default 42, must match the scope already cached), `GAP_RECALL_DETECTORS` (space-separated,
-default `"baseline tls"` — runs the diagnostic once per detector), `GAP_RECALL_MIN_FRACTION`
-(default `quality_gaps.py`'s `DEFAULT_AGGREGATE_FLAG_FRACTION`, 0.5), `GAP_RECALL_Q` (default 0.10,
+(default 42 — this is the cached baseline/reference SCOPE seed, matching `ensure_baseline_rows`'s
+own cache key, NOT a filter on individual items; every row's own real per-item seed is read from
+the row and used automatically), `GAP_RECALL_DETECTORS` (space-separated, default `"baseline
+tls"` — runs the diagnostic once per detector), `GAP_RECALL_MIN_FRACTION` (default
+`quality_gaps.py`'s `DEFAULT_AGGREGATE_FLAG_FRACTION`, 0.5), `GAP_RECALL_Q` (default 0.10,
 matched-FPR quantile).
 
-**If `tls-correlation-check` and/or `quality-gap-check` have not already been run for the exact
-same `(manifest, seed, funnel-config)` scope, this job fails fast with a clear message rather than
-computing anything expensive** — run those first. Also writes back to `STATE_RELEASE_TAG`,
-persisting the new `gap_recall_impact_checks` rows for future reference.
+**If `tls-correlation-check` has not already been run for the exact same `(manifest, seed,
+funnel-config)` scope, this job fails fast with a clear message rather than computing anything
+expensive** — run that first. Also writes back to `STATE_RELEASE_TAG`, persisting the new
+`gap_recall_impact_checks` rows for future reference.
+
+**Any `gap_recall_impact_checks`/`quality_gap_checks` rows from before this redesign are stale**
+— they came from a join against a single hardcoded injection seed that only ever matched ~12.5%
+of real scored rows. Do not trust them; a real re-run after this redesign merges is required for a
+trustworthy verdict.
 
 ## Deploy triggering: no automatic redeploy on push
 

@@ -745,71 +745,51 @@ def test_signature_distinctness_never_exceeds_source_distinctness_for_same_popul
     assert signature_score <= source_score
 
 
-# --- _quality_gap_summary: /code-review medium finding #5 on PR #110 ----------------------------
+# --- _quality_gap_summary: gap-interval-only redesign (PR #110/#112 follow-up) ------------------
 
 
-def test_quality_gap_summary_filters_by_default_overlap_threshold_and_seed(store):
-    """[Finding 5, MEDIUM] Regression: the aggregate over-threshold count used to be a bare
-    DB-wide COUNT, mixing rows from any `--overlap-threshold`/`--seed` sweep indistinguishably. An
-    exploratory sweep run with a wider overlap threshold (or a different injection seed) must NOT
-    be counted toward `n_stars_over_threshold` -- only rows matching the default threshold AND the
-    default seed should."""
-    from meridia.data.quality_gaps import (
-        DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
-        DEFAULT_SWEEP_SEED,
-    )
+def test_quality_gap_summary_reports_gap_interval_stats_only(store):
+    """After the PR #110/#112 redesign, `quality_gap_checks` only ever carries gap-INTERVAL-only
+    rows (case_label/seed NULL) -- `_quality_gap_summary` must report `n_stars_with_any_gap`/
+    `mean_fraction_cadences_excluded` computed from those rows, restricted to `case_label IS
+    NULL` so any stale pre-redesign per-case row does not silently pollute the count."""
     from meridia.evolution.run_health import _quality_gap_summary
 
     common = dict(
         bitmask=65535,
-        n_cadences_total=100,
-        n_cadences_excluded=10,
         n_gap_intervals=1,
         total_gap_days=1.0,
-        preprocessing_version="1.0.0",
+        preprocessing_version=None,
         cache_dir="c",
         local_path="p",
-        n_transits_observed=2,
-        n_transits_overlapping_gap=2,
-        fraction_transits_affected=1.0,
-        rp_rs=0.025,
-        duration_days=0.1,
+        seed=None,
+        case_label=None,
+        n_transits_observed=None,
+        n_transits_overlapping_gap=None,
+        fraction_transits_affected=None,
+        overlap_threshold_transit_durations=None,
+        rp_rs=None,
+        duration_days=None,
     )
-    # Default threshold, default seed, over the aggregate cutoff -- must count.
+    # TIC1: 20% of cadences excluded.
     store.insert_quality_gap_check(
-        tic_id="TIC1",
-        resolved_sector=1,
-        seed=DEFAULT_SWEEP_SEED,
-        case_label="weak",
-        overlap_threshold_transit_durations=DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
-        **common,
+        tic_id="TIC1", resolved_sector=1, n_cadences_total=100, n_cadences_excluded=20, **common
     )
-    # Exploratory sweep: non-default overlap threshold, also over the cutoff -- must NOT count.
+    # TIC2: no cadences excluded at all -- must NOT count toward n_stars_with_any_gap or pull the
+    # mean down (mean_fraction_cadences_excluded is over stars WITH a gap, not every checked star).
     store.insert_quality_gap_check(
-        tic_id="TIC2",
-        resolved_sector=1,
-        seed=DEFAULT_SWEEP_SEED,
-        case_label="weak",
-        overlap_threshold_transit_durations=10.0,
-        **common,
+        tic_id="TIC2", resolved_sector=1, n_cadences_total=100, n_cadences_excluded=0, **common
     )
-    # Different seed, also over the cutoff -- must NOT count either.
+    # TIC3 (stale, pre-redesign row with a non-NULL case_label): must be excluded from this
+    # summary entirely -- the old per-seed computation's numbers are not trustworthy anymore.
+    stale = dict(common)
+    stale.update(seed=42, case_label="weak", fraction_transits_affected=1.0)
     store.insert_quality_gap_check(
-        tic_id="TIC3",
-        resolved_sector=1,
-        seed=999,
-        case_label="weak",
-        overlap_threshold_transit_durations=DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
-        **common,
+        tic_id="TIC3", resolved_sector=1, n_cadences_total=100, n_cadences_excluded=80, **stale
     )
 
     summary = _quality_gap_summary(store._conn)
     assert summary is not None
     assert summary["n_stars"] == 3  # unfiltered "has this diagnostic ever run" count
-    # FIXED: only TIC1 (default threshold + default seed) counts. The OLD unfiltered query would
-    # have returned 3 here, mixing in the exploratory-threshold and different-seed rows.
-    assert summary["n_stars_over_threshold"] == 1
-    assert (
-        summary["over_threshold_overlap_threshold"] == DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS
-    )
-    assert summary["over_threshold_seed"] == DEFAULT_SWEEP_SEED
+    assert summary["n_stars_with_any_gap"] == 1  # only TIC1's gap-interval-only row
+    assert summary["mean_fraction_cadences_excluded"] == pytest.approx(0.2)

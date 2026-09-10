@@ -4,12 +4,14 @@
 # INSIDE the real Railway container, against the real dataset and cache assets, and persists the
 # result to the SAME evolve.db every real evolve run reads.
 #
-# Why this mode exists at all. PR #110's diagnostic (src/meridia/data/quality_gaps.py) measures
-# whether this pipeline's REAL cadence-exclusion behavior (quality_raw != 0 -- stricter than
-# lightkurve's advertised "default" bitmask, see that module's docstring) drops cadences that
-# overlap an injected transit's window, for stars in this project's few-transit regime. Before
-# this script existed, `meridia quality-gap-check` (and scripts/quality_gap_check.py) had no
-# RUN_MODE dispatch and no documented Railway invocation path -- same gap PR #109 closed for
+# Why this mode exists at all. PR #110's diagnostic (src/meridia/data/quality_gaps.py) computes,
+# per star, whether this pipeline's REAL cadence-exclusion behavior (quality_raw != 0 -- stricter
+# than lightkurve's advertised "default" bitmask, see that module's docstring) drops cadences at
+# all -- seed-independent quality-gap INTERVALS only (as of the PR #110/#112 redesign; transit-
+# overlap against an injected transit's window is computed separately, fresh per row, by
+# `gap-recall-impact` -- see RUN_MODE=gap-recall-impact and quality_gaps.py's module docstring).
+# Before this script existed, `meridia quality-gap-check` (and scripts/quality_gap_check.py) had
+# no RUN_MODE dispatch and no documented Railway invocation path -- same gap PR #109 closed for
 # tls-correlation-check, closed here for this diagnostic.
 #
 # Safety properties:
@@ -32,8 +34,6 @@ DATASET_MANIFEST="${DATASET_MANIFEST:?DATASET_MANIFEST env var is required (path
 STATE_REPO="${STATE_REPO:?STATE_REPO env var is required (owner/repo)}"
 STATE_RELEASE_TAG="${STATE_RELEASE_TAG:-evolve-state}"
 STATE_ASSET="${STATE_ASSET:-evolve-state.tar.gz}"
-QUALITY_GAP_SEED="${QUALITY_GAP_SEED:-42}"
-QUALITY_GAP_OVERLAP_THRESHOLD="${QUALITY_GAP_OVERLAP_THRESHOLD:-}"
 # Read-only slots, same defaults and never-uploaded property as in run_evolve_job.sh.
 STAR_CACHE_RELEASE_TAG="${STAR_CACHE_RELEASE_TAG:-star-cache}"
 STAR_CACHE_ASSET="${STAR_CACHE_ASSET:-}"
@@ -41,7 +41,7 @@ STAR_CACHE_ASSET="${STAR_CACHE_ASSET:-}"
 # shellcheck source=scripts/lib_read_only_assets.sh
 . "$(dirname "$0")/lib_read_only_assets.sh"
 
-echo "[run_quality_gap_check_job] starting: manifest=${DATASET_MANIFEST} seed=${QUALITY_GAP_SEED} overlap_threshold=${QUALITY_GAP_OVERLAP_THRESHOLD:-default}"
+echo "[run_quality_gap_check_job] starting: manifest=${DATASET_MANIFEST} (gap-interval-only -- seed/overlap-threshold no longer apply here, see quality_gaps.py's module docstring)"
 
 # --- 1. Fail fast on missing auth (GH_TOKEN only -- zero LLM calls, so no ANTHROPIC_API_KEY) ----
 require_gh_auth "run_quality_gap_check_job" || exit 1
@@ -75,16 +75,9 @@ if [ "${PREWARM_EXIT_CODE}" -ne 0 ]; then
 fi
 
 # --- 4. Run the diagnostic itself ----------------------------------------------------------------
-THRESHOLD_FLAG=""
-if [ -n "${QUALITY_GAP_OVERLAP_THRESHOLD}" ]; then
-    THRESHOLD_FLAG="--overlap-threshold ${QUALITY_GAP_OVERLAP_THRESHOLD}"
-fi
-
 meridia quality-gap-check \
     --dataset-manifest "${CACHE_DIR}/${DATASET_MANIFEST}" \
-    --cache-dir "${CACHE_DIR}" \
-    --seed "${QUALITY_GAP_SEED}" \
-    ${THRESHOLD_FLAG}
+    --cache-dir "${CACHE_DIR}"
 CHECK_EXIT_CODE=$?
 
 # --- 5. Upload state back -- see header for why this mode, unlike benchmark, writes to -----------

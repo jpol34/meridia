@@ -10,12 +10,6 @@ from meridia.data.quality_gaps import (
     compute_transit_gap_overlap,
     run_quality_gap_check_for_star,
 )
-from meridia.evaluation.benchmark import DEFAULT_CASES
-from meridia.injection.inject import InjectionParams
-
-_INJECTED_CASE_LABELS = [c.label for c in DEFAULT_CASES if c.rp_rs is not None]
-_INJECTED_RP_RS = {c.label: c.rp_rs for c in DEFAULT_CASES if c.rp_rs is not None}
-
 
 # --- compute_quality_gap_intervals --------------------------------------------------------------
 
@@ -246,92 +240,42 @@ def test_compute_transit_gap_overlap_zero_observed_transits_fraction_is_none_not
     assert result.fraction_transits_affected is None
 
 
-# --- run_quality_gap_check_for_star -------------------------------------------------------------
+# --- run_quality_gap_check_for_star (gap-interval-only, post PR #110/#112 redesign) --------------
 
 
-def test_run_quality_gap_check_for_star_hand_worked_example_grazing_case_sensitivity(monkeypatch):
-    """A hand-worked example: a small synthetic lightkurve.LightCurve with a known quality gap,
-    and a monkeypatched sample_base_params returning a GRAZING configuration (b close to 1.0) so
-    duration differs meaningfully across DEFAULT_CASES' actual rp_rs values -- proving the
-    per-case computation isn't just going through the motions (a single representative rp_rs would
-    collapse these to near-identical numbers)."""
-    time = np.arange(0.0, 20.0, 0.02)  # 0.02-day cadence, 1000 points, 20-day baseline
-    quality = np.zeros(len(time), dtype=int)
-    # A quality gap surrounding the transit at epoch t0 + period (around t=15.0).
-    gap_mask = (time >= 14.95) & (time <= 15.05)
-    quality[gap_mask] = 1
-
-    monkeypatch.setattr(
-        "meridia.data.quality_gaps.load_raw_quality_lightcurve",
-        lambda local_path: (time, quality),
-    )
-
-    # a_rs, inclination chosen so impact parameter b ~= 0.95 (grazing: sampling.py allows b up to
-    # 1.0 by construction) via b = a_rs * cos(i) at ecc=0.
-    a_rs = 10.0
-    b_target = 0.95
-    inclination_deg = float(np.degrees(np.arccos(b_target / a_rs)))
-    fixed_params = InjectionParams(
-        period_days=5.0,
-        rp_rs=0.1,  # placeholder, always overridden per case
-        t0_btjd=5.0,  # transits at t=5, 10, 15
-        inclination_deg=inclination_deg,
-        a_rs=a_rs,
-        ecc=0.0,
-        w_deg=90.0,
-        seed=42,
-    )
-    monkeypatch.setattr(
-        "meridia.data.quality_gaps.sample_base_params",
-        lambda tic_id, time_clean, seed: fixed_params,
-    )
-
-    time_clean = time  # PREPROCESSING_VERSION-tagged clean time array (unused by the monkeypatch,
-    # but required together with seed per this function's contract)
-    result = run_quality_gap_check_for_star(
-        "123456",
-        7,
-        "unused-local-path",
-        seed=42,
-        time_clean=time_clean,
-        preprocessing_version="1.0.0",
-    )
-
-    assert result.gaps.n_cadences_excluded == int(gap_mask.sum())
-    assert len(result.per_case) == len(_INJECTED_CASE_LABELS)
-
-    durations_by_case = {r.case_label: r.duration_days for r in result.per_case}
-    # Grazing sensitivity: the "easy" tier's larger rp_rs (0.12) must give a MEANINGFULLY longer
-    # duration than "weak"'s smaller rp_rs (0.025) at this near-grazing b -- not approximately
-    # equal, which is what a single-representative-rp_rs shortcut would produce.
-    assert durations_by_case["easy"] > durations_by_case["weak"]
-    ratio = durations_by_case["easy"] / durations_by_case["weak"]
-    assert ratio > 1.2, f"expected grazing-case duration sensitivity, got ratio {ratio:.3f}"
-
-    # The transit at t=15 sits inside the injected quality gap for every case (the gap's fixed
-    # width comfortably exceeds even the largest per-case window) -- overlap must be detected.
-    overlap_by_case = {r.case_label: r.n_transits_overlapping_gap for r in result.per_case}
-    assert all(n >= 1 for n in overlap_by_case.values())
-
-
-def test_run_quality_gap_check_for_star_seed_none_skips_injection_entirely(monkeypatch):
+def test_run_quality_gap_check_for_star_computes_gap_intervals_only(monkeypatch):
+    """New, trimmed signature: no seed/time_clean/preprocessing_version, no per-case transit-
+    overlap computation at all -- purely `load_raw_quality_lightcurve` -> `compute_quality_gap_
+    intervals`."""
     time = np.arange(0.0, 5.0, 0.1)
     quality = np.zeros(len(time), dtype=int)
+    quality[10:15] = 1
     monkeypatch.setattr(
         "meridia.data.quality_gaps.load_raw_quality_lightcurve",
         lambda local_path: (time, quality),
     )
 
     result = run_quality_gap_check_for_star("123456", 7, "unused-local-path")
-    assert result.per_case == []
+
+    assert result.tic_id == "123456"
+    assert result.resolved_sector == 7
     assert result.gaps.n_cadences_total == len(time)
+    assert result.gaps.n_cadences_excluded == 5
+    assert not hasattr(result, "per_case")
+    assert not hasattr(result, "seed")
+    assert not hasattr(result, "preprocessing_version")
 
 
-def test_run_quality_gap_check_for_star_requires_time_clean_and_preprocessing_version_together():
-    with pytest.raises(ValueError):
-        run_quality_gap_check_for_star("123456", 7, "unused-local-path", seed=42)
-    with pytest.raises(ValueError):
-        run_quality_gap_check_for_star("123456", 7, "unused-local-path", time_clean=np.arange(5.0))
+def test_run_quality_gap_check_for_star_respects_bitmask_override(monkeypatch):
+    time = np.arange(5, dtype=float)
+    quality = np.array([0, 8192, 0, 0, 0], dtype=int)
+    monkeypatch.setattr(
+        "meridia.data.quality_gaps.load_raw_quality_lightcurve",
+        lambda local_path: (time, quality),
+    )
+
+    result = run_quality_gap_check_for_star("123456", 7, "unused-local-path", bitmask=17087)
+    assert result.gaps.n_cadences_excluded == 0  # 8192 not covered by 17087
 
 
 # --- Regression tests: /code-review medium findings on PR #110 ----------------------------------
@@ -416,7 +360,7 @@ def test_run_quality_gap_sweep_continues_after_persist_failure(tmp_path):
         total_gap_days=0.0,
     )
 
-    def fake_check_one_star(tic_id, resolved_sector, manifest, seed, overlap_threshold, log):
+    def fake_check_one_star(tic_id, resolved_sector, manifest, log):
         return qg.StarQualityGapCheck(
             tic_id=tic_id,
             resolved_sector=resolved_sector,
@@ -426,9 +370,6 @@ def test_run_quality_gap_sweep_continues_after_persist_failure(tmp_path):
                 tic_id=tic_id,
                 resolved_sector=resolved_sector,
                 gaps=fake_gaps,
-                per_case=[],
-                seed=seed,
-                preprocessing_version="1.0.0",
             ),
         )
 
@@ -450,8 +391,6 @@ def test_run_quality_gap_sweep_continues_after_persist_failure(tmp_path):
         checks = qg.run_quality_gap_sweep(
             entries,
             tmp_path,
-            seed=42,
-            overlap_threshold_transit_durations=2.0,
             store=FakeStore(),
             log=logs.append,
         )
@@ -483,51 +422,6 @@ def test_compute_quality_gap_intervals_single_cadence_gap_nonzero_duration():
     assert gaps.total_gap_days == pytest.approx(len(single_idx) * 0.5, rel=0.2)
 
 
-def test_run_quality_gap_check_for_star_uses_cleaned_time_window_not_raw(monkeypatch):
-    """[Finding 4, MEDIUM-HIGH] Regression: the epoch-enumeration observation window must use
-    `time_clean`'s bounds (what `sample_base_params`/the real detector actually observe), not
-    `time_raw`'s wider bounds. A transit epoch placed inside `time_raw`'s margin but OUTSIDE
-    `time_clean`'s range must NOT be counted as observed -- the old buggy `time_raw`-based window
-    would have counted it."""
-    time_raw = np.arange(0.0, 50.0, 0.02)
-    quality_raw = np.zeros(len(time_raw), dtype=int)
-    time_clean = time_raw[(time_raw >= 10.0) & (time_raw <= 40.0)]
-
-    monkeypatch.setattr(
-        "meridia.data.quality_gaps.load_raw_quality_lightcurve",
-        lambda local_path: (time_raw, quality_raw),
-    )
-
-    fixed_params = InjectionParams(
-        period_days=1000.0,  # large enough that only t0 itself falls in any plausible window
-        rp_rs=0.1,
-        t0_btjd=2.0,  # inside time_raw's [0, 50) range but OUTSIDE time_clean's [10, 40]
-        inclination_deg=89.0,
-        a_rs=10.0,
-        ecc=0.0,
-        w_deg=90.0,
-        seed=42,
-    )
-    monkeypatch.setattr(
-        "meridia.data.quality_gaps.sample_base_params",
-        lambda tic_id, time_clean_arg, seed: fixed_params,
-    )
-
-    result = run_quality_gap_check_for_star(
-        "123456",
-        7,
-        "unused-local-path",
-        seed=42,
-        time_clean=time_clean,
-        preprocessing_version="1.0.0",
-    )
-
-    # FIXED: t0=2.0 is outside time_clean's real observation window -- must not be observed.
-    for case_result in result.per_case:
-        assert case_result.n_transits_observed == 0
-        assert case_result.fraction_transits_affected is None
-
-
 def test_check_one_star_resolved_sector_none_gives_distinct_message(tmp_path):
     """[Finding 6, LOW-MEDIUM] `resolved_sector=None` is a real, different condition from "cache
     entry genuinely missing" (`DatasetStarEntry.resolved_sector` is legitimately `int | None`) --
@@ -537,7 +431,7 @@ def test_check_one_star_resolved_sector_none_gives_distinct_message(tmp_path):
 
     manifest = CacheManifest(tmp_path)
     logs: list[str] = []
-    result = qg._check_one_star("TIC1", None, manifest, 42, 2.0, logs.append)
+    result = qg._check_one_star("TIC1", None, manifest, logs.append)
 
     assert result is None
     assert len(logs) == 1
@@ -554,55 +448,12 @@ def test_check_one_star_missing_cache_entry_gives_different_message_than_none_se
 
     manifest = CacheManifest(tmp_path)  # empty manifest -- no entries at all
     logs: list[str] = []
-    result = qg._check_one_star("TIC1", 5, manifest, 42, 2.0, logs.append)
+    result = qg._check_one_star("TIC1", 5, manifest, logs.append)
 
     assert result is None
     assert len(logs) == 1
     assert "no cache entry found" in logs[0]
     assert "resolved_sector is None" not in logs[0]
-
-
-def test_run_quality_gap_check_for_star_dispatches_on_casekind_not_rp_rs_none(monkeypatch):
-    """[Finding 7, LOW-MEDIUM] Regression for the anti-pattern `benchmark.py`'s `CaseKind` enum
-    was introduced to eliminate: dispatch must check `case.kind is CaseKind.INJECTED`, not
-    `case.rp_rs is None`. A case with `kind=CONTROL` but a non-None `rp_rs` (the exact shape the
-    old bug depended on) must be skipped by the fixed kind-based dispatch -- the OLD
-    `rp_rs is None` check would have treated it as injected (rp_rs is not None) and produced a
-    per_case entry for it."""
-    from meridia.evaluation.benchmark import BenchmarkCase, CaseKind
-
-    time = np.arange(0.0, 5.0, 0.1)
-    quality = np.zeros(len(time), dtype=int)
-    monkeypatch.setattr(
-        "meridia.data.quality_gaps.load_raw_quality_lightcurve",
-        lambda local_path: (time, quality),
-    )
-    bogus_control_with_rp_rs = BenchmarkCase(
-        label="bogus_control", rp_rs=0.05, kind=CaseKind.CONTROL
-    )
-    monkeypatch.setattr("meridia.data.quality_gaps.DEFAULT_CASES", (bogus_control_with_rp_rs,))
-
-    fixed_params = InjectionParams(
-        period_days=1.0,
-        rp_rs=0.1,
-        t0_btjd=0.1,
-        inclination_deg=89.0,
-        a_rs=10.0,
-        ecc=0.0,
-        w_deg=90.0,
-        seed=42,
-    )
-    monkeypatch.setattr(
-        "meridia.data.quality_gaps.sample_base_params",
-        lambda tic_id, time_clean, seed: fixed_params,
-    )
-
-    result = run_quality_gap_check_for_star(
-        "123456", 7, "unused-local-path", seed=42, time_clean=time, preprocessing_version="1.0.0"
-    )
-
-    # FIXED (kind-based): must never process a non-INJECTED case, regardless of its rp_rs value.
-    assert result.per_case == []
 
 
 def test_run_quality_gap_sweep_constructs_cache_manifest_once(tmp_path):
@@ -634,8 +485,6 @@ def test_run_quality_gap_sweep_constructs_cache_manifest_once(tmp_path):
         qg.run_quality_gap_sweep(
             entries,
             tmp_path,
-            seed=42,
-            overlap_threshold_transit_durations=2.0,
             store=None,
             log=logs.append,
         )

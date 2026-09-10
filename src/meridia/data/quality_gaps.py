@@ -1,6 +1,27 @@
-"""Diagnostic (NOT a gate): measures how much of this pipeline's REAL cadence-exclusion
-behavior overlaps an injected transit's window, for stars in this project's "few-transit
-regime" (~2 observed transits per validation star, per `injection/sampling.py`'s period bounds).
+"""Diagnostic (NOT a gate): computes this pipeline's REAL cadence-exclusion behavior --
+seed-independent quality-gap INTERVALS only, since the redesign described below. Transit-overlap
+(how much those gaps overlap an injected transit's window, for stars in this project's
+"few-transit regime" -- ~2 observed transits per validation star, per `injection/sampling.py`'s
+period bounds) is no longer computed or persisted here.
+
+FOUNDATIONAL REDESIGN (2026-09, PR #110/#112 follow-up): this module used to also compute
+seed-dependent transit-overlap, gated behind ONE hardcoded injection seed (`meridia
+quality-gap-check --seed 42`). But real stage3 scoring evaluates each star/case with 8 different
+per-item seeds (`seed + 1000*i for i in range(funnel_config.stage3_injection_seeds)`, see
+`evolution/loop.py`/`evolution/funnel.py`), so a table keyed by one hardcoded seed could only ever
+match ~12.5% of real scored rows -- fundamentally unfixable by picking a "better" seed list, since
+every row's own real seed differs. The fix moved transit-overlap computation to JOIN TIME, in
+`evolution/gap_recall_impact.py`: each scored row already carries its own real `seed` and real
+`injected_rp_rs`, so overlap is now computed fresh per row using THAT row's own values, making
+100% coverage structural rather than a matter of enumerating enough seeds. This module is KEPT
+(not deleted) purely because `evolution/run_health.py`'s informational summary line still reads
+its gap-interval-only rows for a DB-wide "has this diagnostic ever run, how bad are the gaps"
+signal -- it is NOT a cache `gap-recall-impact` reads (that tool recomputes overlap fresh on every
+invocation; see Part 2 of this redesign), so do not describe it as a pre-warm cache for
+`gap-recall-impact` anywhere in this codebase, that would be false. Any `quality_gap_checks` rows
+written before this redesign that still carry a non-NULL `case_label` are stale history from the
+old (buggy, single-seed) computation -- inert, not a bug in this module, not read by anything
+after this change.
 
 `src/meridia/data/download.py::download_light_curve` calls lightkurve's `.download()`/`.read()`
 with no explicit `quality_bitmask`, so lightkurve applies its own "default" bitmask (17087) at
@@ -33,18 +54,11 @@ import itertools
 import logging
 import statistics
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-
-from meridia.evaluation.benchmark import DEFAULT_CASES, CaseKind
-from meridia.injection.sampling import (
-    _transit_duration_days,
-    impact_parameter_from_inclination,
-    sample_base_params,
-)
 
 if TYPE_CHECKING:
     from meridia.data.cache import CacheManifest
@@ -67,13 +81,6 @@ PIPELINE_EFFECTIVE_BITMASK = 65535
 DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS = 2.0
 # LEO-Vetter's own aggregate "affected" cutoff -- reused the same way, as a starting parameter.
 DEFAULT_AGGREGATE_FLAG_FRACTION = 0.5
-# The injection-parameter sampling seed `meridia quality-gap-check`/`scripts/quality_gap_check.py`
-# default to (must match the campaign's own `--seed`, conventionally 42 -- see
-# `cli/main.py::quality_gap_check_command`/`evolve`'s own `--seed` default). `run_health.py`'s
-# DB-wide aggregate summary pins to this seed (and to `DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS`)
-# so an exploratory sweep run with a different `--seed`/`--overlap-threshold` can't silently mix
-# into that summary's count.
-DEFAULT_SWEEP_SEED = 42
 
 
 def load_raw_quality_lightcurve(local_path: str) -> tuple[np.ndarray, np.ndarray]:
@@ -300,9 +307,6 @@ class QualityGapCheckResult:
     tic_id: str
     resolved_sector: int | None
     gaps: QualityGapIntervals
-    per_case: list[TransitGapOverlapResult] = field(default_factory=list)
-    seed: int | None = None
-    preprocessing_version: str | None = None
 
 
 def run_quality_gap_check_for_star(
@@ -310,92 +314,27 @@ def run_quality_gap_check_for_star(
     resolved_sector: int | None,
     local_path: str,
     *,
-    seed: int | None = None,
-    time_clean: np.ndarray | None = None,
-    preprocessing_version: str | None = None,
     bitmask: int = PIPELINE_EFFECTIVE_BITMASK,
-    overlap_threshold_transit_durations: float = DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
 ) -> QualityGapCheckResult:
-    """Orchestrates: `load_raw_quality_lightcurve` -> `compute_quality_gap_intervals`, and, when
-    `seed` is given, `sample_base_params(tic_id, time_clean, seed)` -> `compute_transit_gap_overlap`
-    ONCE PER `DEFAULT_CASES` INJECTED TIER (control's `rp_rs=None` is skipped -- there is no
-    injected transit to check overlap for), using each tier's own `rp_rs` to compute duration via
-    `_transit_duration_days` -- duration is NOT safely approximable by one representative rp_rs
-    near grazing configurations (impact parameter b sampled up to 1.0), so this must be computed
-    per case, not once.
-
-    `time_clean`/`preprocessing_version` are required together iff `seed` is not None (raises
-    ValueError otherwise) -- `sample_base_params` is a pure function of `(tic_id, time, seed)`
-    where `time` comes from `clean_light_curve`'s output, so the sampled params are implicitly
-    dependent on `PREPROCESSING_VERSION`; both must be supplied together so the caller can
-    persist `preprocessing_version` alongside the result for future staleness detection."""
-    if seed is not None and (time_clean is None or preprocessing_version is None):
-        raise ValueError(
-            "time_clean and preprocessing_version are required together when seed is given"
-        )
-    if seed is None and (time_clean is not None or preprocessing_version is not None):
-        raise ValueError(
-            "time_clean/preprocessing_version were given but seed is None -- pass seed to use them"
-        )
-
+    """Orchestrates: `load_raw_quality_lightcurve` -> `compute_quality_gap_intervals`. Purely
+    seed-independent gap-INTERVAL computation -- no per-injection-seed transit-overlap computation
+    happens here anymore (that moved to `evolution/gap_recall_impact.py`, which computes overlap
+    at JOIN TIME using each scored row's own real per-item seed and real `injected_rp_rs`; see
+    that module's docstring for why one hardcoded sweep seed here could never cover the 8
+    per-item seeds `funnel.py` actually scores with)."""
     time_raw, quality_raw = load_raw_quality_lightcurve(local_path)
 
     gaps = compute_quality_gap_intervals(time_raw, quality_raw, bitmask)
-
-    per_case: list[TransitGapOverlapResult] = []
-    if seed is not None:
-        base_params = sample_base_params(tic_id, time_clean, seed)
-        b = impact_parameter_from_inclination(
-            base_params.a_rs, base_params.inclination_deg, base_params.ecc, base_params.w_deg
-        )
-        # Anchored to the CLEANED time array's own start/end -- matching what `sample_base_params`
-        # anchored `t0_btjd` to (`time_clean[0]`) and what the real detector pipeline actually
-        # observes -- NOT `time_raw`'s wider, unmasked baseline. If a star's leading/trailing
-        # cadences are quality-flagged, `time_raw` is wider than `time_clean`, and using it here
-        # would count an epoch in that widened margin as "observed" even though it falls outside
-        # the real observation window, inflating `n_transits_observed` and biasing
-        # `fraction_transits_affected` downward.
-        observation_start = float(time_clean[0])
-        observation_end = float(time_clean[-1])
-        for case in DEFAULT_CASES:
-            if case.kind is not CaseKind.INJECTED:  # e.g. control -- no injected transit to check
-                continue
-            duration_days = _transit_duration_days(
-                base_params.period_days,
-                base_params.a_rs,
-                b,
-                case.rp_rs,
-                base_params.ecc,
-                base_params.w_deg,
-            )
-            per_case.append(
-                compute_transit_gap_overlap(
-                    gaps,
-                    observation_start,
-                    observation_end,
-                    base_params.t0_btjd,
-                    base_params.period_days,
-                    duration_days,
-                    case.label,
-                    case.rp_rs,
-                    overlap_threshold_transit_durations,
-                )
-            )
 
     return QualityGapCheckResult(
         tic_id=tic_id,
         resolved_sector=resolved_sector,
         gaps=gaps,
-        per_case=per_case,
-        seed=seed,
-        preprocessing_version=preprocessing_version,
     )
 
 
 # --- Sweep orchestration (shared by scripts/quality_gap_check.py and the `meridia
 # quality-gap-check` CLI command -- deliberately one implementation, not duplicated logic) --------
-
-_CASE_LABELS = [c.label for c in DEFAULT_CASES if c.rp_rs is not None]
 
 
 @dataclass
@@ -411,8 +350,6 @@ def _check_one_star(
     tic_id: str,
     resolved_sector: int | None,
     manifest: CacheManifest,
-    seed: int,
-    overlap_threshold_transit_durations: float,
     log: Callable[[str], None],
 ) -> StarQualityGapCheck | None:
     """Returns None (logged via `log`) on any per-star failure -- missing cache entry, deleted
@@ -424,9 +361,10 @@ def _check_one_star(
     the manifest never changes mid-sweep, and constructing a fresh `CacheManifest` per star would
     mean hundreds of redundant cross-process advisory-lock acquisitions and `manifest.json`
     re-parses over a sweep of hundreds of stars, contending with any concurrent
-    `evolve`/prewarm process's real use of that lock."""
-    from meridia.preprocessing.clean import clean_light_curve
+    `evolve`/prewarm process's real use of that lock.
 
+    Gap-interval-only now (no injection/overlap computation here) -- only needs the raw FITS path
+    from the manifest entry, no `lightkurve.read`/`clean_light_curve` at all."""
     if resolved_sector is None:
         # A real, distinct condition from "cache entry missing": `DatasetStarEntry.resolved_sector`
         # is legitimately `int | None` (e.g. resolution never ran or found nothing), and
@@ -454,19 +392,10 @@ def _check_one_star(
         return None
 
     try:
-        import lightkurve as lk
-
-        lc = lk.read(entry.local_path)
-        time_clean, _flux, _flux_err, report = clean_light_curve(lc)
-
         result = run_quality_gap_check_for_star(
             tic_id,
             resolved_sector,
             entry.local_path,
-            seed=seed,
-            time_clean=time_clean,
-            preprocessing_version=report.version,
-            overlap_threshold_transit_durations=overlap_threshold_transit_durations,
         )
     except Exception as exc:  # noqa: BLE001 -- any per-star failure is a skip, not an abort
         log(f"SKIP TIC {tic_id} sector {resolved_sector}: {exc!r}")
@@ -482,52 +411,35 @@ def _check_one_star(
 
 
 def _persist_star_check(store, star_check: StarQualityGapCheck) -> None:
-    """One gap-interval-only row (seed/case_label NULL) plus one row per injected
-    `DEFAULT_CASES` tier, so the gap-interval fields are queryable even by a caller uninterested
-    in transit overlap."""
+    """One gap-interval-only row per star (seed/case_label and every retired per-case field
+    NULL) -- transit-overlap is no longer computed here at all (see `evolution/gap_recall_impact.py`,
+    which computes it fresh at join time from each row's own real seed)."""
     gaps = star_check.result.gaps
-    common = {
-        "tic_id": star_check.tic_id,
-        "resolved_sector": star_check.resolved_sector,
-        "bitmask": gaps.bitmask,
-        "n_cadences_total": gaps.n_cadences_total,
-        "n_cadences_excluded": gaps.n_cadences_excluded,
-        "n_gap_intervals": len(gaps.gap_start_times),
-        "total_gap_days": gaps.total_gap_days,
-        "preprocessing_version": star_check.result.preprocessing_version,
-        "cache_dir": star_check.cache_dir,
-        "local_path": star_check.local_path,
-    }
     store.insert_quality_gap_check(
+        tic_id=star_check.tic_id,
+        resolved_sector=star_check.resolved_sector,
         seed=None,
         case_label=None,
+        bitmask=gaps.bitmask,
+        n_cadences_total=gaps.n_cadences_total,
+        n_cadences_excluded=gaps.n_cadences_excluded,
+        n_gap_intervals=len(gaps.gap_start_times),
+        total_gap_days=gaps.total_gap_days,
         n_transits_observed=None,
         n_transits_overlapping_gap=None,
         fraction_transits_affected=None,
         overlap_threshold_transit_durations=None,
         rp_rs=None,
         duration_days=None,
-        **common,
+        preprocessing_version=None,
+        cache_dir=star_check.cache_dir,
+        local_path=star_check.local_path,
     )
-    for case_result in star_check.result.per_case:
-        store.insert_quality_gap_check(
-            seed=star_check.result.seed,
-            case_label=case_result.case_label,
-            n_transits_observed=case_result.n_transits_observed,
-            n_transits_overlapping_gap=case_result.n_transits_overlapping_gap,
-            fraction_transits_affected=case_result.fraction_transits_affected,
-            overlap_threshold_transit_durations=case_result.overlap_threshold_transit_durations,
-            rp_rs=case_result.rp_rs,
-            duration_days=case_result.duration_days,
-            **common,
-        )
 
 
 def run_quality_gap_sweep(
     entries,
     cache_dir: Path,
-    seed: int,
-    overlap_threshold_transit_durations: float,
     store,
     log: Callable[[str], None] = print,
 ) -> list[StarQualityGapCheck]:
@@ -554,8 +466,6 @@ def run_quality_gap_sweep(
             entry.tic_id,
             entry.resolved_sector,
             manifest,
-            seed,
-            overlap_threshold_transit_durations,
             log,
         )
         if star_check is None:
@@ -572,10 +482,10 @@ def run_quality_gap_sweep(
 
 def format_quality_gap_sweep_summary(checks: list[StarQualityGapCheck]) -> str:
     """Human-readable aggregate summary of a sweep's results: n_stars, n_stars_with_any_gap,
-    mean/median/max fraction_cadences_excluded, and PER CASE TIER (duration varies per case, so
-    these cannot be collapsed into one number) n_stars_with_transit_overlap and
-    n_stars_over_aggregate_threshold (LEO-Vetter's own >=50% "affected" cutoff), plus worst-
-    offender TIC IDs."""
+    mean/median/max fraction_cadences_excluded, plus worst-offender TIC IDs. Purely gap-INTERVAL
+    based (n_cadences_excluded/n_cadences_total) -- no per-case transit-overlap tiers here anymore
+    (that moved to `evolution/gap_recall_impact.py`, computed fresh per invocation from each row's
+    own real seed; see that module and `data/quality_gaps.py`'s module docstring)."""
     lines = [f"n_stars={len(checks)}"]
     if not checks:
         return "\n".join(lines)
@@ -598,35 +508,5 @@ def format_quality_gap_sweep_summary(checks: list[StarQualityGapCheck]) -> str:
     )
     worst_excluded.sort(key=lambda t: t[1], reverse=True)
     lines.append(f"worst offenders (fraction_cadences_excluded): {worst_excluded[:5]}")
-
-    for case_label in _CASE_LABELS:
-        case_results = [
-            (c.tic_id, cr)
-            for c in checks
-            for cr in c.result.per_case
-            if cr.case_label == case_label
-        ]
-        if not case_results:
-            continue
-        n_with_overlap = sum(
-            1
-            for _tic, cr in case_results
-            if cr.fraction_transits_affected is not None and cr.fraction_transits_affected > 0
-        )
-        n_over_threshold = sum(
-            1
-            for _tic, cr in case_results
-            if cr.fraction_transits_affected is not None
-            and cr.fraction_transits_affected >= DEFAULT_AGGREGATE_FLAG_FRACTION
-        )
-        worst_case = sorted(
-            case_results, key=lambda t: t[1].fraction_transits_affected or 0.0, reverse=True
-        )[:5]
-        lines.append(
-            f"case={case_label}: n_stars_with_transit_overlap={n_with_overlap}, "
-            f"n_stars_over_aggregate_threshold(>={DEFAULT_AGGREGATE_FLAG_FRACTION:.0%})="
-            f"{n_over_threshold}, worst offenders="
-            f"{[(tic, cr.fraction_transits_affected) for tic, cr in worst_case]}"
-        )
 
     return "\n".join(lines)
