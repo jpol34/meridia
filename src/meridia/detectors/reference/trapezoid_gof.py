@@ -166,7 +166,7 @@ class TrapezoidGOFDetector:
             sigma = 1.4826 * np.median(np.abs(resid - np.median(resid)))
             err = np.full_like(np.asarray(flux, dtype=float), max(float(sigma), 1e-10))
 
-        model = BoxLeastSquares(time, flux, dy=flux_err)
+        model = BoxLeastSquares(time, flux, dy=err)
         period_grid = np.linspace(self.min_period_days, self.max_period_days, self.n_periods)
         result = model.power(period_grid, list(self.duration_days))
         order = np.argsort(result.power)[::-1]

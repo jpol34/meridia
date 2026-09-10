@@ -213,7 +213,18 @@ def carry_over_archive(
             )
             continue
 
-        scored = score_rows(funnel_result.stage3_raw_rows, selection_config.q, universe)
+        scored = score_rows(
+            funnel_result.stage3_raw_rows,
+            selection_config.q,
+            universe,
+            # Must inherit target_archive's setting: every OTHER candidate entering this archive
+            # goes through Archive.score(), which defaults require_real_far to
+            # target_archive.require_real_far. Scoring carried-over candidates with the bare
+            # config default (False) would let a real_far-incomplete carry-over slip in as a
+            # recall-only fitness where a freshly-evaluated candidate with the same gap would
+            # score None (excluded) -- see fitness.py's require_real_far docstring.
+            require_real_far=target_archive.require_real_far,
+        )
         if scored.signature is None:
             report.results.append(
                 CarryOverEntryResult(e["candidate_id"], e["fitness"], "skipped_no_signature")
