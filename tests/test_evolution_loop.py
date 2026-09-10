@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -302,6 +303,183 @@ def store(tmp_path):
     s.init_schema()
     yield s
     s.close()
+
+
+class _FakeReferenceDetector:
+    """`detect()` deliberately raises -- with `_patch_baseline` in effect, run_baseline_benchmark
+    and _baseline_control_rows are both faked, so detect() is never actually called on this
+    fixture's path. If a future change makes it reachable, the resulting AssertionError is a
+    clearer failure than a silent behavior change."""
+
+    name = "fake-reference"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        raise AssertionError("detect() should not be called -- run_baseline_benchmark is patched")
+
+
+def test_ensure_reference_rows_refactor_byte_identical_report(store, tmp_path, monkeypatch):
+    """Pins `run_reference_benchmark`'s `ReferenceBenchmarkReport` output (and the reference_cache
+    row it writes) on a fixed fixture BEFORE the `ensure_reference_rows` extraction (loop.py's
+    former inline block at 1616-1631) lands as its own commit -- this test must pass unmodified
+    both before and after that commit, proving the refactor is behavior-preserving."""
+    _patch_baseline(monkeypatch)
+    manifest = _manifest()
+    cache_dir = tmp_path / "cache"
+    funnel_config = FunnelConfig(
+        real_far_enabled=False, stage3_injection_seeds=1, stage3_control_seeds=1
+    )
+    selection_config = SelectionConfig()
+    detector = _FakeReferenceDetector()
+
+    report = loop_module.run_reference_benchmark(
+        detector,
+        "DETECTOR = None",
+        "a fixed reference hypothesis",
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        selection_config=selection_config,
+        max_workers=1,
+    )
+
+    assert report.detector_name == "fake-reference"
+    assert report.already_present is False
+    assert report.archive_outcome is not None
+    assert report.q == selection_config.q
+    assert report.fitness_reference is not None
+    assert report.fitness_baseline is not None
+    assert report.threshold_reference is not None
+    assert report.bootstrap is not None
+
+    # The cache row this run wrote must be addressable under exactly the key
+    # ensure_reference_rows is required to reproduce post-refactor.
+    manifest_hash = loop_module._hash_manifest(manifest)
+    funnel_config_hash = loop_module._hash_funnel_config(funnel_config)
+    params_hash = hashlib.sha256(repr(sorted(vars(detector).items())).encode("utf-8")).hexdigest()
+    ref_cache_key = (
+        f"{manifest_hash}:1:{funnel_config_hash}:{detector.name}:{detector.version}:{params_hash}"
+    )
+    cached_rows = store.get_cached_reference_rows(ref_cache_key)
+    assert cached_rows is not None
+    assert len(cached_rows) > 0
+
+    # A second call with byte-identical detector source must be idempotent (no new archive
+    # insertion) and must return the SAME cached rows rather than recomputing.
+    report2 = loop_module.run_reference_benchmark(
+        detector,
+        "DETECTOR = None",
+        "a fixed reference hypothesis",
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        selection_config=selection_config,
+        max_workers=1,
+    )
+    assert report2.already_present is True
+    assert report2.archive_outcome is None
+    assert report2.fitness_reference == report.fitness_reference
+    assert report2.threshold_reference == report.threshold_reference
+
+
+def _tls_correlation_test_inputs(tmp_path):
+    """Shared setup for ensure_tls_correlation_check tests: the same manifest/funnel-config shape
+    as test_ensure_reference_rows_refactor_byte_identical_report above, reused rather than
+    reinvented (real_far disabled and small seed counts to keep the fake-baseline fan-out tiny)."""
+    manifest = _manifest()
+    cache_dir = tmp_path / "cache"
+    funnel_config = FunnelConfig(
+        real_far_enabled=False, stage3_injection_seeds=1, stage3_control_seeds=1
+    )
+    selection_config = SelectionConfig()
+    return manifest, cache_dir, funnel_config, selection_config
+
+
+def test_ensure_tls_correlation_check_cache_miss_computes_and_persists(
+    store, tmp_path, monkeypatch
+):
+    """Cache-miss path against the fixture manifest test_ensure_reference_rows_refactor_... uses:
+    ensure_tls_correlation_check must compute both row sets, persist a tls_correlation_checks row,
+    and return usable stats -- and must not touch the archive/candidates tables at all."""
+    from meridia.evolution.loop import ensure_tls_correlation_check
+    from meridia.evolution.tls_correlation import TlsCorrelationStats
+
+    _patch_baseline(monkeypatch)
+    manifest, cache_dir, funnel_config, selection_config = _tls_correlation_test_inputs(tmp_path)
+
+    stats = ensure_tls_correlation_check(
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        star_cache=loop_module._PreparedStarCache(),
+        selection_config=selection_config,
+        run_id=None,
+        max_workers=1,
+    )
+
+    assert isinstance(stats, TlsCorrelationStats)
+    assert stats.n_items > 0
+
+    manifest_hash = loop_module._hash_manifest(manifest)
+    funnel_config_hash = loop_module._hash_funnel_config(funnel_config)
+    scope_key = f"{manifest_hash}:{funnel_config_hash}:1"
+    persisted = store.get_latest_tls_correlation_check(scope_key)
+    assert persisted is not None
+    assert persisted["n_items"] == stats.n_items
+    assert persisted["kendall_tau"] == stats.kendall_tau
+
+    # No archive/candidates side effects: the diagnostic must never seed a baseline cluster or
+    # insert a candidate/archive row.
+    with store._lock:
+        archive_count = store._conn.execute("SELECT COUNT(*) AS n FROM archive").fetchone()["n"]
+        candidates_count = store._conn.execute("SELECT COUNT(*) AS n FROM candidates").fetchone()[
+            "n"
+        ]
+    assert archive_count == 0
+    assert candidates_count == 0
+
+
+def test_ensure_tls_correlation_check_cache_hit_skips_recompute(store, tmp_path, monkeypatch):
+    """Once both the BLS baseline cache and the TLS reference cache are warm, a second call must
+    not recompute either row set -- run_baseline_benchmark (the fake stand-in for the expensive
+    per-star benchmark) is called exactly as many times as the first (cold) call needed, never
+    again on the second (warm) call."""
+    from meridia.evolution.loop import ensure_tls_correlation_check
+
+    call_counter = {"n": 0}
+    _patch_baseline(monkeypatch, call_counter=call_counter)
+    manifest, cache_dir, funnel_config, selection_config = _tls_correlation_test_inputs(tmp_path)
+
+    ensure_tls_correlation_check(
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        star_cache=loop_module._PreparedStarCache(),
+        selection_config=selection_config,
+        max_workers=1,
+    )
+    calls_after_first = call_counter["n"]
+    assert calls_after_first > 0
+
+    ensure_tls_correlation_check(
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        star_cache=loop_module._PreparedStarCache(),
+        selection_config=selection_config,
+        max_workers=1,
+    )
+    assert call_counter["n"] == calls_after_first
 
 
 def _passing_funnel_result(

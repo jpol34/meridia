@@ -54,6 +54,7 @@ from meridia.evolution.failure_artifacts import FailureArtifact, artifacts_from_
 from meridia.evolution.fitness import (
     concrete_misses,
     item_universe_from_rows,
+    matched_fpr_threshold,
     partial_auc,
     unique_failures,
 )
@@ -74,6 +75,7 @@ from meridia.evolution.statistics import (
     paired_bootstrap_delta,
 )
 from meridia.evolution.store import EvolutionStore
+from meridia.evolution.tls_correlation import TlsCorrelationStats, compute_tls_correlation
 from meridia.injection.sampling import INJECTION_SCHEME_VERSION
 from meridia.llm.directions import UNSPECIFIED_AXIS, direction_for, normalize_approach_axis
 from meridia.llm.prompt_config import PromptingConfig
@@ -430,6 +432,14 @@ def _budget_summary(store: EvolutionStore, run_id: str, gen: int, budgets: Budge
 _DIAGNOSTIC_METADATA_NOTES_LIMIT = 5
 
 
+# QUARANTINE INVARIANT (Phase A, docs/ROADMAP.md; see tls_correlation.py's module docstring for
+# the full statement and its known residual gap): the strings this function returns end up in
+# `diagnostic_metadata_notes`, a prompt-facing string list -- no value from
+# `evolution/tls_correlation.py` (a TlsCorrelationStats field, a bare tau/rho, anything derived
+# from `ensure_tls_correlation_check`) may EVER be formatted into a row's `metadata` dict that
+# reaches this function, or into these notes directly. This is not enforceable by the AST
+# import-check in tests/test_llm_prompts.py (a pre-formatted string crosses this boundary as inert
+# data, not an import) -- it is a documented convention, not a mechanically-checked one.
 def _diagnostic_metadata_notes(
     rows: list[dict] | None, limit: int = _DIAGNOSTIC_METADATA_NOTES_LIMIT
 ) -> list[str] | None:
@@ -506,6 +516,9 @@ def _program_block_for(
                     )
                     or None
                 )
+            # QUARANTINE INVARIANT (Phase A, docs/ROADMAP.md): `rows` here is a candidate's own
+            # stage3 rows, never BLS/TLS reference rows -- must stay that way. See the invariant
+            # comment on `_diagnostic_metadata_notes`'s definition above.
             diagnostic_metadata_notes = _diagnostic_metadata_notes(rows)
     failure_artifacts = (
         ctx.failure_artifacts_by_parent.get(entry.candidate_id) if is_parent else None
@@ -524,6 +537,9 @@ def _program_block_for(
         concrete_misses=misses,
         failure_artifacts=failure_artifacts,
         stage_hints=ctx.prompting.include_pipeline_skeleton_block,
+        # QUARANTINE INVARIANT (Phase A, docs/ROADMAP.md): this list crosses into
+        # `llm/prompts.py::build_program_block` -- LLM-facing. Never thread a TLS-correlation
+        # value (tls_correlation.py) into it, here or at any future call site.
         diagnostic_metadata_notes=diagnostic_metadata_notes,
     )
 
@@ -1543,6 +1559,101 @@ def ensure_baseline_rows(
     return baseline_dev_score, baseline_val_rows
 
 
+def ensure_tls_correlation_check(
+    store: EvolutionStore,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    star_cache: _PreparedStarCache,
+    selection_config: SelectionConfig,
+    run_id: str | None = None,
+    generation: int | None = None,
+    log: Callable[[str], None] | None = None,
+    max_workers: int = 1,
+    force_recompute: bool = False,
+) -> TlsCorrelationStats:
+    """Phase A (docs/ROADMAP.md): get-or-compute the BLS<->TLS rank-correlation diagnostic,
+    mirroring `ensure_baseline_rows`' get-or-compute pattern exactly. Ensures BLS baseline rows
+    exist (`ensure_baseline_rows`) and TLS reference rows exist (`ensure_reference_rows` w/
+    `TLSReferenceDetector`), computes their correlation (`tls_correlation.compute_tls_correlation`),
+    persists the report via `store.insert_tls_correlation_check`, and returns the stats.
+
+    Deliberately touches NEITHER the behavioral archive NOR the candidates table -- no `Archive`
+    construction, no `Archive.seed_baseline`, no `Archive.insert`. `tau_bls`/`tau_tls` are each
+    detector's own matched-FPR threshold (`fitness.py::matched_fpr_threshold`) -- the exact pure
+    function `Archive.seed_baseline`/`Archive.score` already call internally (via `score_rows`) --
+    invoked directly here rather than reimplemented or routed through the archive layer. This
+    keeps the diagnostic side-effect-free on the archive/candidates tables, matching the
+    `tls-correlation-check` CLI command's "no archive/prompt side effects" contract.
+
+    `force_recompute`: bypasses both the BLS baseline-cache and TLS reference-cache reads (still
+    writes fresh cache rows via `insert_baseline_cache`/`insert_reference_cache`'s usual
+    INSERT-OR-IGNORE, so an existing persisted row is left as-is) -- the row-level analogue of
+    `ensure_baseline_rows`' own `fresh_start`."""
+
+    def _log(msg: str) -> None:
+        if log:
+            log(msg)
+
+    manifest_hash = _hash_manifest(manifest)
+    funnel_config_hash = _hash_funnel_config(funnel_config)
+
+    _, bls_rows = ensure_baseline_rows(
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        star_cache,
+        log=_log,
+        fresh_start=force_recompute,
+        max_workers=max_workers,
+    )
+
+    from meridia.detectors.reference.tls_reference import TLSReferenceDetector
+
+    tls_detector = TLSReferenceDetector()
+    tls_rows = ensure_reference_rows(
+        tls_detector,
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        star_cache,
+        max_workers=max_workers,
+        log=_log,
+        force_recompute=force_recompute,
+    )
+
+    tau_bls = matched_fpr_threshold(bls_rows, selection_config.q)
+    tau_tls = matched_fpr_threshold(tls_rows, selection_config.q)
+
+    stats_result = compute_tls_correlation(bls_rows, tls_rows, tau_bls, tau_tls, log=_log)
+
+    bls_cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}"
+    tls_cache_key = _reference_cache_key(tls_detector, manifest_hash, seed, funnel_config_hash)
+    store.insert_tls_correlation_check(
+        run_id,
+        f"{manifest_hash}:{funnel_config_hash}:{seed}",
+        generation,
+        stats_result.n_items,
+        stats_result.n_items_weak,
+        stats_result.n_items_moderate,
+        stats_result.n_items_easy,
+        stats_result.spearman_rho,
+        stats_result.spearman_pvalue,
+        stats_result.kendall_tau,
+        stats_result.kendall_pvalue,
+        stats_result.weak_case_spearman_rho,
+        stats_result.recovery_concordance,
+        bls_cache_key,
+        tls_cache_key,
+    )
+    return stats_result
+
+
 @dataclass
 class ReferenceBenchmarkReport:
     detector_name: str
@@ -1553,6 +1664,64 @@ class ReferenceBenchmarkReport:
     threshold_reference: float | None
     q: float
     bootstrap: PairedBootstrapResult | None  # ΔF = F_reference - F_baseline, validation split
+
+
+def _reference_cache_key(
+    detector: TransitDetector, manifest_hash: str, seed: int, funnel_config_hash: str
+) -> str:
+    """Content-based cache key for a trusted reference detector's stage3 rows -- carries the
+    detector's constructor params AND version (retuning or reimplementing the reference must
+    recompute its rows, same reasoning as `_hash_funnel_config` embedding `BLSDetector`'s params;
+    version stands in for the source, which `vars()` can't see). Factored out of
+    `ensure_reference_rows` so `ensure_tls_correlation_check` can derive the SAME key for
+    persistence without duplicating the formula."""
+    params_hash = hashlib.sha256(repr(sorted(vars(detector).items())).encode("utf-8")).hexdigest()
+    return f"{manifest_hash}:{seed}:{funnel_config_hash}:{detector.name}:{detector.version}:{params_hash}"
+
+
+def ensure_reference_rows(
+    detector: TransitDetector,
+    store: EvolutionStore,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    star_cache: _PreparedStarCache,
+    max_workers: int = 1,
+    log: Callable[[str], None] | None = None,
+    force_recompute: bool = False,
+) -> list[dict]:
+    """Get-or-compute a trusted reference detector's stage3-equivalent validation rows, cached by
+    a content-based key that also carries the detector's identity/version/constructor params
+    (retuning or reimplementing the reference must recompute its rows -- see the cache-key
+    comment this docstring replaces at the former loop.py:1616 inline site).
+
+    Extracted from `run_reference_benchmark` (Phase A, docs/ROADMAP.md) so the new TLS-correlation
+    diagnostic can reuse TLS row caching without paying for `run_reference_benchmark`'s
+    archive-insert/bootstrap side effects, which are quarantine-adjacent machinery this diagnostic
+    has no business touching. `run_reference_benchmark` calls this internally; cache keys and
+    returned rows are byte-identical to the pre-extraction inline block (see
+    tests/test_evolution_loop.py::test_ensure_reference_rows_refactor_byte_identical_report)."""
+
+    def _log(msg: str) -> None:
+        if log:
+            log(msg)
+
+    manifest_hash = _hash_manifest(manifest)
+    funnel_config_hash = _hash_funnel_config(funnel_config)
+    ref_cache_key = _reference_cache_key(detector, manifest_hash, seed, funnel_config_hash)
+    rows = None if force_recompute else store.get_cached_reference_rows(ref_cache_key)
+    if rows is None:
+        _log(f"Benchmarking reference detector '{detector.name}' (stage3 protocol, in-process) ...")
+        rows = stage3_rows_for_trusted_detector(
+            detector, manifest, cache_dir, seed, funnel_config, star_cache, max_workers=max_workers
+        )
+        store.insert_reference_cache(
+            ref_cache_key, manifest_hash, seed, funnel_config_hash, detector.name, rows
+        )
+    else:
+        _log(f"Using cached reference rows for '{detector.name}' ...")
+    return rows
 
 
 def run_reference_benchmark(
@@ -1613,22 +1782,17 @@ def run_reference_benchmark(
         for e in archive.entries
     )
 
-    # Cache key carries the detector's constructor params AND version: retuning or reimplementing
-    # the reference must recompute its rows, same reasoning as _hash_funnel_config embedding
-    # BLSDetector's params (version stands in for the source, which vars() can't see).
-    params_hash = hashlib.sha256(repr(sorted(vars(detector).items())).encode("utf-8")).hexdigest()
-    ref_cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}:{detector.name}:{detector.version}:{params_hash}"
-    rows = store.get_cached_reference_rows(ref_cache_key)
-    if rows is None:
-        _log(f"Benchmarking reference detector '{detector.name}' (stage3 protocol, in-process) ...")
-        rows = stage3_rows_for_trusted_detector(
-            detector, manifest, cache_dir, seed, funnel_config, star_cache, max_workers=max_workers
-        )
-        store.insert_reference_cache(
-            ref_cache_key, manifest_hash, seed, funnel_config_hash, detector.name, rows
-        )
-    else:
-        _log(f"Using cached reference rows for '{detector.name}' ...")
+    rows = ensure_reference_rows(
+        detector,
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        star_cache,
+        max_workers=max_workers,
+        log=_log,
+    )
 
     scored = archive.score(rows)
     bootstrap = paired_bootstrap_delta(rows, baseline_val_rows, selection_config.q, seed)

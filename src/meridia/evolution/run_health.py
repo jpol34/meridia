@@ -24,6 +24,10 @@ from meridia.llm.provider import estimate_cost_usd
 
 # Hardcoded, documented thresholds -- deliberately not config, since these are review-quality
 # tripwires, not tunable run behavior.
+# Phase A (docs/ROADMAP.md): below this Kendall's tau, the stage-2 gate's BLS-relative selection
+# pressure may be diverging from the endpoint's TLS-relative confirmatory metric -- a flag for
+# human review, not an automatic gate change (see `_tls_correlation_flag_message`).
+TLS_CORRELATION_LOW_FLAG = 0.3
 TRUNCATION_RATE_FLAG = 0.15
 TOP2_PARENT_SHARE_FLAG = 0.40
 DUPLICATE_EVAL_EVENTS_FLAG = 0  # any > 0 flags -- the unique index should make this impossible
@@ -384,6 +388,19 @@ class RunHealthReport:
     champion_reeval: ReevalGapStatus = field(
         default_factory=lambda: ReevalGapStatus(state="never_attempted")
     )
+    # Phase A (docs/ROADMAP.md): the latest BLS<->TLS rank-correlation diagnostic
+    # (`tls_correlation.py`/`ensure_tls_correlation_check`) for this run's scope. `checked=False`
+    # (the default) means no check has EVER run for this scope -- distinct from a check having run
+    # but `kendall_tau` being None (fewer than 2 scoreable joined items), which `checked=True`
+    # with `kendall_tau=None` represents. `check_age_generations` is None whenever either the
+    # check's own `generation` is NULL (every Phase A run: standalone, not tied to a live
+    # generation) or this run has no recorded generation yet -- an age is only meaningful once
+    # Phase B (gated, not built by this change) starts tagging checks with a generation.
+    tls_correlation_checked: bool = False
+    tls_correlation_kendall_tau: float | None = None
+    tls_correlation_spearman_rho: float | None = None
+    tls_correlation_n_items: int | None = None
+    tls_correlation_check_age_generations: int | None = None
 
 
 def _total_cost_usd(conn: sqlite3.Connection, run_id: str) -> float:
@@ -457,6 +474,28 @@ def _champion_reeval_status(conn: sqlite3.Connection, run_id: str) -> ReevalGapS
     return classify_reeval_gap(dict(row))
 
 
+def _tls_correlation_check(conn: sqlite3.Connection, scope_key: str | None) -> dict | None:
+    """Latest `tls_correlation_checks` row for this run's scope (Phase A, docs/ROADMAP.md), or
+    None if no check has ever run for this scope -- including when the run predates the hash
+    migration and has no scope_key at all. `build_run_health_report`'s "never run" treatment
+    depends on this distinction, not a flag or silence."""
+    if scope_key is None:
+        return None
+    row = conn.execute(
+        "SELECT generation, n_items, kendall_tau, spearman_rho "
+        "FROM tls_correlation_checks WHERE scope_key = ? ORDER BY id DESC LIMIT 1",
+        (scope_key,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _current_generation(conn: sqlite3.Connection, run_id: str) -> int | None:
+    row = conn.execute(
+        "SELECT MAX(generation) AS g FROM generations WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    return row["g"] if row is not None else None
+
+
 def build_run_health_report(
     db_path: Path,
     run_id: str,
@@ -477,6 +516,8 @@ def build_run_health_report(
         top2_parent_share = _top2_parent_share(conn, run_id)
         runtime_percentiles = _runtime_percentiles(conn, run_id)
         champion_reeval = _champion_reeval_status(conn, run_id)
+        tls_check = _tls_correlation_check(conn, scope_key)
+        current_generation = _current_generation(conn, run_id)
     finally:
         conn.close()
 
@@ -570,6 +611,30 @@ def build_run_health_report(
             "promotion_attempts.gate_infra_error for detail"
         )
 
+    # Phase A (docs/ROADMAP.md): surface the BLS<->TLS rank-correlation diagnostic the same way
+    # champion_reeval and the promotion gate are surfaced above -- must be visible, not just
+    # queryable by hand. A low tau is a flag for human review, not an automatic gate change (the
+    # stage-2 gate/generation-0 seeding stay BLS-relative regardless -- see this plan's explicit
+    # non-goals).
+    if tls_check is not None and tls_check["kendall_tau"] is not None:
+        tau = tls_check["kendall_tau"]
+        if tau < TLS_CORRELATION_LOW_FLAG:
+            flags.append(
+                f"TLS CORRELATION LOW: BLS-vs-TLS Kendall's tau {tau:.3f} is below "
+                f"{TLS_CORRELATION_LOW_FLAG:.1f} on this scope's validation universe -- the "
+                "stage-2 gate's BLS-relative selection pressure may be diverging from the "
+                "endpoint's TLS-relative confirmatory metric. This is a flag for human review, "
+                "not an automatic gate change."
+            )
+
+    tls_correlation_check_age_generations = None
+    if (
+        tls_check is not None
+        and tls_check["generation"] is not None
+        and current_generation is not None
+    ):
+        tls_correlation_check_age_generations = current_generation - tls_check["generation"]
+
     return RunHealthReport(
         run_id=run_id,
         scope_key=scope_key,
@@ -585,6 +650,11 @@ def build_run_health_report(
         budget_proximity_warnings=budget_proximity_warnings,
         flags=flags,
         champion_reeval=champion_reeval,
+        tls_correlation_checked=tls_check is not None,
+        tls_correlation_kendall_tau=tls_check["kendall_tau"] if tls_check is not None else None,
+        tls_correlation_spearman_rho=tls_check["spearman_rho"] if tls_check is not None else None,
+        tls_correlation_n_items=tls_check["n_items"] if tls_check is not None else None,
+        tls_correlation_check_age_generations=tls_correlation_check_age_generations,
     )
 
 
@@ -623,6 +693,28 @@ def format_report(report: RunHealthReport) -> str:
         lines.append(f"  Champion reeval gap: {cr.gap:+.4f} (reeval_fitness - fitness)")
     else:
         lines.append("  Champion reeval: ok (no gap computed)")
+    if not report.tls_correlation_checked:
+        lines.append("  TLS correlation check: never run")
+    else:
+        tau_text = (
+            f"{report.tls_correlation_kendall_tau:.4f}"
+            if report.tls_correlation_kendall_tau is not None
+            else "n/a"
+        )
+        rho_text = (
+            f"{report.tls_correlation_spearman_rho:.4f}"
+            if report.tls_correlation_spearman_rho is not None
+            else "n/a"
+        )
+        age_text = (
+            f", generation {report.tls_correlation_check_age_generations:+d} vs current"
+            if report.tls_correlation_check_age_generations is not None
+            else ""
+        )
+        lines.append(
+            f"  TLS correlation check: Kendall's tau={tau_text}, Spearman's rho={rho_text}, "
+            f"n_items={report.tls_correlation_n_items}{age_text}"
+        )
     if report.runtime_percentiles:
         p = report.runtime_percentiles
         lines.append(

@@ -6,6 +6,7 @@ from meridia.evolution.run_health import (
     CACHE_FLAG_MIN_CALLS,
     CACHE_HIT_RATE_FLAG,
     DUPLICATE_EVAL_EVENTS_FLAG,
+    TLS_CORRELATION_LOW_FLAG,
     TOP2_PARENT_SHARE_FLAG,
     TRUNCATION_RATE_FLAG,
     build_run_health_report,
@@ -215,6 +216,108 @@ def test_champion_reeval_negative_gap_flagged(store, db_path):
     assert report.champion_reeval.gap == pytest.approx(-0.20)
     assert any("REEVAL GAP" in f for f in report.flags)
     assert "REEVAL GAP" in format_report(report)
+
+
+def test_tls_correlation_never_run_is_informational_not_flagged(store, db_path):
+    """No tls_correlation_checks row has ever been inserted for this scope: the report must show
+    an explicit 'never run' informational line, distinct from both a flag and silence -- same
+    treatment champion_reeval's never_attempted state gets."""
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh",
+        funnel_config_hash="fh",
+    )
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert report.tls_correlation_checked is False
+    assert report.tls_correlation_kendall_tau is None
+    assert not any("TLS CORRELATION" in f for f in report.flags)
+    assert "TLS correlation check: never run" in format_report(report)
+
+
+def test_tls_correlation_low_tau_flags_and_renders_numeric_line(store, db_path):
+    """A seeded low Kendall's tau below TLS_CORRELATION_LOW_FLAG must trip a flag AND the numeric
+    tau/rho/n_items must still render in format_report's plain informational line -- the flag is a
+    review tripwire, not a replacement for showing the actual number."""
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh",
+        funnel_config_hash="fh",
+    )
+    low_tau = TLS_CORRELATION_LOW_FLAG - 0.1
+    store.insert_tls_correlation_check(
+        None,
+        "mh:fh:42",
+        None,
+        8,
+        2,
+        2,
+        2,
+        0.25,
+        0.5,
+        low_tau,
+        0.5,
+        0.2,
+        0.6,
+        "bls-key",
+        "tls-key",
+    )
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert report.tls_correlation_checked is True
+    assert report.tls_correlation_kendall_tau == pytest.approx(low_tau)
+    assert any("TLS CORRELATION LOW" in f for f in report.flags)
+    rendered = format_report(report)
+    assert f"Kendall's tau={low_tau:.4f}" in rendered
+    assert "n_items=8" in rendered
+
+
+def test_tls_correlation_healthy_tau_not_flagged(store, db_path):
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh",
+        funnel_config_hash="fh",
+    )
+    healthy_tau = TLS_CORRELATION_LOW_FLAG + 0.3
+    store.insert_tls_correlation_check(
+        None,
+        "mh:fh:42",
+        None,
+        8,
+        2,
+        2,
+        2,
+        0.8,
+        0.01,
+        healthy_tau,
+        0.01,
+        0.7,
+        0.9,
+        "bls-key",
+        "tls-key",
+    )
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert report.tls_correlation_checked is True
+    assert not any("TLS CORRELATION LOW" in f for f in report.flags)
 
 
 def test_champion_reeval_stale_after_representative_swap_flagged(store, db_path):

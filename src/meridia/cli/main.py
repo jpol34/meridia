@@ -691,6 +691,99 @@ def benchmark_reference(
         )
 
 
+@app.command(name="tls-correlation-check")
+def tls_correlation_check_command(
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/meridia/datasets/smoke.json"), help="Manifest produced by prepare-data"
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
+    funnel_config_path: Path = typer.Option(
+        Path("configs/funnel.yaml"), "--funnel-config", help="Staged funnel config YAML"
+    ),
+    selection_config_path: Path = typer.Option(
+        Path("configs/selection.yaml"), "--selection-config", help="Archive-selection dials YAML"
+    ),
+    seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
+    workers: int = typer.Option(
+        os.cpu_count() or 4,
+        "--workers",
+        help="Per-star process pool size for the BLS baseline + TLS reference benchmark passes "
+        "(each star is independent; pass 1 for the original serial behavior)",
+    ),
+    force_recompute: bool = typer.Option(
+        False,
+        "--force-recompute",
+        help="Bypass the BLS baseline-cache and TLS reference-cache reads and recompute both "
+        "row sets from scratch (does not overwrite an already-persisted cache row).",
+    ),
+) -> None:
+    """Diagnostic-only (Phase A, docs/ROADMAP.md). Measures BLS-rank vs TLS-rank correlation on
+    the validation split's injected universe by joining the two already-cache-shaped row sets
+    `ensure_baseline_rows`/`ensure_reference_rows` independently produce -- NOT a new
+    per-candidate TLS evaluation path. No LLM calls, no archive/prompt side effects (never calls
+    Archive.insert, never touches the archive or candidates tables at all)."""
+    from meridia.evolution.funnel import _PreparedStarCache
+    from meridia.evolution.loop import ensure_tls_correlation_check
+
+    funnel_config = load_funnel_config(funnel_config_path)
+    selection_config = (
+        load_selection_config(selection_config_path)
+        if selection_config_path.exists()
+        else SelectionConfig()
+    )
+    manifest = DatasetManifest.load(dataset_manifest)
+    store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
+    store.init_schema()
+
+    stats = ensure_tls_correlation_check(
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        _PreparedStarCache(),
+        selection_config,
+        log=lambda msg: typer.echo(msg),
+        max_workers=workers,
+        force_recompute=force_recompute,
+    )
+    store.close()
+
+    typer.echo(
+        f"\nn_items={stats.n_items} (weak={stats.n_items_weak}, moderate={stats.n_items_moderate}, "
+        f"easy={stats.n_items_easy}, control={stats.n_items_control}, "
+        f"real_far={stats.n_items_real_far}) -- n_items covers the FULL joined stage3 row "
+        "universe, not just the three named difficulty tiers"
+    )
+    if stats.n_items_dropped_asymmetric:
+        typer.echo(
+            f"{stats.n_items_dropped_asymmetric} row(s) present on only one side of the BLS/TLS "
+            "row sets were dropped from the join (see log above)"
+        )
+    if stats.kendall_tau is not None:
+        typer.echo(
+            f"Kendall's tau (headline): {stats.kendall_tau:.4f} (p={stats.kendall_pvalue:.4f})"
+        )
+    else:
+        typer.echo("Kendall's tau: n/a (fewer than 2 scoreable joined items)")
+    if stats.spearman_rho is not None:
+        typer.echo(
+            f"Spearman's rho (secondary): {stats.spearman_rho:.4f} (p={stats.spearman_pvalue:.4f})"
+        )
+    else:
+        typer.echo("Spearman's rho: n/a (fewer than 2 scoreable joined items)")
+    if stats.weak_case_spearman_rho is not None:
+        typer.echo(f"Weak-case Spearman's rho: {stats.weak_case_spearman_rho:.4f}")
+    else:
+        typer.echo("Weak-case Spearman's rho: n/a (fewer than 2 scoreable weak-case items)")
+    if stats.recovery_concordance is not None:
+        typer.echo(
+            f"Recovery concordance (BLS/TLS matched-FPR pass/fail agreement): {stats.recovery_concordance:.1%}"
+        )
+    else:
+        typer.echo("Recovery concordance: n/a (one or both matched-FPR thresholds undefined)")
+
+
 @app.command(name="evaluate-holdout")
 def evaluate_holdout(
     dataset_manifest: Path = typer.Option(
