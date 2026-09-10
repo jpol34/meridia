@@ -304,6 +304,41 @@ def test_background_eb_prior_never_collapses_to_zero_without_neighbours():
 # --------------------------------------------------------------------------------------------
 
 
+def test_vet_candidate_wires_the_lookups_and_degrades_on_total_outage(monkeypatch):
+    """The I/O wrapper must not raise when BOTH lookups fail: it degrades to solar defaults, no
+    neighbours, a forced-False credibility flag, and warnings describing both degradations.
+    Mocked at the astroquery boundary -- no live MAST call."""
+    from astroquery.mast import Catalogs
+
+    def _explode(*args, **kwargs):
+        raise RuntimeError("network unavailable in test")
+
+    monkeypatch.setattr(Catalogs, "query_criteria", staticmethod(_explode), raising=False)
+    monkeypatch.setattr(Catalogs, "query_object", staticmethod(_explode), raising=False)
+
+    result = fpp_module.vet_candidate(_candidate(900.0), "12345")
+
+    assert result.stellar_params.source == "solar_default"
+    assert result.nearby_stars_considered == []
+    assert result.is_credible_candidate is False
+    assert any("SOLAR DEFAULT" in w for w in result.warnings)
+    assert any("no nearby stars supplied" in w for w in result.warnings)
+
+
+def test_unusable_hand_built_stellar_params_warn_rather_than_silently_substituting():
+    params = StellarParams(
+        tic_id="1",
+        radius_rsun=None,
+        mass_msun=None,
+        teff_k=None,
+        tmag=None,
+        crowdsap=0.9,
+        source="tic_catalog",
+    )
+    result = compute_fpp(_candidate(900.0), params, [])
+    assert any("radius/mass unusable" in w for w in result.warnings)
+
+
 def test_missing_depth_is_rejected():
     candidate = Candidate(period_days=5.0, epoch_btjd=1500.0, duration_days=0.1, score=1.0, rank=1)
     with pytest.raises(ValueError, match="depth_ppm"):
