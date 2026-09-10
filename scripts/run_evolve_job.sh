@@ -100,7 +100,7 @@ if [ "${RUN_MODE}" = "replay" ]; then
     exec bash "$(dirname "$0")/run_replay_job.sh"
 fi
 
-# Five more dispatch modes, all sharing `replay`'s central safety property: ZERO LLM calls, so
+# Six more dispatch modes, all sharing `replay`'s central safety property: ZERO LLM calls, so
 # Anthropic spend is exactly $0.00 and they bill Railway compute only.
 #   benchmark            -- scripts/benchmark_eval_throughput.py inside the real container. The
 #                            only way to answer "does this change move how many evals cross the
@@ -114,6 +114,10 @@ fi
 #   quality-gap-check    -- diagnostic (PR #110): measure this pipeline's real cadence-exclusion
 #                            overlap with injected transit windows. Also writes back to
 #                            STATE_RELEASE_TAG, same reasoning as tls-correlation-check.
+#   gap-recall-impact    -- diagnostic (PR #112): measure how much recall would shift if
+#                            gap-affected items were excluded/down-weighted from scoring. Reads
+#                            already-cached rows only -- expect seconds to low minutes, not hours.
+#                            Also writes back to STATE_RELEASE_TAG.
 # The two build modes must run in a container because CacheManifestEntry.local_path is absolute
 # and float scores can differ in their last digits across architectures.
 if [ "${RUN_MODE}" = "benchmark" ]; then
@@ -141,8 +145,13 @@ if [ "${RUN_MODE}" = "quality-gap-check" ]; then
     exec bash "$(dirname "$0")/run_quality_gap_check_job.sh"
 fi
 
+if [ "${RUN_MODE}" = "gap-recall-impact" ]; then
+    echo "[run_evolve_job] RUN_MODE='gap-recall-impact' -- dispatching to run_gap_recall_impact_job.sh (zero LLM calls, diagnostic, PR #112)"
+    exec bash "$(dirname "$0")/run_gap_recall_impact_job.sh"
+fi
+
 if [ "${RUN_MODE}" != "evolve" ]; then
-    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not one of: evolve, replay, benchmark, build-star-cache, build-baseline-seed, tls-correlation-check, quality-gap-check) -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job."
+    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not one of: evolve, replay, benchmark, build-star-cache, build-baseline-seed, tls-correlation-check, quality-gap-check, gap-recall-impact) -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job."
     exit 0
 fi
 
