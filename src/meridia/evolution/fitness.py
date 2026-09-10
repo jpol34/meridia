@@ -52,10 +52,15 @@ CONTROL_CASE = "control"
 REAL_FAR_CASE_LABEL = "real_far"
 
 # The real-noise false-alarm rate at which `far_penalty` reaches zero. Calibrated, not guessed:
-# an offline replay of all 278 archived stage3 candidates against this exact real_far battery
-# measured the `far_real` distribution first, and this cap was chosen against it so that the
-# fraction of currently-scoring candidates driven to F'=0 stays in the range Phase 5.5-F's
-# preregistered decision rule allows. See the PR for the measured value.
+# an offline replay of the archived stage3 candidates against this exact real_far battery measured
+# the `far_real` distribution BEFORE any of this wiring was written, and the cap was chosen against
+# it under Phase 5.5-F's preregistered rule on `z` (the fraction of currently-scoring candidates
+# driven to F'=0). Measured z = 0.247 at n=75 (0.32 at n=30, 0.26 at n=63), identical under both
+# threshold conventions.
+#
+# The full evidence is preserved in `docs/notes/real_far_calibration/` and is IRREPRODUCIBLE: it
+# was measured against the pre-5.5-C archive, which has since been wiped. Re-deriving this constant
+# means re-running the replay against whatever population then exists, not recovering these numbers.
 FAR_CAP = 0.50
 
 
