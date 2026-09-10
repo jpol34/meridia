@@ -46,6 +46,7 @@ testpaths = ["tests"]
 markers = [
     "slow: statistical simulations that take ~10s+; deselect with -m 'not slow'",
     "live: makes real, billed Anthropic API calls; opt in with MERIDIA_LIVE_LLM_TESTS=1 (an API key alone does NOT opt in) and select with -m live",
+    "live_network: makes real, unbilled network calls to MAST/astroquery for Phase 6.0 vetting validation; opt in with MERIDIA_LIVE_NETWORK_TESTS=1 (mirrors the `live` marker's opt-in convention) and select with -m live_network",
 ]
 
 [tool.ruff]
