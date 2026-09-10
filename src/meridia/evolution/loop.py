@@ -1965,7 +1965,14 @@ def _run_evolution_locked(
     )
     scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
     universe = item_universe_from_rows([baseline_val_rows])
-    archive = Archive(store, scope_key, universe, selection, seed)
+    archive = Archive(
+        store,
+        scope_key,
+        universe,
+        selection,
+        seed,
+        require_real_far=funnel_config.real_far_enabled,
+    )
     baseline_scored = archive.seed_baseline(baseline_val_rows, run_id)
     _log(
         f"Archive: {len(archive.sampleable())} cluster(s); baseline F(q={selection.q})="
