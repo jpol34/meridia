@@ -124,6 +124,11 @@ src/meridia/
                         building), loop.py (the generation loop, champion promotion),
                         carry_over.py (re-seeds a new archive scope from an old scope's surviving
                         representatives across a manifest/funnel-config/seed change)
+    vetting/          stellar_params.py (TIC catalog + nearby-star lookups; the only
+                        network-touching module here, fail-open to a loud solar default),
+                        fpp.py (TRICERATOPS-inspired FPP/NFPP false-positive statistic for a
+                        single/few-transit candidate — pure, no folding required; standalone
+                        library code, deliberately NOT wired into the evolution loop)
     utils/            timing.py (Timer / RunStats — wall/CPU/peak-memory)
     serve/            app.py (FastAPI REST + WebSocket API over the live evolve.db), queries.py
                         (read-only SQLite queries, isolated from EvolutionStore's writer
