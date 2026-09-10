@@ -4,8 +4,28 @@ data gap (`data/quality_gaps.py`) were excluded or down-weighted from scoring. F
 #110's quality-gap diagnostic, which found 76-79% of stars have >=50% of observed transits
 gap-affected on the real dataset -- this module turns that finding into a NUMBER (a go/no-go
 input for a later, separate decision about whether to build a real scoring-path fix), by joining
-`quality_gap_checks` rows against an already-computed BLS/TLS reference row set and recomputing
-recall under an "exclude gap-affected items" and a "down-weight by 1 - fraction_affected" variant.
+an already-computed BLS/TLS reference row set against FRESH, per-row transit-gap-overlap computed
+at join time and recomputing recall under an "exclude gap-affected items" and a "down-weight by
+1 - fraction_affected" variant.
+
+FOUNDATIONAL REDESIGN (2026-09, PR #110/#112 follow-up -- fixes a real bug found by a real
+Railway run): this module used to join against `quality_gap_checks` rows precomputed by `meridia
+quality-gap-check --seed 42` -- ONE hardcoded injection seed. But real stage3 scoring evaluates
+each star/case with 8 different per-item seeds (`seed + 1000*i for i in
+range(funnel_config.stage3_injection_seeds)`, confirmed at `evolution/loop.py`/
+`evolution/funnel.py`), so that join only ever matched ~12.5% (1-in-8) of real scored rows --
+87.5% silently read as "no gap data," making this diagnostic's verdict untrustworthy regardless of
+how the numbers looked. The fix: every scored row already carries its own real `seed` and real
+`injected_rp_rs` field (confirmed at `funnel.py:815,841,979,1031`). `build_gap_lookup_for_rows`
+(below) computes each row's transit-gap-overlap FRESH, using THAT row's own real seed and real
+`injected_rp_rs` -- making the geometry-seed and the row's-actual-seed the same value by
+construction, so coverage is 100% structurally, not a matter of guessing the right seed list.
+`data/quality_gaps.py` (and `meridia quality-gap-check`) is KEPT, but only for
+`run_health.py`'s informational gap-INTERVAL summary -- it is NOT read by this module anymore;
+see that module's docstring. Any `gap_recall_impact_checks`/`quality_gap_checks` rows from before
+this redesign are stale history from the old (buggy, single-seed) computation -- inert, not
+trustworthy, not read by anything after this change; a real re-run is required for a trustworthy
+verdict.
 
 SCOPE NOTE: this diagnostic is scoped to BLS/TLS-REFERENCE recall (both are candidate-independent,
 run uniformly across every star via `run_baseline_benchmark`/`ensure_reference_rows`), not
@@ -33,9 +53,21 @@ boundary as inert data).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from meridia.data.quality_gaps import DEFAULT_AGGREGATE_FLAG_FRACTION
+import numpy as np
+
+from meridia.data.quality_gaps import (
+    DEFAULT_AGGREGATE_FLAG_FRACTION,
+    DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
+    QualityGapIntervals,
+    TransitGapOverlapResult,
+    compute_quality_gap_intervals,
+    compute_transit_gap_overlap,
+    load_raw_quality_lightcurve,
+)
 from meridia.evolution.fitness import (
     DISPLAY_CASES,
     FITNESS_CASES,
@@ -43,6 +75,11 @@ from meridia.evolution.fitness import (
     thresholded_recall_by_case,
 )
 from meridia.evolution.statistics import bootstrap_recall_ci
+from meridia.injection.sampling import (
+    _transit_duration_days,
+    impact_parameter_from_inclination,
+    sample_base_params,
+)
 
 # Verdict thresholds on |delta| = |recall_excluded - recall_baseline|.
 DELTA_NOISE_THRESHOLD = 0.02  # 2 percentage points
@@ -55,12 +92,13 @@ MIN_UNIQUE_STARS_SOFT_WARNING = 15
 
 def _row_key(row: dict, *, sector_field: str, case_field: str) -> tuple[str, int | None, int, str]:
     """(tic_id, resolved_sector, seed, case) -- the join key shared between baseline/reference
-    cache rows (own column names `sector`/`case`) and `quality_gap_checks` rows (own column names
-    `resolved_sector`/`case_label`). `sector_field`/`case_field` name which of the two naming
-    conventions `row` uses, so this one function builds a consistent key from BOTH sides of the
-    join -- callers pass `sector_field="sector", case_field="case"` for baseline/reference rows
-    and `sector_field="resolved_sector", case_field="case_label"` for quality_gap_checks rows (see
-    `compute_gap_recall_impact`)."""
+    cache rows (own column names `sector`/`case`) and this module's own freshly-computed gap
+    lookup (own column names `resolved_sector`/`case_label`, matching what `quality_gap_checks`
+    rows used to use, kept for continuity). `sector_field`/`case_field` name which of the two
+    naming conventions `row` uses, so this one function builds a consistent key from BOTH sides of
+    the join -- callers pass `sector_field="sector", case_field="case"` for baseline/reference
+    rows and `sector_field="resolved_sector", case_field="case_label"` for the gap lookup (see
+    `compute_gap_recall_impact`/`build_gap_lookup_for_rows`)."""
     return (
         row.get("tic_id"),
         row.get(sector_field),
@@ -69,35 +107,185 @@ def _row_key(row: dict, *, sector_field: str, case_field: str) -> tuple[str, int
     )
 
 
-def _build_gap_lookup(quality_gap_rows: list[dict]) -> dict[tuple, dict]:
-    """quality_gap_checks rows keyed by `_row_key` (resolved_sector/case_label naming). Rows with
-    `case_label IS NULL` (the gap-interval-only row `_persist_star_check` writes per star) are
-    excluded -- they carry no `fraction_transits_affected` at all and would collide with a real
-    per-case row's key only by accident (case_label None vs a real case string never matches
-    anyway), included here only for clarity."""
-    lookup: dict[tuple, dict] = {}
-    for row in quality_gap_rows:
-        if row.get("case_label") is None:
+@dataclass
+class StarGapContext:
+    """One star's loaded raw light-curve time baseline (cleaned) and quality-gap intervals --
+    everything `compute_row_gap_overlap` needs to compute transit-overlap for ANY seed/case/rp_rs
+    combination for this star, without re-touching disk. Built once per unique (tic_id, sector) by
+    `build_gap_lookup_for_rows`, then reused across every row for that star (a star can have up to
+    24 rows -- 8 seeds x up to 3 injected case tiers)."""
+
+    tic_id: str
+    resolved_sector: int | None
+    time_clean: np.ndarray
+    gaps: QualityGapIntervals
+
+
+def load_star_gap_context(
+    tic_id: str,
+    resolved_sector: int | None,
+    manifest,  # meridia.data.cache.CacheManifest -- ALREADY CONSTRUCTED by the caller, see below
+    cache_dir: Path,
+) -> StarGapContext | None:
+    """Returns None (caller logs+skips) on a missing cache entry or unreadable file -- mirrors
+    `quality_gaps.py::_check_one_star`'s resilience (a bad star must not abort the whole run).
+
+    Loads the raw FITS path via `manifest.find`, then: `lightkurve.read` + `clean_light_curve`
+    (reused from `preprocessing.clean`, NOT duplicated) for `time_clean`, and
+    `load_raw_quality_lightcurve` + `compute_quality_gap_intervals` (reused from
+    `data/quality_gaps.py`, NOT duplicated) for `gaps`.
+
+    CRITICAL: `manifest` must be an already-constructed `CacheManifest`, passed in by the caller
+    (`build_gap_lookup_for_rows` constructs exactly ONE for the whole invocation) -- NOT
+    constructed fresh here per star. This exact bug (reconstructing `CacheManifest` per star, each
+    construction re-acquiring a cross-process advisory lock and re-parsing the whole
+    manifest.json) was already found and fixed once in `quality_gaps.py`'s sibling code path
+    (`run_quality_gap_sweep`/`_check_one_star`) -- do not reintroduce it here."""
+    from meridia.preprocessing.clean import clean_light_curve
+
+    if resolved_sector is None:
+        return None
+
+    entry = manifest.find(tic_id, resolved_sector)
+    if entry is None or not Path(entry.local_path).exists():
+        return None
+
+    import lightkurve as lk
+
+    lc = lk.read(entry.local_path)
+    time_clean, _flux, _flux_err, _report = clean_light_curve(lc)
+
+    time_raw, quality_raw = load_raw_quality_lightcurve(entry.local_path)
+    gaps = compute_quality_gap_intervals(time_raw, quality_raw)
+
+    return StarGapContext(
+        tic_id=tic_id,
+        resolved_sector=resolved_sector,
+        time_clean=time_clean,
+        gaps=gaps,
+    )
+
+
+def compute_row_gap_overlap(
+    ctx: StarGapContext,
+    seed: int,
+    case_label: str,
+    rp_rs: float,
+    overlap_threshold_transit_durations: float = DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
+) -> TransitGapOverlapResult:
+    """Pure given `ctx` (already-loaded `time_clean`/`gaps`) -- computes ONE row's transit-gap
+    overlap using THAT row's own real `seed` and real `rp_rs` (read by the caller directly off the
+    row's own `injected_rp_rs` field -- NEVER re-derived from a static case-label table; see
+    `build_gap_lookup_for_rows`'s docstring for why).
+
+    Calls `sample_base_params(ctx.tic_id, ctx.time_clean, seed)` -> `impact_parameter_from_
+    inclination` -> `_transit_duration_days(..., rp_rs)` -> `compute_transit_gap_overlap`.
+
+    CRITICAL: observation window MUST be `ctx.time_clean[0]`/`ctx.time_clean[-1]` (the
+    cleaned/masked array's bounds), NOT any raw/unmasked array's bounds -- this is deliberate,
+    matching a previously-fixed bug (an earlier version of `quality_gaps.py` used the wrong,
+    wider raw-array bounds, inflating `n_transits_observed` and biasing
+    `fraction_transits_affected` downward). Do not regress this."""
+    base_params = sample_base_params(ctx.tic_id, ctx.time_clean, seed)
+    b = impact_parameter_from_inclination(
+        base_params.a_rs, base_params.inclination_deg, base_params.ecc, base_params.w_deg
+    )
+    duration_days = _transit_duration_days(
+        base_params.period_days,
+        base_params.a_rs,
+        b,
+        rp_rs,
+        base_params.ecc,
+        base_params.w_deg,
+    )
+    observation_start = float(ctx.time_clean[0])
+    observation_end = float(ctx.time_clean[-1])
+    return compute_transit_gap_overlap(
+        ctx.gaps,
+        observation_start,
+        observation_end,
+        base_params.t0_btjd,
+        base_params.period_days,
+        duration_days,
+        case_label,
+        rp_rs,
+        overlap_threshold_transit_durations,
+    )
+
+
+def build_gap_lookup_for_rows(
+    rows: list[dict],
+    cache_dir: Path,
+    overlap_threshold_transit_durations: float = DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
+    log: Callable[[str], None] = lambda _msg: None,
+) -> dict[tuple, TransitGapOverlapResult]:
+    """Constructs ONE `CacheManifest(cache_dir)` for this call (never one per star -- see
+    `load_star_gap_context`'s docstring on why that matters). For every unique (tic_id, sector) in
+    `rows`: loads `load_star_gap_context` once, cached in a dict for the rest of this call. For
+    every row with `injected_rp_rs is not None` (control/real_far rows have no injected transit to
+    check overlap for, so they're skipped) whose star context loaded successfully: computes
+    `compute_row_gap_overlap` using THAT row's own `seed`/`case`/`injected_rp_rs` -- `rp_rs` comes
+    directly from `row["injected_rp_rs"]`, NEVER looked up from a static `DEFAULT_CASES`/case-label
+    table (that would be exactly the class of drift-between-a-hardcoded-reference-and-the-row's-
+    actual-real-value bug this whole redesign exists to eliminate).
+
+    Returns a dict keyed `(tic_id, sector, seed, case)` -- same shape `_row_key` already produces
+    -- ready for the join. Rows whose star failed to load are logged (not silently dropped) and
+    simply absent from the returned dict; the caller's existing `n_no_gap_data` accounting (in
+    `_exclude_gap_affected`/`_downweighted_recall`) already handles "key not in lookup" correctly.
+
+    Sequential, not parallelized -- matches `quality_gaps.py::run_quality_gap_sweep`'s existing
+    style (see this module's non-goals)."""
+    from meridia.data.cache import CacheManifest
+
+    manifest = CacheManifest(cache_dir)
+
+    star_contexts: dict[tuple, StarGapContext | None] = {}
+    lookup: dict[tuple, TransitGapOverlapResult] = {}
+
+    for row in rows:
+        if row.get("injected_rp_rs") is None:
+            continue  # control/real_far row -- no injected transit to check overlap for
+
+        tic_id = row.get("tic_id")
+        sector = row.get("sector")
+        star_key = (tic_id, sector)
+
+        if star_key not in star_contexts:
+            ctx = load_star_gap_context(tic_id, sector, manifest, cache_dir)
+            if ctx is None:
+                log(f"SKIP TIC {tic_id} sector {sector}: star gap context failed to load")
+            star_contexts[star_key] = ctx
+        ctx = star_contexts[star_key]
+        if ctx is None:
             continue
-        key = _row_key(row, sector_field="resolved_sector", case_field="case_label")
-        lookup[key] = row
+
+        seed = row.get("seed")
+        case_label = row.get("case")
+        rp_rs = row["injected_rp_rs"]
+        result = compute_row_gap_overlap(
+            ctx, seed, case_label, rp_rs, overlap_threshold_transit_durations
+        )
+        key = _row_key(row, sector_field="sector", case_field="case")
+        lookup[key] = result
+
     return lookup
 
 
 def _exclude_gap_affected(
     rows: list[dict],
-    gap_lookup: dict[tuple, dict],
+    gap_lookup: dict[tuple, TransitGapOverlapResult],
     min_fraction_to_exclude: float,
 ) -> tuple[list[dict], int, int]:
     """Returns `(filtered_rows, n_no_gap_data, n_zero_transits_observed)`.
 
-    A row with no matching `quality_gap_checks` entry passes through UNCHANGED (not dropped, not
-    treated as excluded) -- counted in `n_no_gap_data`, not silently absorbed into the excluded or
-    kept count without a trace. A row whose matching entry has `fraction_transits_affected is
-    None` (i.e. `n_transits_observed == 0` in the gap check) ALSO passes through unchanged,
-    counted separately in `n_zero_transits_observed` -- `None` is NOT the same as `0.0` and must
-    never be treated as "not affected" (that would silently keep a row this diagnostic has no
-    actual overlap measurement for, as if it had been checked and cleared)."""
+    A row with no matching gap-lookup entry passes through UNCHANGED (not dropped, not treated as
+    excluded) -- counted in `n_no_gap_data`, not silently absorbed into the excluded or kept count
+    without a trace. A row whose matching entry has `fraction_transits_affected is None` (i.e.
+    `n_transits_observed == 0` in the gap check) ALSO passes through unchanged, counted separately
+    in `n_zero_transits_observed` -- `None` is NOT the same as `0.0` and must never be treated as
+    "not affected" (that would silently keep a row this diagnostic has no actual overlap
+    measurement for, as if it had been checked and cleared)."""
     filtered: list[dict] = []
     n_no_gap_data = 0
     n_zero_transits_observed = 0
@@ -108,7 +296,7 @@ def _exclude_gap_affected(
             n_no_gap_data += 1
             filtered.append(row)
             continue
-        fraction = gap_row.get("fraction_transits_affected")
+        fraction = gap_row.fraction_transits_affected
         if fraction is None:
             n_zero_transits_observed += 1
             filtered.append(row)
@@ -121,14 +309,14 @@ def _exclude_gap_affected(
 
 def _downweighted_recall(
     case_rows: list[dict],
-    gap_lookup: dict[tuple, dict],
+    gap_lookup: dict[tuple, TransitGapOverlapResult],
     tau: float,
 ) -> float | None:
     """Weighted recall over `case_rows`, weight = `1 - fraction_transits_affected` per row. A row
-    with no matching `quality_gap_checks` entry, or whose match has `fraction_transits_affected
-    is None`, gets weight 1.0 -- conservative: it does not invent an exclusion/down-weight for an
-    item this diagnostic has no actual overlap measurement for. Returns `None` if total weight is
-    0 (every row's weight collapsed to 0, i.e. every row is fully gap-affected)."""
+    with no matching gap-lookup entry, or whose match has `fraction_transits_affected is None`,
+    gets weight 1.0 -- conservative: it does not invent an exclusion/down-weight for an item this
+    diagnostic has no actual overlap measurement for. Returns `None` if total weight is 0 (every
+    row's weight collapsed to 0, i.e. every row is fully gap-affected)."""
     from meridia.evolution.fitness import _row_recovered
 
     total_weight = 0.0
@@ -136,7 +324,7 @@ def _downweighted_recall(
     for row in case_rows:
         key = _row_key(row, sector_field="sector", case_field="case")
         gap_row = gap_lookup.get(key)
-        fraction = None if gap_row is None else gap_row.get("fraction_transits_affected")
+        fraction = None if gap_row is None else gap_row.fraction_transits_affected
         weight = 1.0 if fraction is None else max(0.0, 1.0 - fraction)
         total_weight += weight
         if _row_recovered(row, tau):
@@ -203,15 +391,17 @@ def _unique_stars(rows: list[dict]) -> int:
 
 def compute_gap_recall_impact(
     rows: list[dict],
-    quality_gap_rows: list[dict],
+    gap_lookup: dict[tuple, TransitGapOverlapResult],
     q: float,
     detector_name: str,
     seed: int,
     min_fraction_to_exclude: float = DEFAULT_AGGREGATE_FLAG_FRACTION,
 ) -> GapRecallImpactStats:
     """Pure function -- no I/O. `rows`: baseline_cache or reference_cache `val_raw_rows`, already
-    loaded by the caller. `quality_gap_rows`: `store.iter_quality_gap_checks(seed=...)` rows,
-    already loaded by the caller.
+    loaded by the caller. `gap_lookup`: pre-built by the caller via `build_gap_lookup_for_rows`
+    (the only I/O-touching piece besides the CLI/store) -- this function's own logic is unchanged
+    by the redesign, only its second argument's provenance (freshly computed per-row, keyed the
+    same way a precomputed `quality_gap_checks` join used to be) changed.
 
     Baseline `tau`/recall reuse `fitness.py::matched_fpr_threshold`/`thresholded_recall_by_case`
     directly, UNMODIFIED -- computed once, over the full (unfiltered) `rows`, and shared by every
@@ -234,8 +424,6 @@ def compute_gap_recall_impact(
     directly gating `bootstrap_viable` -- it's a softer, informational floor a caller/printer may
     choose to surface separately; only the hard `>= 2` floor participates in `_verdict`'s
     precedence rule."""
-    gap_lookup = _build_gap_lookup(quality_gap_rows)
-
     tau = matched_fpr_threshold(rows, q)
     baseline_recall_by_case = thresholded_recall_by_case(rows, q) if tau is not None else None
 

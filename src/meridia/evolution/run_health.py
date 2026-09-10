@@ -410,14 +410,14 @@ class RunHealthReport:
     # `run_id`. `checked=False` means the diagnostic has never been run against this DB at all.
     quality_gap_checked: bool = False
     quality_gap_n_stars_checked: int | None = None
-    quality_gap_n_stars_over_aggregate_threshold: int | None = None
+    # Gap-INTERVAL-only stats (seed-independent, as of the PR #110/#112 redesign -- see
+    # `data/quality_gaps.py`'s module docstring): this table no longer carries per-case
+    # transit-overlap rows at all, so there is no "n_stars_over_aggregate_threshold" to report
+    # here anymore. Transit-overlap impact now lives in `gap_recall_impact_checks`, surfaced
+    # separately (not by this function).
+    quality_gap_n_stars_with_any_gap: int | None = None
+    quality_gap_mean_fraction_cadences_excluded: float | None = None
     quality_gap_last_checked_at: str | None = None
-    # The exact overlap-threshold/seed `quality_gap_n_stars_over_aggregate_threshold` was filtered
-    # to (see `_quality_gap_summary`'s docstring) -- surfaced explicitly so `format_report`'s
-    # printed line states what was actually measured, rather than leaving a reader to assume it
-    # covers every sweep ever run against this DB.
-    quality_gap_over_threshold_overlap_threshold: float | None = None
-    quality_gap_over_threshold_seed: int | None = None
 
 
 def _total_cost_usd(conn: sqlite3.Connection, run_id: str) -> float:
@@ -508,27 +508,21 @@ def _tls_correlation_check(conn: sqlite3.Connection, scope_key: str | None) -> d
 
 def _quality_gap_summary(conn: sqlite3.Connection) -> dict | None:
     """Global summary of `quality_gap_checks` -- NOT scope-keyed, NOT run-keyed (see that table's
-    schema comment in `store.py`: it's a pure function of the cached raw FITS + injection seed +
-    case, independent of `funnel_config_hash` or any `evolve` run). None if the diagnostic has
-    never been run against this DB at all. Purely informational -- see `format_report`'s printed
-    line -- never contributes to `flags`.
+    schema comment in `store.py`: it's a pure function of the cached raw FITS, independent of
+    `funnel_config_hash` or any `evolve` run). None if the diagnostic has never been run against
+    this DB at all. Purely informational -- see `format_report`'s printed line -- never
+    contributes to `flags`.
 
-    `n_stars_over_threshold` is filtered to rows matching the DEFAULT `overlap_threshold_transit_
-    durations` and `seed` (`DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS`/`DEFAULT_SWEEP_SEED`,
-    `data/quality_gaps.py`), NOT a bare DB-wide count across every invocation. `insert_quality_gap_
-    check` has no dedup guard and every sweep's rows persist forever, so an exploratory sweep run
-    with a non-default `--overlap-threshold` (a wider window flags more transits as "overlapping")
-    or a different `--seed` (a different injection-parameter realization) would otherwise mix
-    indistinguishably into this count, permanently inflating it with no way to retract short of
-    manual DB deletion -- and a reader would have no way to tell an inflated exploratory number
-    from a real one. `n_stars` (the total-checked count) is intentionally left unfiltered, since it
-    is just "has this diagnostic ever run", not a threshold-sensitive aggregate."""
-    from meridia.data.quality_gaps import (
-        DEFAULT_AGGREGATE_FLAG_FRACTION,
-        DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
-        DEFAULT_SWEEP_SEED,
-    )
-
+    As of the PR #110/#112 redesign (`data/quality_gaps.py`'s module docstring), this table only
+    ever carries gap-INTERVAL-only rows (`case_label IS NULL`, `seed IS NULL`) -- transit-overlap
+    tiers no longer exist here at all (they moved to `gap_recall_impact_checks`, computed fresh
+    per invocation, not persisted per-star). So this summary reports gap-interval stats only:
+    `n_stars_with_any_gap` and `mean_fraction_cadences_excluded` (mirrors `data/quality_gaps.py`'s
+    own `format_quality_gap_sweep_summary`). A pre-redesign DB may still carry stale rows with a
+    non-NULL `case_label` from the old per-seed computation -- excluded here (`WHERE case_label IS
+    NULL`) since those numbers are no longer trustworthy (see that module's docstring); `n_stars`
+    (the total-checked count) is intentionally left unfiltered by that column, since it is just
+    "has this diagnostic ever run", not a case/seed-sensitive aggregate."""
     try:
         row = conn.execute(
             "SELECT COUNT(DISTINCT tic_id) AS n_stars, MAX(created_at) AS last_checked_at "
@@ -539,22 +533,20 @@ def _quality_gap_summary(conn: sqlite3.Connection) -> dict | None:
         return None
     if row is None or not row["n_stars"]:
         return None
-    over_threshold_row = conn.execute(
-        "SELECT COUNT(DISTINCT tic_id) AS n FROM quality_gap_checks "
-        "WHERE case_label IS NOT NULL AND fraction_transits_affected >= ? "
-        "AND overlap_threshold_transit_durations = ? AND seed = ?",
-        (
-            DEFAULT_AGGREGATE_FLAG_FRACTION,
-            DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
-            DEFAULT_SWEEP_SEED,
-        ),
+    interval_row = conn.execute(
+        "SELECT COUNT(DISTINCT tic_id) AS n_with_gap, "
+        "AVG(CAST(n_cadences_excluded AS REAL) / NULLIF(n_cadences_total, 0)) AS mean_fraction "
+        "FROM quality_gap_checks WHERE case_label IS NULL AND n_cadences_excluded > 0"
     ).fetchone()
     return {
         "n_stars": row["n_stars"],
         "last_checked_at": row["last_checked_at"],
-        "n_stars_over_threshold": over_threshold_row["n"] if over_threshold_row is not None else 0,
-        "over_threshold_overlap_threshold": DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
-        "over_threshold_seed": DEFAULT_SWEEP_SEED,
+        "n_stars_with_any_gap": interval_row["n_with_gap"] if interval_row is not None else 0,
+        "mean_fraction_cadences_excluded": (
+            interval_row["mean_fraction"]
+            if interval_row is not None and interval_row["mean_fraction"] is not None
+            else None
+        ),
     }
 
 
@@ -729,21 +721,16 @@ def build_run_health_report(
         quality_gap_n_stars_checked=(
             quality_gap_summary["n_stars"] if quality_gap_summary is not None else None
         ),
-        quality_gap_n_stars_over_aggregate_threshold=(
-            quality_gap_summary["n_stars_over_threshold"]
+        quality_gap_n_stars_with_any_gap=(
+            quality_gap_summary["n_stars_with_any_gap"] if quality_gap_summary is not None else None
+        ),
+        quality_gap_mean_fraction_cadences_excluded=(
+            quality_gap_summary["mean_fraction_cadences_excluded"]
             if quality_gap_summary is not None
             else None
         ),
         quality_gap_last_checked_at=(
             quality_gap_summary["last_checked_at"] if quality_gap_summary is not None else None
-        ),
-        quality_gap_over_threshold_overlap_threshold=(
-            quality_gap_summary["over_threshold_overlap_threshold"]
-            if quality_gap_summary is not None
-            else None
-        ),
-        quality_gap_over_threshold_seed=(
-            quality_gap_summary["over_threshold_seed"] if quality_gap_summary is not None else None
         ),
     )
 
@@ -808,17 +795,18 @@ def format_report(report: RunHealthReport) -> str:
     if not report.quality_gap_checked:
         lines.append("  Quality-gap check: never run (diagnostic only, not a gate)")
     else:
-        from meridia.data.quality_gaps import DEFAULT_AGGREGATE_FLAG_FRACTION
-
+        mean_frac_text = (
+            f"{report.quality_gap_mean_fraction_cadences_excluded:.1%}"
+            if report.quality_gap_mean_fraction_cadences_excluded is not None
+            else "n/a"
+        )
         lines.append(
-            f"  Quality-gap check (diagnostic only, not a gate): "
+            f"  Quality-gap check (diagnostic only, not a gate; gap-INTERVALS only -- "
+            f"transit-overlap impact is now `meridia gap-recall-impact`'s job, not this line's): "
             f"{report.quality_gap_n_stars_checked} star(s) checked across this DB (not "
-            f"scope-keyed), {report.quality_gap_n_stars_over_aggregate_threshold} at/above the "
-            f"{DEFAULT_AGGREGATE_FLAG_FRACTION:.0%} aggregate transit-overlap threshold on some "
-            f"case (measured at overlap_threshold="
-            f"{report.quality_gap_over_threshold_overlap_threshold}, seed="
-            f"{report.quality_gap_over_threshold_seed} -- other --overlap-threshold/--seed sweeps "
-            f"are excluded from this count), last checked {report.quality_gap_last_checked_at}"
+            f"scope-keyed), {report.quality_gap_n_stars_with_any_gap} with any excluded cadence, "
+            f"mean fraction_cadences_excluded={mean_frac_text}, "
+            f"last checked {report.quality_gap_last_checked_at}"
         )
     if report.runtime_percentiles:
         p = report.runtime_percentiles

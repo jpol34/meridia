@@ -790,31 +790,20 @@ def quality_gap_check_command(
         Path(".cache/meridia/datasets/smoke.json"), help="Manifest produced by prepare-data"
     ),
     cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
-    seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
-    overlap_threshold: float | None = typer.Option(
-        None,
-        "--overlap-threshold",
-        help="Transit-window half-width, in transit durations, used to test overlap with a "
-        "quality gap (default: DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS)",
-    ),
 ) -> None:
-    """Diagnostic-only, NOT a gate. Measures how much of this pipeline's REAL cadence-exclusion
-    behavior (`quality_raw != 0` -- stricter than lightkurve's advertised "default" bitmask; see
-    `data/quality_gaps.py`'s module docstring) overlaps an injected transit's window, for every
-    `ok` star in `dataset_manifest`. Assumes `prewarm_star_cache.py`/an earlier `evolve` run has
-    already cached each star's raw FITS file -- never downloads. Thin wrapper around
+    """Diagnostic-only, NOT a gate. Computes and caches, per star, this pipeline's REAL
+    cadence-exclusion behavior (`quality_raw != 0` -- stricter than lightkurve's advertised
+    "default" bitmask; see `data/quality_gaps.py`'s module docstring) as seed-independent quality-
+    gap INTERVALS, for every `ok` star in `dataset_manifest`. It no longer computes transit-overlap
+    fractions -- that moved to `meridia gap-recall-impact`, which computes overlap fresh at join
+    time using each scored row's own real per-item seed and real injected rp_rs (see that
+    command's docstring for why: one hardcoded seed here could never match the 8 per-item seeds
+    real stage3 scoring actually uses). This command's output feeds `run_health.py`'s informational
+    DB-wide gap-interval summary line, NOT `gap-recall-impact` (which recomputes independently,
+    every invocation). Assumes `prewarm_star_cache.py`/an earlier `evolve` run has already cached
+    each star's raw FITS file -- never downloads. Thin wrapper around
     `quality_gaps.run_quality_gap_sweep`, the same function `scripts/quality_gap_check.py` calls."""
-    from meridia.data.quality_gaps import (
-        DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
-        format_quality_gap_sweep_summary,
-        run_quality_gap_sweep,
-    )
-
-    threshold = (
-        overlap_threshold
-        if overlap_threshold is not None
-        else DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS
-    )
+    from meridia.data.quality_gaps import format_quality_gap_sweep_summary, run_quality_gap_sweep
 
     manifest = DatasetManifest.load(dataset_manifest)
     entries = [e for e in manifest.entries if e.status == "ok"]
@@ -822,14 +811,12 @@ def quality_gap_check_command(
     store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
     store.init_schema()
     try:
-        checks = run_quality_gap_sweep(
-            entries, cache_dir, seed, threshold, store, log=lambda msg: typer.echo(msg)
-        )
+        checks = run_quality_gap_sweep(entries, cache_dir, store, log=lambda msg: typer.echo(msg))
     finally:
         store.close()
 
     typer.echo("\n" + format_quality_gap_sweep_summary(checks))
-    typer.echo(f"done: {len(checks)}/{len(entries)} stars checked (seed={seed})")
+    typer.echo(f"done: {len(checks)}/{len(entries)} stars checked")
 
 
 @app.command(name="gap-recall-impact")
@@ -838,7 +825,16 @@ def gap_recall_impact_command(
         Path(".cache/meridia/datasets/smoke.json"), help="Manifest produced by prepare-data"
     ),
     cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
-    seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
+    seed: int = typer.Option(
+        42,
+        "--base-seed",
+        "--seed",
+        help="Which cached baseline/reference SCOPE to read (matches `ensure_baseline_rows`'s own "
+        "cache-key seed) -- NOT a filter on individual items. Every row's own real per-item seed "
+        "is read from the row itself (`row['seed']`) and used automatically to compute that row's "
+        "transit-gap overlap -- see this command's docstring. '--seed' is kept as a deprecated "
+        "alias for '--base-seed'.",
+    ),
     funnel_config_path: Path = typer.Option(
         Path("configs/funnel.yaml"),
         "--funnel-config",
@@ -868,14 +864,30 @@ def gap_recall_impact_command(
     down-weighted from scoring -- a go/no-go input for a later, separate decision about whether to
     build a real scoring-path fix. Never triggers a fresh funnel/benchmark pass: reads
     `baseline_cache`/`reference_cache` rows already computed by `benchmark-reference`/
-    `tls-correlation-check`/an `evolve` run sharing the same (manifest, seed, funnel-config) scope,
-    and fails with a clear message (telling the operator what to run first) on a cache miss.
+    `tls-correlation-check`/an `evolve` run sharing the same (manifest, --base-seed, funnel-config)
+    scope, and fails with a clear message (telling the operator what to run first) on a cache miss.
+
+    Transit-gap overlap is computed FRESH, at join time, for every row -- using that row's own
+    real per-item `seed` and real `injected_rp_rs` (see `evolution/gap_recall_impact.py`'s module
+    docstring for why: real stage3 scoring uses 8 different per-item seeds per star/case, so a
+    table keyed by one hardcoded seed could only ever match ~12.5% of rows). Cost: one FITS-read +
+    one `clean_light_curve` pass per UNIQUE star in scope (not per row -- a star with 24 rows
+    across seeds/cases still costs one load), realistically ~2-16 minutes for 46-119 stars at a
+    conservative few-seconds-per-star estimate -- NOT the "zero fresh compute, instant" this
+    command used to be before this redesign. This per-star work is NOT shared across separate
+    invocations of this command for different --detector values -- each invocation independently
+    reloads/re-cleans every star from scratch (found by /code-review); running this once per
+    detector (e.g. the default "baseline tls" pair in run_gap_recall_impact_job.sh) roughly
+    doubles real wall-clock, not the single-pass estimate above.
 
     SCOPE NOTE: scoped to BLS/TLS-REFERENCE recall (candidate-independent, run uniformly across
     every star), not necessarily representative of any specific evolved candidate's own stage3
     recall shift -- don't over-read this as universal."""
     from meridia.data.quality_gaps import DEFAULT_AGGREGATE_FLAG_FRACTION
-    from meridia.evolution.gap_recall_impact import compute_gap_recall_impact
+    from meridia.evolution.gap_recall_impact import (
+        build_gap_lookup_for_rows,
+        compute_gap_recall_impact,
+    )
     from meridia.evolution.loop import _hash_funnel_config, _hash_manifest, _reference_cache_key
 
     threshold = (
@@ -938,17 +950,13 @@ def gap_recall_impact_command(
                 raise typer.Exit(code=1)
             detector_name = chosen_detector.name
 
-        quality_gap_rows = store.iter_quality_gap_checks(seed=seed)
-        if not quality_gap_rows:
-            typer.echo(
-                "WARNING: no quality_gap_checks rows found for this seed -- every item will "
-                "read as n_no_gap_data. Run `meridia quality-gap-check` first.",
-                err=True,
-            )
+        gap_lookup = build_gap_lookup_for_rows(
+            rows, cache_dir, log=lambda msg: typer.echo(msg, err=True)
+        )
 
         stats = compute_gap_recall_impact(
             rows,
-            quality_gap_rows,
+            gap_lookup,
             q,
             detector_name,
             seed,
