@@ -125,6 +125,14 @@ fi
 #                            gap-affected items were excluded/down-weighted from scoring. Reads
 #                            already-cached rows only -- expect seconds to low minutes, not hours.
 #                            Also writes back to STATE_RELEASE_TAG.
+#   benchmark-n-mix      -- diagnostic (roadmap 6.0.4): report the benchmark's own population mix
+#                            by observed-transit count (few-transit N<=2 share vs N>=3, plus
+#                            per-bucket recovery rate). Reads already-cached rows only, same
+#                            per-star FITS/clean_light_curve cost as gap-recall-impact. UNLIKE
+#                            gap-recall-impact, NEVER writes back to STATE_RELEASE_TAG -- the
+#                            computation itself has no store writes at all, so this mode instead
+#                            persists a JSON report to its own NMIX_RESULTS_TAG, same pattern as
+#                            RUN_MODE=benchmark's BENCHMARK_RESULTS_TAG.
 # The two build modes must run in a container because CacheManifestEntry.local_path is absolute
 # and float scores can differ in their last digits across architectures.
 if [ "${RUN_MODE}" = "benchmark" ]; then
@@ -157,8 +165,13 @@ if [ "${RUN_MODE}" = "gap-recall-impact" ]; then
     exec bash "$(dirname "$0")/run_gap_recall_impact_job.sh"
 fi
 
+if [ "${RUN_MODE}" = "benchmark-n-mix" ]; then
+    echo "[run_evolve_job] RUN_MODE='benchmark-n-mix' -- dispatching to run_benchmark_n_mix_job.sh (zero LLM calls, diagnostic, roadmap 6.0.4)"
+    exec bash "$(dirname "$0")/run_benchmark_n_mix_job.sh"
+fi
+
 if [ "${RUN_MODE}" != "evolve" ]; then
-    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not one of: evolve, replay, benchmark, build-star-cache, build-baseline-seed, tls-correlation-check, quality-gap-check, gap-recall-impact) -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job."
+    echo "[run_evolve_job] RUN_MODE='${RUN_MODE}' (not one of: evolve, replay, benchmark, build-star-cache, build-baseline-seed, tls-correlation-check, quality-gap-check, gap-recall-impact, benchmark-n-mix) -- this deployment only verifies the image boots; exiting without running evolve or spending any API budget. Set RUN_MODE=evolve to run a real evolve job."
     exit 0
 fi
 
