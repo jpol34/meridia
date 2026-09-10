@@ -28,6 +28,30 @@ from meridia.vetting.period_posterior import (
     rp_rs_from_depth_ppm,
     transit_speed_per_second,
 )
+
+# Roadmap item 6.0.3 is only HALF covered by `spot_crossing` below. Its other half -- the
+# pixel-level centroid / difference-imaging offset check -- was deliberately not built (not even
+# stubbed): an adversarial plan-critic review found a cache-key collision that would have
+# corrupted the existing light-curve cache, a centroid-shift formula off by ~2 orders of
+# magnitude, and that TPF/pixel data is not "data already on hand" in this repo at all. The full
+# rationale and the recommended resequencing live in `spot_crossing.py`'s module docstring.
+from meridia.vetting.spot_crossing import (
+    BUMP_SIGMA,
+    MAX_DEPTH_AMPLITUDE_RATIO,
+    MAX_PERIOD_CEILING_FRACTION,
+    MAX_PHASE_OFFSET_FROM_MINIMUM,
+    MIN_AMPLITUDE_NOISE_RATIO,
+    MIN_DIP_ROTATION_DUTY,
+    MIN_PEAK_CONTRAST,
+    MIN_SIDE_COVERAGE_FRACTION,
+    SINGLE_BAND_CAVEAT,
+    RotationCharacterization,
+    SpotCrossingCheckResult,
+    characterize_rotation,
+    check_spot_crossing_consistency,
+    rotation_is_usable,
+    rotation_peak_contrast,
+)
 from meridia.vetting.stellar_params import (
     SOLAR_MASS_MSUN,
     SOLAR_RADIUS_RSUN,
@@ -46,13 +70,22 @@ from meridia.vetting.stellar_params import (
 )
 
 __all__ = [
+    "BUMP_SIGMA",
     "DEFAULT_DENSITY_PRIOR_SOLAR_RANGE",
     "DEFAULT_FPP_THRESHOLD",
     "FPP_THRESHOLD_PAPER_LIKELY",
     "FPP_THRESHOLD_PAPER_VALIDATED",
     "FPP_THRESHOLD_ROADMAP",
+    "MAX_DEPTH_AMPLITUDE_RATIO",
+    "MAX_PERIOD_CEILING_FRACTION",
+    "MAX_PHASE_OFFSET_FROM_MINIMUM",
+    "MIN_AMPLITUDE_NOISE_RATIO",
+    "MIN_DIP_ROTATION_DUTY",
+    "MIN_PEAK_CONTRAST",
+    "MIN_SIDE_COVERAGE_FRACTION",
     "NFPP_THRESHOLD",
     "RHO_SUN_SI",
+    "SINGLE_BAND_CAVEAT",
     "SOLAR_MASS_MSUN",
     "SOLAR_RADIUS_RSUN",
     "SOLAR_TEFF_K",
@@ -62,9 +95,13 @@ __all__ = [
     "FppScenario",
     "NearbyStar",
     "PeriodPosteriorResult",
+    "RotationCharacterization",
     "ScenarioResult",
+    "SpotCrossingCheckResult",
     "StellarParams",
     "aperture_flux_fraction",
+    "characterize_rotation",
+    "check_spot_crossing_consistency",
     "circular_period_days",
     "compute_flux_fractions",
     "compute_fpp",
@@ -74,6 +111,8 @@ __all__ = [
     "normalize_tic_id",
     "period_posterior_from_shape",
     "psf_flux_weight",
+    "rotation_is_usable",
+    "rotation_peak_contrast",
     "rp_rs_from_depth_ppm",
     "solar_default_params",
     "transit_speed_per_second",
