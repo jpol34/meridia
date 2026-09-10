@@ -467,6 +467,90 @@ def test_insert_baseline_cache_ignores_duplicate_key(store):
     assert cached["val_raw_rows"] == [{"a": 1}]
 
 
+def _insert_tls_correlation_check(store, **overrides):
+    kwargs = dict(
+        run_id="run1",
+        scope_key="scope-a",
+        generation=None,
+        n_items=8,
+        n_items_weak=2,
+        n_items_moderate=2,
+        n_items_easy=2,
+        spearman_rho=0.5,
+        spearman_pvalue=0.1,
+        kendall_tau=0.4,
+        kendall_pvalue=0.2,
+        weak_case_spearman_rho=0.6,
+        recovery_concordance=0.75,
+        bls_reference_cache_key="bls-key-1",
+        tls_reference_cache_key="tls-key-1",
+    )
+    kwargs.update(overrides)
+    return store.insert_tls_correlation_check(**kwargs)
+
+
+def test_insert_and_get_latest_tls_correlation_check_round_trips(store):
+    check_id = _insert_tls_correlation_check(store)
+    assert check_id > 0
+
+    latest = store.get_latest_tls_correlation_check("scope-a")
+    assert latest is not None
+    assert latest["run_id"] == "run1"
+    assert latest["scope_key"] == "scope-a"
+    assert latest["generation"] is None
+    assert latest["n_items"] == 8
+    assert latest["n_items_weak"] == 2
+    assert latest["n_items_moderate"] == 2
+    assert latest["n_items_easy"] == 2
+    assert latest["spearman_rho"] == pytest.approx(0.5)
+    assert latest["spearman_pvalue"] == pytest.approx(0.1)
+    assert latest["kendall_tau"] == pytest.approx(0.4)
+    assert latest["kendall_pvalue"] == pytest.approx(0.2)
+    assert latest["weak_case_spearman_rho"] == pytest.approx(0.6)
+    assert latest["recovery_concordance"] == pytest.approx(0.75)
+    assert latest["bls_reference_cache_key"] == "bls-key-1"
+    assert latest["tls_reference_cache_key"] == "tls-key-1"
+    assert latest["created_at"]
+
+
+def test_get_latest_tls_correlation_check_miss_returns_none(store):
+    assert store.get_latest_tls_correlation_check("nonexistent-scope") is None
+
+
+def test_get_latest_tls_correlation_check_returns_most_recent_row(store):
+    _insert_tls_correlation_check(store, kendall_tau=0.1)
+    _insert_tls_correlation_check(store, kendall_tau=0.9)
+
+    latest = store.get_latest_tls_correlation_check("scope-a")
+    assert latest["kendall_tau"] == pytest.approx(0.9)
+
+
+def test_get_tls_correlation_history_no_dedup_guard_returns_all_rows_newest_first(store):
+    """No dedup guard, deliberately (same reasoning as insert_reliability_check): every call is a
+    fresh, independent row, and history is read back newest-first."""
+    _insert_tls_correlation_check(store, kendall_tau=0.1)
+    _insert_tls_correlation_check(store, kendall_tau=0.2)
+    _insert_tls_correlation_check(store, kendall_tau=0.3)
+
+    history = store.get_tls_correlation_history("scope-a")
+    assert [row["kendall_tau"] for row in history] == pytest.approx([0.3, 0.2, 0.1])
+
+
+def test_get_tls_correlation_history_empty_for_unknown_scope(store):
+    assert store.get_tls_correlation_history("nonexistent-scope") == []
+
+
+def test_tls_correlation_check_scoped_by_scope_key(store):
+    """A row inserted under one scope_key must not leak into another scope's latest/history
+    reads -- same isolation `reliability_checks`/`baseline_cache` rely on."""
+    _insert_tls_correlation_check(store, scope_key="scope-a", kendall_tau=0.1)
+    _insert_tls_correlation_check(store, scope_key="scope-b", kendall_tau=0.9)
+
+    assert store.get_latest_tls_correlation_check("scope-a")["kendall_tau"] == pytest.approx(0.1)
+    assert store.get_latest_tls_correlation_check("scope-b")["kendall_tau"] == pytest.approx(0.9)
+    assert len(store.get_tls_correlation_history("scope-a")) == 1
+
+
 def test_get_resumable_champion_returns_none_when_never_promoted(store):
     store.insert_run(
         "run1",

@@ -267,6 +267,40 @@ CREATE TABLE IF NOT EXISTS reliability_checks (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_reliability_checks_scope_key ON reliability_checks (scope_key, id);
+
+-- Phase A (docs/ROADMAP.md): BLS<->TLS rank-correlation diagnostic
+-- (evolution/tls_correlation.py::compute_tls_correlation, evolution/loop.py::
+-- ensure_tls_correlation_check). A join-and-correlate over the SAME two already-cache-shaped row
+-- sets `baseline_cache`/`reference_cache` independently produce -- NOT a new per-candidate TLS
+-- evaluation path. `generation` is NULL for a standalone/offline Phase A run and set only for a
+-- future Phase B periodic re-anchoring check (not built by this change). `n_items` covers the
+-- FULL joined stage3 row universe (difficulty tiers + control + real_far rows, when present), not
+-- just weak+moderate+easy -- see tls_correlation.py's module docstring. WHOLLY OPERATOR-FACING,
+-- same treatment as `reliability_checks` above: never joined by `get_active_archive` or anything
+-- else that feeds `archive.py`'s prompt-facing digest/sampling path -- unlike `reliability_checks`
+-- this table's NUMBERS are allowed to reach a human directly (run_health.py, the CLI, the
+-- dashboard), just never the LLM prompt (see tls_correlation.py's quarantine-invariant docstring
+-- and tests/test_llm_prompts.py's AST import-check).
+CREATE TABLE IF NOT EXISTS tls_correlation_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT,
+    scope_key TEXT NOT NULL,
+    generation INTEGER,
+    n_items INTEGER NOT NULL,
+    n_items_weak INTEGER,
+    n_items_moderate INTEGER,
+    n_items_easy INTEGER,
+    spearman_rho REAL,
+    spearman_pvalue REAL,
+    kendall_tau REAL,
+    kendall_pvalue REAL,
+    weak_case_spearman_rho REAL,
+    recovery_concordance REAL,
+    bls_reference_cache_key TEXT NOT NULL,
+    tls_reference_cache_key TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tls_correlation_checks_scope_key ON tls_correlation_checks (scope_key, id);
 """
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
@@ -1751,6 +1785,79 @@ class EvolutionStore:
             d["errors"] = json.loads(d["errors"]) if d["errors"] else []
             results.append(d)
         return results
+
+    def insert_tls_correlation_check(
+        self,
+        run_id: str | None,
+        scope_key: str,
+        generation: int | None,
+        n_items: int,
+        n_items_weak: int | None,
+        n_items_moderate: int | None,
+        n_items_easy: int | None,
+        spearman_rho: float | None,
+        spearman_pvalue: float | None,
+        kendall_tau: float | None,
+        kendall_pvalue: float | None,
+        weak_case_spearman_rho: float | None,
+        recovery_concordance: float | None,
+        bls_reference_cache_key: str,
+        tls_reference_cache_key: str,
+    ) -> int:
+        """Insert one Phase A BLS<->TLS correlation report row. No dedup guard, deliberately (same
+        reasoning as `insert_reliability_check`): both the offline `meridia tls-correlation-check`
+        CLI command and a future Phase B periodic caller are meant to be freely re-runnable, and
+        each call is a fresh, independent row -- history is read via
+        `get_tls_correlation_history`, not overwritten in place."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO tls_correlation_checks (run_id, scope_key, generation, n_items, "
+                " n_items_weak, n_items_moderate, n_items_easy, spearman_rho, spearman_pvalue, "
+                " kendall_tau, kendall_pvalue, weak_case_spearman_rho, recovery_concordance, "
+                " bls_reference_cache_key, tls_reference_cache_key, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    scope_key,
+                    generation,
+                    n_items,
+                    n_items_weak,
+                    n_items_moderate,
+                    n_items_easy,
+                    spearman_rho,
+                    spearman_pvalue,
+                    kendall_tau,
+                    kendall_pvalue,
+                    weak_case_spearman_rho,
+                    recovery_concordance,
+                    bls_reference_cache_key,
+                    tls_reference_cache_key,
+                    datetime.now().isoformat(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_latest_tls_correlation_check(self, scope_key: str) -> dict | None:
+        """Most recent Phase A/B correlation check for one scope, or None if the scope has never
+        had one run -- `run_health.py`'s "never run" informational line depends on this
+        distinction, not a flag or silence."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM tls_correlation_checks WHERE scope_key = ? ORDER BY id DESC LIMIT 1",
+                (scope_key,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_tls_correlation_history(self, scope_key: str) -> list[dict]:
+        """All stored correlation-check reports for one scope, newest first -- display/debug only,
+        same treatment as `get_reliability_checks`."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tls_correlation_checks WHERE scope_key = ? ORDER BY id DESC",
+                (scope_key,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_active_archive(self, scope_key: str) -> list[dict]:
         """Non-evicted archive rows for one scope, joined with the representative candidate's

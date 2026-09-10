@@ -386,6 +386,102 @@ def test_ensure_reference_rows_refactor_byte_identical_report(store, tmp_path, m
     assert report2.threshold_reference == report.threshold_reference
 
 
+def _tls_correlation_test_inputs(tmp_path):
+    """Shared setup for ensure_tls_correlation_check tests: the same manifest/funnel-config shape
+    as test_ensure_reference_rows_refactor_byte_identical_report above, reused rather than
+    reinvented (real_far disabled and small seed counts to keep the fake-baseline fan-out tiny)."""
+    manifest = _manifest()
+    cache_dir = tmp_path / "cache"
+    funnel_config = FunnelConfig(
+        real_far_enabled=False, stage3_injection_seeds=1, stage3_control_seeds=1
+    )
+    selection_config = SelectionConfig()
+    return manifest, cache_dir, funnel_config, selection_config
+
+
+def test_ensure_tls_correlation_check_cache_miss_computes_and_persists(
+    store, tmp_path, monkeypatch
+):
+    """Cache-miss path against the fixture manifest test_ensure_reference_rows_refactor_... uses:
+    ensure_tls_correlation_check must compute both row sets, persist a tls_correlation_checks row,
+    and return usable stats -- and must not touch the archive/candidates tables at all."""
+    from meridia.evolution.loop import ensure_tls_correlation_check
+    from meridia.evolution.tls_correlation import TlsCorrelationStats
+
+    _patch_baseline(monkeypatch)
+    manifest, cache_dir, funnel_config, selection_config = _tls_correlation_test_inputs(tmp_path)
+
+    stats = ensure_tls_correlation_check(
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        star_cache=loop_module._PreparedStarCache(),
+        selection_config=selection_config,
+        run_id=None,
+        max_workers=1,
+    )
+
+    assert isinstance(stats, TlsCorrelationStats)
+    assert stats.n_items > 0
+
+    manifest_hash = loop_module._hash_manifest(manifest)
+    funnel_config_hash = loop_module._hash_funnel_config(funnel_config)
+    scope_key = f"{manifest_hash}:{funnel_config_hash}:1"
+    persisted = store.get_latest_tls_correlation_check(scope_key)
+    assert persisted is not None
+    assert persisted["n_items"] == stats.n_items
+    assert persisted["kendall_tau"] == stats.kendall_tau
+
+    # No archive/candidates side effects: the diagnostic must never seed a baseline cluster or
+    # insert a candidate/archive row.
+    with store._lock:
+        archive_count = store._conn.execute("SELECT COUNT(*) AS n FROM archive").fetchone()["n"]
+        candidates_count = store._conn.execute("SELECT COUNT(*) AS n FROM candidates").fetchone()[
+            "n"
+        ]
+    assert archive_count == 0
+    assert candidates_count == 0
+
+
+def test_ensure_tls_correlation_check_cache_hit_skips_recompute(store, tmp_path, monkeypatch):
+    """Once both the BLS baseline cache and the TLS reference cache are warm, a second call must
+    not recompute either row set -- run_baseline_benchmark (the fake stand-in for the expensive
+    per-star benchmark) is called exactly as many times as the first (cold) call needed, never
+    again on the second (warm) call."""
+    from meridia.evolution.loop import ensure_tls_correlation_check
+
+    call_counter = {"n": 0}
+    _patch_baseline(monkeypatch, call_counter=call_counter)
+    manifest, cache_dir, funnel_config, selection_config = _tls_correlation_test_inputs(tmp_path)
+
+    ensure_tls_correlation_check(
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        star_cache=loop_module._PreparedStarCache(),
+        selection_config=selection_config,
+        max_workers=1,
+    )
+    calls_after_first = call_counter["n"]
+    assert calls_after_first > 0
+
+    ensure_tls_correlation_check(
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        star_cache=loop_module._PreparedStarCache(),
+        selection_config=selection_config,
+        max_workers=1,
+    )
+    assert call_counter["n"] == calls_after_first
+
+
 def _passing_funnel_result(
     score: float, all_recovered: bool | None = None, n_recovered: int | None = None
 ) -> CandidateFunnelResult:

@@ -569,6 +569,67 @@ def test_prompt_scaffolding_never_names_tls():
         _assert_clean(rest, f"build_generation_prompt rest (diverge={diverge})")
 
 
+def test_prompts_module_never_imports_tls_correlation():
+    """Phase A (docs/ROADMAP.md) quarantine gap: `_TLS_TRIPWIRE` above is vocabulary-only regex --
+    it cannot catch a bare numeric leak (a TLS-derived float threaded into a prompt with no
+    TLS-labeled text attached). This is the PRIMARY defense against that: a structural,
+    source-level check that `src/meridia/llm/prompts.py` never imports
+    `meridia.evolution.tls_correlation` at all -- catching a careless future edit (e.g. threading a
+    TLS-correlation number into `build_program_block`'s `diagnostic_metadata_notes` parameter)
+    earlier and more robustly than scanning rendered output after the fact.
+
+    KNOWN RESIDUAL GAP (documented, not closeable by static analysis -- see
+    `tls_correlation.py`'s module docstring and the comments at `evolution/loop.py`'s three
+    `_diagnostic_metadata_notes` construction sites): `diagnostic_metadata_notes` is fed
+    PRE-FORMATTED strings built in `loop.py`. A future edit could format a `tls_correlation`-
+    derived tau into a plain string and pass it through that list without `prompts.py` ever
+    importing `tls_correlation` by name -- this AST check does not, and structurally cannot, catch
+    that, since the string crosses the module boundary as inert data, not an import. This is a
+    genuine, accepted residual risk, not a false sense of closure."""
+    import ast
+    import inspect
+
+    from meridia.llm import prompts as prompts_module
+
+    source = inspect.getsource(prompts_module)
+    tree = ast.parse(source)
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.append(node.module)
+
+    assert not any("tls_correlation" in name for name in imported_modules), (
+        f"prompts.py must never import meridia.evolution.tls_correlation -- found: "
+        f"{[n for n in imported_modules if 'tls_correlation' in n]}"
+    )
+
+
+def test_prompt_functions_never_take_a_tls_correlation_or_bare_tau_rho_parameter():
+    """Signature-level companion to the import-check above: none of `build_program_block`/
+    `build_generation_prompt`/`build_system_prompt`'s parameters may be named or typed for a
+    `TlsCorrelationStats` or a bare tau/rho value -- `tau`/`q` already exist on
+    `build_program_block` for the UNRELATED F(q) matched-FPR threshold (fitness.py), which this
+    test must not false-positive on, so it checks for TLS-CORRELATION-specific names/annotations,
+    not those existing params."""
+    import inspect
+
+    forbidden_name_substrings = ("tls_correlation", "kendall", "spearman", "rho")
+    for fn in (build_program_block, build_generation_prompt, build_system_prompt):
+        sig = inspect.signature(fn)
+        for name, param in sig.parameters.items():
+            lowered = name.lower()
+            assert not any(s in lowered for s in forbidden_name_substrings), (
+                f"{fn.__name__} has a TLS-correlation-shaped parameter: {name!r}"
+            )
+            annotation = param.annotation
+            annotation_text = "" if annotation is inspect.Parameter.empty else str(annotation)
+            assert "TlsCorrelationStats" not in annotation_text, (
+                f"{fn.__name__}'s {name!r} parameter is typed for TlsCorrelationStats"
+            )
+
+
 def test_build_generation_prompt_direction_defaults_to_omitted():
     """Back-compat: every call site that predates Phase 2.1's `direction` param (and every
     byte-identity test against flag-off output) must see no change."""
