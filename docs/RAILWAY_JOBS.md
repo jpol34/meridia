@@ -322,6 +322,15 @@ per row). Realistically ~2-16 minutes for 46-119 stars at a conservative few-sec
 estimate — still well within an interactive/CI-friendly budget, just not "instant." Needs a warm
 star cache (see the prewarm step in `run_gap_recall_impact_job.sh`), same as its siblings.
 
+**This per-star work is NOT shared across detectors.** `run_gap_recall_impact_job.sh` invokes
+`meridia gap-recall-impact` once per entry in `GAP_RECALL_DETECTORS` (default `"baseline tls"`,
+i.e. two separate CLI invocations/processes), and each one independently reloads and re-cleans
+every unique star's light curve from scratch — found by `/code-review` during this redesign.
+**With the default two-detector configuration, real wall-clock is ~2x the single-invocation
+estimate above** (~4-32 minutes for 46-119 stars), not the single-pass figure. Set
+`GAP_RECALL_DETECTORS` to a single detector name if you only need one comparator and want to stay
+closer to the single-pass estimate.
+
 Required: `DATASET_MANIFEST`, `STATE_REPO` (same as `evolve`). Optional: `GAP_RECALL_SEED`
 (default 42 — this is the cached baseline/reference SCOPE seed, matching `ensure_baseline_rows`'s
 own cache key, NOT a filter on individual items; every row's own real per-item seed is read from

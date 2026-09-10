@@ -874,7 +874,11 @@ def gap_recall_impact_command(
     one `clean_light_curve` pass per UNIQUE star in scope (not per row -- a star with 24 rows
     across seeds/cases still costs one load), realistically ~2-16 minutes for 46-119 stars at a
     conservative few-seconds-per-star estimate -- NOT the "zero fresh compute, instant" this
-    command used to be before this redesign.
+    command used to be before this redesign. This per-star work is NOT shared across separate
+    invocations of this command for different --detector values -- each invocation independently
+    reloads/re-cleans every star from scratch (found by /code-review); running this once per
+    detector (e.g. the default "baseline tls" pair in run_gap_recall_impact_job.sh) roughly
+    doubles real wall-clock, not the single-pass estimate above.
 
     SCOPE NOTE: scoped to BLS/TLS-REFERENCE recall (candidate-independent, run uniformly across
     every star), not necessarily representative of any specific evolved candidate's own stage3

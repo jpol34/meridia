@@ -17,10 +17,13 @@
 #     it DOES now need real light-curve data -- one FITS-read + one `clean_light_curve` pass per
 #     UNIQUE star in scope (not per row) -- to compute each row's transit-gap overlap fresh, from
 #     that row's own real per-item seed. See `evolution/gap_recall_impact.py`'s module docstring
-#     for the root cause this redesign fixes. Expect ~2-16 minutes for 46-119 stars, not the
-#     ~0.5-2h the two prior diagnostics took, but NOT the old "seconds, zero star-cache prewarm"
-#     claim either -- step 3 below prewarms the star cache, same as its siblings, because without
-#     it this job would need network access mid-analysis on a cold cache.
+#     for the root cause this redesign fixes. Expect ~2-16 minutes for 46-119 stars PER DETECTOR
+#     (see GAP_RECALL_DETECTORS below -- found by /code-review: this per-star work is NOT shared
+#     across detectors, each `meridia gap-recall-impact` invocation independently reloads/re-cleans
+#     every star, so the default two-detector run costs ~2x a single pass, roughly ~4-32 minutes),
+#     not the ~0.5-2h the two prior diagnostics took, but NOT the old "seconds, zero star-cache
+#     prewarm" claim either -- step 3 below prewarms the star cache, same as its siblings, because
+#     without it this job would need network access mid-analysis on a cold cache.
 #   * DOES write back to STATE_RELEASE_TAG -- deliberately, same reasoning as its two siblings:
 #     persists the new gap_recall_impact_checks rows for analyze-run/future reference.
 #   * If baseline_cache/reference_cache are NOT already populated for the configured (manifest,
