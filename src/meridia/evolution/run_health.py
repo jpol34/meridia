@@ -401,6 +401,17 @@ class RunHealthReport:
     tls_correlation_spearman_rho: float | None = None
     tls_correlation_n_items: int | None = None
     tls_correlation_check_age_generations: int | None = None
+    # Quality-gap diagnostic (`data/quality_gaps.py`, `meridia quality-gap-check`). Purely
+    # informational -- NEVER contributes to `flags` (see this module's TLS-correlation precedent
+    # comment at its own flag-construction site for why: a diagnostic tool surfacing a concerning
+    # number is a prompt for human review, not grounds for an automatic pass/fail signal). NOT
+    # scoped to this run or its scope_key -- `quality_gap_checks` is deliberately not scope-keyed
+    # (see store.py's schema comment), so this is a DB-wide summary, not something specific to
+    # `run_id`. `checked=False` means the diagnostic has never been run against this DB at all.
+    quality_gap_checked: bool = False
+    quality_gap_n_stars_checked: int | None = None
+    quality_gap_n_stars_over_aggregate_threshold: int | None = None
+    quality_gap_last_checked_at: str | None = None
 
 
 def _total_cost_usd(conn: sqlite3.Connection, run_id: str) -> float:
@@ -489,6 +500,36 @@ def _tls_correlation_check(conn: sqlite3.Connection, scope_key: str | None) -> d
     return dict(row) if row is not None else None
 
 
+def _quality_gap_summary(conn: sqlite3.Connection) -> dict | None:
+    """Global summary of `quality_gap_checks` -- NOT scope-keyed, NOT run-keyed (see that table's
+    schema comment in `store.py`: it's a pure function of the cached raw FITS + injection seed +
+    case, independent of `funnel_config_hash` or any `evolve` run). None if the diagnostic has
+    never been run against this DB at all. Purely informational -- see `format_report`'s printed
+    line -- never contributes to `flags`."""
+    from meridia.data.quality_gaps import DEFAULT_AGGREGATE_FLAG_FRACTION
+
+    try:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT tic_id) AS n_stars, MAX(created_at) AS last_checked_at "
+            "FROM quality_gap_checks"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        # DB predates this table (init_schema not yet re-run against it) -- same as "never run".
+        return None
+    if row is None or not row["n_stars"]:
+        return None
+    over_threshold_row = conn.execute(
+        "SELECT COUNT(DISTINCT tic_id) AS n FROM quality_gap_checks "
+        "WHERE case_label IS NOT NULL AND fraction_transits_affected >= ?",
+        (DEFAULT_AGGREGATE_FLAG_FRACTION,),
+    ).fetchone()
+    return {
+        "n_stars": row["n_stars"],
+        "last_checked_at": row["last_checked_at"],
+        "n_stars_over_threshold": over_threshold_row["n"] if over_threshold_row is not None else 0,
+    }
+
+
 def _current_generation(conn: sqlite3.Connection, run_id: str) -> int | None:
     row = conn.execute(
         "SELECT MAX(generation) AS g FROM generations WHERE run_id = ?", (run_id,)
@@ -517,6 +558,7 @@ def build_run_health_report(
         runtime_percentiles = _runtime_percentiles(conn, run_id)
         champion_reeval = _champion_reeval_status(conn, run_id)
         tls_check = _tls_correlation_check(conn, scope_key)
+        quality_gap_summary = _quality_gap_summary(conn)
         current_generation = _current_generation(conn, run_id)
     finally:
         conn.close()
@@ -655,6 +697,18 @@ def build_run_health_report(
         tls_correlation_spearman_rho=tls_check["spearman_rho"] if tls_check is not None else None,
         tls_correlation_n_items=tls_check["n_items"] if tls_check is not None else None,
         tls_correlation_check_age_generations=tls_correlation_check_age_generations,
+        quality_gap_checked=quality_gap_summary is not None,
+        quality_gap_n_stars_checked=(
+            quality_gap_summary["n_stars"] if quality_gap_summary is not None else None
+        ),
+        quality_gap_n_stars_over_aggregate_threshold=(
+            quality_gap_summary["n_stars_over_threshold"]
+            if quality_gap_summary is not None
+            else None
+        ),
+        quality_gap_last_checked_at=(
+            quality_gap_summary["last_checked_at"] if quality_gap_summary is not None else None
+        ),
     )
 
 
@@ -714,6 +768,18 @@ def format_report(report: RunHealthReport) -> str:
         lines.append(
             f"  TLS correlation check: Kendall's tau={tau_text}, Spearman's rho={rho_text}, "
             f"n_items={report.tls_correlation_n_items}{age_text}"
+        )
+    if not report.quality_gap_checked:
+        lines.append("  Quality-gap check: never run (diagnostic only, not a gate)")
+    else:
+        from meridia.data.quality_gaps import DEFAULT_AGGREGATE_FLAG_FRACTION
+
+        lines.append(
+            f"  Quality-gap check (diagnostic only, not a gate): "
+            f"{report.quality_gap_n_stars_checked} star(s) checked across this DB (not "
+            f"scope-keyed), {report.quality_gap_n_stars_over_aggregate_threshold} at/above the "
+            f"{DEFAULT_AGGREGATE_FLAG_FRACTION:.0%} aggregate transit-overlap threshold on some "
+            f"case, last checked {report.quality_gap_last_checked_at}"
         )
     if report.runtime_percentiles:
         p = report.runtime_percentiles

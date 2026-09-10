@@ -301,6 +301,50 @@ CREATE TABLE IF NOT EXISTS tls_correlation_checks (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tls_correlation_checks_scope_key ON tls_correlation_checks (scope_key, id);
+
+-- Quality-gap diagnostic (`data/quality_gaps.py`, `meridia quality-gap-check`). Deliberately NOT
+-- scope-keyed, unlike `tls_correlation_checks`/`reliability_checks` above: this table is a pure
+-- function of (the cached raw FITS file's quality column, the injection seed, and the
+-- DEFAULT_CASES tier) -- it does not depend on `funnel_config_hash`, a `manifest_hash`, or any
+-- `evolve` run at all, since it measures the pipeline's cadence-exclusion behavior against a
+-- star's raw data, not anything about a specific evolved detector or archive. Keyed instead by
+-- (tic_id, resolved_sector, seed, case_label) -- `seed`/`case_label` are nullable because the
+-- gap-interval computation itself (n_cadences_total/n_cadences_excluded/gap intervals) is
+-- meaningful with no injection at all; a row with `seed`/`case_label` both NULL carries only the
+-- gap-interval fields, and `n_transits_observed`/`rp_rs`/`duration_days`/etc. are NULL on it.
+-- `preprocessing_version` (clean.py's PREPROCESSING_VERSION) and `cache_dir` are stored alongside
+-- `local_path` so a future read can detect/warn on staleness if the underlying cache_dir or
+-- preprocessing version changes since this row was computed -- `sample_base_params` is a pure
+-- function of `(tic_id, time, seed)` where `time` comes from `clean_light_curve`'s output, so a
+-- PREPROCESSING_VERSION bump can silently change the sampled injection params for the same
+-- (tic_id, seed) without this row's stored numbers reflecting it. WHOLLY OPERATOR-FACING, same
+-- treatment as `tls_correlation_checks`/`reliability_checks`: never joined by `get_active_archive`
+-- or anything else on the prompt-facing path -- see `data/quality_gaps.py`'s quarantine-invariant
+-- module docstring and `tests/test_llm_prompts.py`'s AST import-check.
+CREATE TABLE IF NOT EXISTS quality_gap_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tic_id TEXT NOT NULL,
+    resolved_sector INTEGER,
+    seed INTEGER,
+    case_label TEXT,
+    bitmask INTEGER NOT NULL,
+    n_cadences_total INTEGER NOT NULL,
+    n_cadences_excluded INTEGER NOT NULL,
+    n_gap_intervals INTEGER NOT NULL,
+    total_gap_days REAL NOT NULL,
+    n_transits_observed INTEGER,
+    n_transits_overlapping_gap INTEGER,
+    fraction_transits_affected REAL,
+    overlap_threshold_transit_durations REAL,
+    rp_rs REAL,
+    duration_days REAL,
+    preprocessing_version TEXT,
+    cache_dir TEXT,
+    local_path TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_quality_gap_checks_star ON quality_gap_checks
+    (tic_id, resolved_sector, seed, case_label, id);
 """
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
@@ -1857,6 +1901,100 @@ class EvolutionStore:
                 "SELECT * FROM tls_correlation_checks WHERE scope_key = ? ORDER BY id DESC",
                 (scope_key,),
             ).fetchall()
+        return [dict(row) for row in rows]
+
+    def insert_quality_gap_check(
+        self,
+        tic_id: str,
+        resolved_sector: int | None,
+        seed: int | None,
+        case_label: str | None,
+        bitmask: int,
+        n_cadences_total: int,
+        n_cadences_excluded: int,
+        n_gap_intervals: int,
+        total_gap_days: float,
+        n_transits_observed: int | None,
+        n_transits_overlapping_gap: int | None,
+        fraction_transits_affected: float | None,
+        overlap_threshold_transit_durations: float | None,
+        rp_rs: float | None,
+        duration_days: float | None,
+        preprocessing_version: str | None,
+        cache_dir: str | None,
+        local_path: str | None,
+    ) -> int:
+        """Insert one quality-gap diagnostic row (`data/quality_gaps.py`). No dedup guard,
+        deliberately (same reasoning as `insert_tls_correlation_check`/`insert_reliability_check`):
+        `meridia quality-gap-check`/`scripts/quality_gap_check.py` are meant to be freely
+        re-runnable, and each call is a fresh, independent row -- history is read via
+        `iter_quality_gap_checks`, not overwritten in place."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO quality_gap_checks (tic_id, resolved_sector, seed, case_label, "
+                " bitmask, n_cadences_total, n_cadences_excluded, n_gap_intervals, "
+                " total_gap_days, n_transits_observed, n_transits_overlapping_gap, "
+                " fraction_transits_affected, overlap_threshold_transit_durations, rp_rs, "
+                " duration_days, preprocessing_version, cache_dir, local_path, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tic_id,
+                    resolved_sector,
+                    seed,
+                    case_label,
+                    bitmask,
+                    n_cadences_total,
+                    n_cadences_excluded,
+                    n_gap_intervals,
+                    total_gap_days,
+                    n_transits_observed,
+                    n_transits_overlapping_gap,
+                    fraction_transits_affected,
+                    overlap_threshold_transit_durations,
+                    rp_rs,
+                    duration_days,
+                    preprocessing_version,
+                    cache_dir,
+                    local_path,
+                    datetime.now().isoformat(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_latest_quality_gap_check(
+        self,
+        tic_id: str,
+        resolved_sector: int | None,
+        seed: int | None,
+        case_label: str | None,
+    ) -> dict | None:
+        """Most recent quality-gap check row for one (tic_id, resolved_sector, seed, case_label)
+        key, or None if that exact key has never been checked. NOT scope-keyed (see the schema
+        comment above `quality_gap_checks`'s CREATE TABLE) -- callers needing a specific star's
+        gap-interval-only row (no injection) should pass seed=None, case_label=None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM quality_gap_checks WHERE tic_id = ? "
+                "AND resolved_sector IS ? AND seed IS ? AND case_label IS ? "
+                "ORDER BY id DESC LIMIT 1",
+                (tic_id, resolved_sector, seed, case_label),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def iter_quality_gap_checks(self, *, seed: int | None = None) -> list[dict]:
+        """All quality-gap check rows, newest first, optionally filtered to one seed -- display/
+        debug/aggregation use (e.g. `scripts/quality_gap_check.py`'s summary, `run_health.py`'s
+        informational line), same treatment as `get_tls_correlation_history`."""
+        with self._lock:
+            if seed is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM quality_gap_checks ORDER BY id DESC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM quality_gap_checks WHERE seed = ? ORDER BY id DESC", (seed,)
+                ).fetchall()
         return [dict(row) for row in rows]
 
     def get_active_archive(self, scope_key: str) -> list[dict]:

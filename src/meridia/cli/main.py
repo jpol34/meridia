@@ -784,6 +784,54 @@ def tls_correlation_check_command(
         typer.echo("Recovery concordance: n/a (one or both matched-FPR thresholds undefined)")
 
 
+@app.command(name="quality-gap-check")
+def quality_gap_check_command(
+    dataset_manifest: Path = typer.Option(
+        Path(".cache/meridia/datasets/smoke.json"), help="Manifest produced by prepare-data"
+    ),
+    cache_dir: Path = typer.Option(Path(".cache/meridia"), help="Local cache directory"),
+    seed: int = typer.Option(42, help="Injection-parameter sampling seed (must match evolve's)"),
+    overlap_threshold: float | None = typer.Option(
+        None,
+        "--overlap-threshold",
+        help="Transit-window half-width, in transit durations, used to test overlap with a "
+        "quality gap (default: DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS)",
+    ),
+) -> None:
+    """Diagnostic-only, NOT a gate. Measures how much of this pipeline's REAL cadence-exclusion
+    behavior (`quality_raw != 0` -- stricter than lightkurve's advertised "default" bitmask; see
+    `data/quality_gaps.py`'s module docstring) overlaps an injected transit's window, for every
+    `ok` star in `dataset_manifest`. Assumes `prewarm_star_cache.py`/an earlier `evolve` run has
+    already cached each star's raw FITS file -- never downloads. Thin wrapper around
+    `quality_gaps.run_quality_gap_sweep`, the same function `scripts/quality_gap_check.py` calls."""
+    from meridia.data.quality_gaps import (
+        DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
+        format_quality_gap_sweep_summary,
+        run_quality_gap_sweep,
+    )
+
+    threshold = (
+        overlap_threshold
+        if overlap_threshold is not None
+        else DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS
+    )
+
+    manifest = DatasetManifest.load(dataset_manifest)
+    entries = [e for e in manifest.entries if e.status == "ok"]
+
+    store = EvolutionStore(cache_dir / "experiments" / "evolve.db")
+    store.init_schema()
+    try:
+        checks = run_quality_gap_sweep(
+            entries, cache_dir, seed, threshold, store, log=lambda msg: typer.echo(msg)
+        )
+    finally:
+        store.close()
+
+    typer.echo("\n" + format_quality_gap_sweep_summary(checks))
+    typer.echo(f"done: {len(checks)}/{len(entries)} stars checked (seed={seed})")
+
+
 @app.command(name="evaluate-holdout")
 def evaluate_holdout(
     dataset_manifest: Path = typer.Option(
