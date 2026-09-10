@@ -16,6 +16,7 @@ entrypoint actually does.
 | `build-star-cache` | Dispatches to `scripts/build_star_cache_asset.sh` — publishes the read-only MAST FITS cache asset. Zero LLM calls. |
 | `build-baseline-seed` | Dispatches to `scripts/build_baseline_seed_asset.sh` — publishes a read-only `baseline_cache` seed asset. Zero LLM calls. |
 | `tls-correlation-check` | Dispatches to `scripts/run_tls_correlation_job.sh` — Phase A diagnostic (PR #108): measures BLS-rank vs TLS-rank correlation on the validation split. Zero LLM calls. Unlike every other non-`evolve` mode, this one DOES write back to `STATE_RELEASE_TAG` (see that script's header for why). |
+| `quality-gap-check` | Dispatches to `scripts/run_quality_gap_check_job.sh` — diagnostic (PR #110): measures whether this pipeline's real cadence-exclusion behavior overlaps injected transit windows. Zero LLM calls. Also writes back to `STATE_RELEASE_TAG`, same reasoning as `tls-correlation-check`. |
 
 **`RUN_MODE` is one variable on one service — a `replay` job and a population `evolve` run can
 never both be armed at the same time.**
@@ -284,6 +285,27 @@ baseline pass does (`ensure_baseline_rows`). The printed Kendall's tau (also per
 `tls_correlation_checks` table, surfaced by `analyze-run`) is the go/no-go input for whether
 Phase B (periodic re-anchoring during search) gets scoped at all — see the plan referenced in
 PR #108's description.
+
+## Measuring quality-gap/transit overlap: `RUN_MODE=quality-gap-check`
+
+PR #110: measures whether this pipeline's real cadence-exclusion behavior (`quality_raw != 0`,
+stricter than lightkurve's advertised "default" bitmask — see `src/meridia/data/quality_gaps.py`'s
+module docstring) drops cadences overlapping an injected transit's window, for every `ok` star in
+`DATASET_MANIFEST`, per `DEFAULT_CASES` difficulty tier. Zero LLM calls. Diagnostic only — no
+gate, no change to any detector/candidate/search-time behavior.
+
+Required: `DATASET_MANIFEST`, `STATE_REPO` (same as `evolve`). Optional: `QUALITY_GAP_SEED`
+(default 42, must match the scope you want to check — the same seed `sample_base_params` uses),
+`QUALITY_GAP_OVERLAP_THRESHOLD` (transit-window half-width in transit durations used to test
+overlap with a gap; default is `quality_gaps.py`'s own `DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS`,
+currently 2.0, mirroring LEO-Vetter's arXiv:2509.10619 Data Gap Test convention).
+
+Unlike `benchmark`, this mode DOES write back to `STATE_RELEASE_TAG` — the computed
+`quality_gap_checks` rows persist in `evolve.db` for `analyze-run` to surface (informational only,
+never a gate — see `run_health.py`'s `_quality_gap_summary`) and for future sweeps to build on.
+The printed aggregate summary (mean/median/max fraction of cadences excluded, per-case-tier
+transit-overlap counts, worst-offender TIC IDs) is the actual point of running this — see PR #110's
+description for the decision criteria on whether this warrants becoming an active gate later.
 
 ## Deploy triggering: no automatic redeploy on push
 
