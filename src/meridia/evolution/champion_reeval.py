@@ -44,8 +44,8 @@ from pathlib import Path
 import pandas as pd
 
 from meridia.data.dataset_manifest import DatasetManifest
+from meridia.evolution.fitness import far_penalty, partial_auc, real_far_rate, recall_fitness
 from meridia.evolution.fitness import fitness as compute_fitness
-from meridia.evolution.fitness import partial_auc
 from meridia.evolution.funnel import (
     FunnelConfig,
     _PreparedStarCache,
@@ -97,7 +97,23 @@ def reevaluate_champion(
     `insert_metrics` path every real candidate uses) so its `stage3_raw_rows` are queryable and
     pairable via `candidate_metrics` exactly like any other candidate's -- `paired_bootstrap_delta`
     needs those raw rows, not just the summary fitness float, to compare a re-eval against a
-    future challenger."""
+    future challenger.
+
+    Phase 5.5-F interaction, worth stating explicitly because it is easy to misread: running
+    under `fresh_seed` re-draws the real_far axis too. `funnel.real_far_stars` is a pure function
+    of `(run_seed, manifest)`, so a different seed selects a DIFFERENT set of K DEV stars (and
+    different realization seeds). That is FIXED WITHIN a run -- which is what makes `far_penalty`
+    comparable across generations and constant across the promotion gate's bootstrap resamples --
+    but this function deliberately steps outside the run's seed, so its `reeval_fitness` reflects
+    a different real-noise sample than the archived `fitness` it is compared against.
+
+    That is consistent with what a de-biasing re-eval is FOR (re-drawing the answer key to see
+    whether a result survives), and it makes the real_far term a genuine held-out generalization
+    check rather than a re-measurement of the same 20 stars. But it does mean the two numbers
+    differ on two axes now (injection seeds AND real-noise stars), so a gap between them is not
+    attributable to either one alone. Safe because reeval output is display/diagnostic only --
+    never fed back into fitness, eviction, admission or sampling (see archive.py::ArchiveEntry's
+    reeval_* fields)."""
     funnel_result = run_funnel(
         source_code,
         manifest,
@@ -147,7 +163,22 @@ def reevaluate_champion(
         len(funnel_result.stage3_raw_rows),
         stage3_raw_rows=funnel_result.stage3_raw_rows,
     )
-    store.update_stage3_fitness(candidate_id, reeval_fitness, q, None, None, pauc=reeval_pauc)
+    # Phase 5.5-F: persist the re-eval's own factors too, not just the product. Without these a
+    # reeval that dropped purely because the champion fires on a DIFFERENT draw of real stars
+    # would be indistinguishable from one that lost synthetic recall -- and telling those two
+    # apart is the entire point of the re-eval.
+    reeval_far_real = real_far_rate(funnel_result.stage3_raw_rows, q)
+    store.update_stage3_fitness(
+        candidate_id,
+        reeval_fitness,
+        q,
+        None,
+        None,
+        pauc=reeval_pauc,
+        f_recall=recall_fitness(funnel_result.stage3_raw_rows, q),
+        far_real=reeval_far_real,
+        far_penalty=None if reeval_far_real is None else far_penalty(reeval_far_real, q),
+    )
     store.update_archive_reeval(archive_id, reeval_fitness, candidate_id, reeval_pauc=reeval_pauc)
 
     return ChampionReevalResult(
