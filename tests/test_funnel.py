@@ -2411,7 +2411,11 @@ def test_real_far_crash_rows_are_emitted_not_suppressed(monkeypatch, make_synthe
     assert real_far_rate(result.stage3_raw_rows, 0.1) == pytest.approx(1.0)
     # Reported separately from the main stage3 crash fraction, so a candidate crashing ONLY on
     # inverted flux cannot hide inside the pooled 0.5 max_crash_fraction denominator.
-    assert result.recall_by_case["real_far_crash_fraction"] == pytest.approx(1.0)
+    assert result.real_far_crash_fraction == pytest.approx(1.0)
+    # It must NOT be smuggled into recall_by_case: that dict is {stage_name: [records]} and
+    # loop.py builds a DataFrame per value, so a bare float there is a crash on the
+    # metrics-persistence path rather than a display quirk.
+    assert "real_far_crash_fraction" not in result.recall_by_case
 
 
 def test_real_far_disabled_produces_no_rows_and_no_runtime_key(

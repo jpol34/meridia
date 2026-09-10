@@ -572,6 +572,17 @@ class CandidateFunnelResult:
     # single failing invocation to attribute output to.
     error_stdout: str | None = None
     error_stderr: str | None = None
+    # Phase 5.5-F: fraction of the real_far sub-pass's evaluations that crashed. A DEDICATED
+    # field, deliberately NOT a key in `recall_by_case`: that dict is structurally
+    # {stage_name: [records]} and `loop.py` iterates it building a DataFrame per value, so a bare
+    # float in there is a runtime crash on the metrics-persistence path, not a display quirk.
+    #
+    # Reported separately from the main stage3 crash fraction and never pooled into
+    # `max_crash_fraction`'s denominator: 40 real_far evaluations against stage3's ~1,472 means a
+    # candidate that crashes on EVERY inverted curve and no injected one would read a ~2.7% pooled
+    # crash rate -- far under the 0.5 threshold -- and pass as healthy. None when the axis is
+    # disabled or produced no rows.
+    real_far_crash_fraction: float | None = None
     # Phase 3 (docs/ROADMAP.md item 3.2): kinds of any property-check violations
     # (`property_checks.py::PropertyViolation.kind`) that rejected this candidate at stage1. None
     # for every other rejection reason (including a stage1 rejection for a different reason), and
@@ -1584,6 +1595,7 @@ def _run_funnel_stages(
     #
     # `stage_name="stage3"` so its rows land in the SAME resume bucket as the recall pass and a
     # `--resume` reconstructs both together from one `get_completed_evaluation_rows` call.
+    real_far_crash_fraction: float | None = None
     if funnel_config.real_far_enabled:
         real_far_outcome = _run_stage(
             candidate_source,
@@ -1630,8 +1642,10 @@ def _run_funnel_stages(
         # a 2.7% pooled crash rate -- comfortably under the 0.5 threshold -- and sail through with
         # zero real_far rows and therefore zero penalty. Exactly the silent-exemption hole this
         # item exists to close.
+        # Carried on its own typed field, NOT as a `stage_metrics` key -- that dict is
+        # {stage_name: [records]} and loop.py builds a DataFrame from each value.
         n_real_far = len(real_far_outcome.rows)
-        stage_metrics["real_far_crash_fraction"] = (
+        real_far_crash_fraction = (
             sum(1 for r in real_far_outcome.rows if r.get("crashed", False)) / n_real_far
             if n_real_far
             else None
@@ -1655,4 +1669,5 @@ def _run_funnel_stages(
         [],
         stage3_rows,
         stage_runtimes=stage_runtimes,
+        real_far_crash_fraction=real_far_crash_fraction,
     )
