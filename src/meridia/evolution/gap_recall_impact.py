@@ -276,17 +276,27 @@ def _exclude_gap_affected(
     rows: list[dict],
     gap_lookup: dict[tuple, TransitGapOverlapResult],
     min_fraction_to_exclude: float,
-) -> tuple[list[dict], int, int]:
-    """Returns `(filtered_rows, n_no_gap_data, n_zero_transits_observed)`.
+) -> tuple[list[dict], list[dict], int, int]:
+    """Returns `(unaffected_rows, affected_rows, n_no_gap_data, n_zero_transits_observed)`.
 
-    A row with no matching gap-lookup entry passes through UNCHANGED (not dropped, not treated as
-    excluded) -- counted in `n_no_gap_data`, not silently absorbed into the excluded or kept count
-    without a trace. A row whose matching entry has `fraction_transits_affected is None` (i.e.
-    `n_transits_observed == 0` in the gap check) ALSO passes through unchanged, counted separately
-    in `n_zero_transits_observed` -- `None` is NOT the same as `0.0` and must never be treated as
+    `unaffected_rows` pass through when `fraction_transits_affected < min_fraction_to_exclude` (or
+    no gap data / a None fraction, per existing behavior -- unchanged). `affected_rows` are the
+    ones that WOULD be excluded from the "excluded" recall variant (`fraction_transits_affected
+    >= min_fraction_to_exclude`) -- now actually RETAINED here (not discarded via a bare
+    `continue`, as an earlier version of this function did), so recovery rate can be computed on
+    this group too (see `bootstrap_recovery_rate_difference`/`compute_gap_recall_impact`'s new
+    recovery-rate-by-gap-affectedness fields).
+
+    A row with no matching gap-lookup entry passes through UNCHANGED into `unaffected_rows` (not
+    dropped, not treated as excluded/affected) -- counted in `n_no_gap_data`, not silently absorbed
+    into the excluded or kept count without a trace. A row whose matching entry has
+    `fraction_transits_affected is None` (i.e. `n_transits_observed == 0` in the gap check) ALSO
+    passes through unchanged into `unaffected_rows`, counted separately in
+    `n_zero_transits_observed` -- `None` is NOT the same as `0.0` and must never be treated as
     "not affected" (that would silently keep a row this diagnostic has no actual overlap
     measurement for, as if it had been checked and cleared)."""
-    filtered: list[dict] = []
+    unaffected: list[dict] = []
+    affected: list[dict] = []
     n_no_gap_data = 0
     n_zero_transits_observed = 0
     for row in rows:
@@ -294,17 +304,18 @@ def _exclude_gap_affected(
         gap_row = gap_lookup.get(key)
         if gap_row is None:
             n_no_gap_data += 1
-            filtered.append(row)
+            unaffected.append(row)
             continue
         fraction = gap_row.fraction_transits_affected
         if fraction is None:
             n_zero_transits_observed += 1
-            filtered.append(row)
+            unaffected.append(row)
             continue
         if fraction >= min_fraction_to_exclude:
-            continue  # excluded
-        filtered.append(row)
-    return filtered, n_no_gap_data, n_zero_transits_observed
+            affected.append(row)
+            continue
+        unaffected.append(row)
+    return unaffected, affected, n_no_gap_data, n_zero_transits_observed
 
 
 def _downweighted_recall(
@@ -332,6 +343,92 @@ def _downweighted_recall(
     if total_weight == 0.0:
         return None
     return recovered_weight / total_weight
+
+
+def bootstrap_recovery_rate_difference(
+    affected_rows: list[dict],
+    unaffected_rows: list[dict],
+    tau: float,
+    n_resamples: int = 4000,
+    seed: int = 0,
+) -> tuple[float, float] | None:
+    """Star-resampled bootstrap CI for `(recovery_rate_unaffected - recovery_rate_affected)`.
+
+    WHY NOT A PER-ROW FISHER'S EXACT TEST: rows from the same star are NOT independent trials -- a
+    single star contributes up to 24 rows to one case tier (8 injection seeds x up to 3 cases), all
+    sharing that star's own photometry/systematics. Treating each row as an i.i.d. Bernoulli trial
+    would be exactly the pseudo-replication `paired_bootstrap_delta`'s own docstring warns against
+    ("seeds and cases within a star are correlated... item-level pairing... pretends far more
+    independent information than exists") -- a naive per-row test here would be systematically
+    overconfident given the true independent sample size is ~46 unique stars, not ~368 rows.
+    Instead this mirrors `paired_bootstrap_delta`'s star-resampling design (same B=4000 default,
+    same `np.random.default_rng(seed)` convention, same paired-per-resample construction).
+
+    RESAMPLING-UNIT DESIGN (the statistically load-bearing decision here): `affected_rows`/
+    `unaffected_rows` are a ROW-level partition (from `_exclude_gap_affected`) -- a single star can
+    contribute SOME rows to each side, because different seeds/cases for the same star can differ
+    in whether that particular injected transit's window overlaps a gap. So "resample stars" for
+    this test cannot mean resampling a fixed affected/unaffected split of stars -- it means: each
+    bootstrap iteration draws unique `tic_id`s WITH REPLACEMENT from the pool of stars appearing in
+    EITHER group, then recomputes recovery_rate_affected/recovery_rate_unaffected using ALL rows
+    (from both original groups) belonging to the resampled stars, with a star drawn twice
+    contributing its full row set twice. The difference of THOSE two recomputed rates is one
+    resample's value. This is the same "one star draw feeds both quantities being differenced, in
+    one resample" pairing `paired_bootstrap_delta` uses (there: both candidates; here: both
+    affected/unaffected recomputed rates) -- it correctly preserves within-star correlation while
+    respecting that affected/unaffected is a row-level, not star-level, property.
+
+    Returns `None` if there are fewer than 2 unique stars in EITHER group (mirrors
+    `bootstrap_recall_ci`'s existing None-below-2-stars convention, `statistics.py:34`) -- checked
+    on the ORIGINAL (non-resampled) group membership, since that's what determines whether either
+    side of the observed statistic is itself well-defined."""
+    if not affected_rows or not unaffected_rows:
+        return None
+
+    stars_affected = {row.get("tic_id") for row in affected_rows}
+    stars_unaffected = {row.get("tic_id") for row in unaffected_rows}
+    if len(stars_affected) < 2 or len(stars_unaffected) < 2:
+        return None
+
+    # Group ALL rows (both groups) by star, tagging each row with which group it belongs to --
+    # this is what lets one resampled star draw feed both recomputed rates together (paired).
+    by_star: dict[object, list[tuple[dict, bool]]] = {}
+    for row in affected_rows:
+        by_star.setdefault(row.get("tic_id"), []).append((row, True))
+    for row in unaffected_rows:
+        by_star.setdefault(row.get("tic_id"), []).append((row, False))
+    all_stars = np.array(sorted(by_star.keys(), key=str))
+
+    def _rate_difference(star_ids) -> float | None:
+        n_aff = n_rec_aff = 0
+        n_unaff = n_rec_unaff = 0
+        for star_id in star_ids:
+            for row, is_affected in by_star[star_id]:
+                recovered = _row_recovered_safe(row, tau)
+                if is_affected:
+                    n_aff += 1
+                    n_rec_aff += int(recovered)
+                else:
+                    n_unaff += 1
+                    n_rec_unaff += int(recovered)
+        if n_aff == 0 or n_unaff == 0:
+            return None
+        return (n_rec_unaff / n_unaff) - (n_rec_aff / n_aff)
+
+    rng = np.random.default_rng(seed)
+    diffs: list[float] = []
+    for _ in range(n_resamples):
+        drawn = rng.choice(all_stars, size=len(all_stars), replace=True)
+        diff = _rate_difference(drawn)
+        # A resample whose draw happens to contain zero rows for one side (possible only in
+        # degenerate small-N draws) is scored as no-difference rather than silently dropped --
+        # dropping would bias the tail/CI toward whichever side survives more draws.
+        diffs.append(0.0 if diff is None else diff)
+
+    diffs_arr = np.asarray(diffs)
+    lower = float(np.percentile(diffs_arr, 2.5))
+    upper = float(np.percentile(diffs_arr, 97.5))
+    return lower, upper
 
 
 def _verdict(delta: float | None, bootstrap_viable: bool) -> str:
@@ -375,6 +472,18 @@ class CaseTierImpact:
     bootstrap_viable: bool  # n_unique_stars_excluded >= 2
     bootstrap_ci_baseline: tuple[float, float] | None
     verdict: str  # "noise" | "modest" | "material", or "down-weight-only (small-N override)"
+    # Direct recovery-rate-by-gap-affectedness comparison (does NOT require inferring direction
+    # from `delta`'s sign/algebra) -- see `bootstrap_recovery_rate_difference`'s docstring for the
+    # star-resampled significance test and why a per-row Fisher's exact test would be wrong here.
+    n_affected: int
+    n_unaffected: int
+    n_recovered_affected: int | None  # None if n_affected == 0
+    n_recovered_unaffected: int | None  # None if n_unaffected == 0
+    recovery_rate_affected: float | None
+    recovery_rate_unaffected: float | None
+    rate_difference: float | None  # recovery_rate_unaffected - recovery_rate_affected
+    rate_difference_ci: tuple[float, float] | None  # from bootstrap_recovery_rate_difference
+    significant: bool | None  # CI excludes 0; None if CI itself is None (e.g. <2 stars in a group)
 
 
 @dataclass
@@ -439,15 +548,19 @@ def compute_gap_recall_impact(
             else None
         )
 
-        excluded_rows, n_no_gap_data, n_zero_transits_observed = _exclude_gap_affected(
-            case_rows, gap_lookup, min_fraction_to_exclude
+        unaffected_rows, affected_rows, n_no_gap_data, n_zero_transits_observed = (
+            _exclude_gap_affected(case_rows, gap_lookup, min_fraction_to_exclude)
         )
-        n_excluded = n_baseline - len(excluded_rows)
-        n_unique_stars_excluded = _unique_stars(excluded_rows)
+        # n_excluded == len(affected_rows) by construction (_exclude_gap_affected partitions
+        # case_rows into exactly these two lists plus nothing else) -- using the direct count now
+        # that affected_rows is available, rather than keeping two different ways (this count vs.
+        # n_baseline - len(unaffected_rows)) of computing the same number.
+        n_excluded = len(affected_rows)
+        n_unique_stars_excluded = _unique_stars(unaffected_rows)
 
-        if tau is not None and excluded_rows:
-            recovered = sum(1 for row in excluded_rows if _row_recovered_safe(row, tau))
-            recall_excluded = recovered / len(excluded_rows)
+        if tau is not None and unaffected_rows:
+            recovered = sum(1 for row in unaffected_rows if _row_recovered_safe(row, tau))
+            recall_excluded = recovered / len(unaffected_rows)
         else:
             recall_excluded = None
 
@@ -478,6 +591,45 @@ def compute_gap_recall_impact(
 
         verdict = _verdict(delta, bootstrap_viable)
 
+        # Direct recovery-rate-by-gap-affectedness comparison -- answers "does recovery rate
+        # differ between gap-affected and unaffected items, beyond what chance would produce?"
+        # directly, rather than requiring the reader to infer direction from `delta`'s sign. All
+        # denominators guarded (None, never ZeroDivisionError) -- some detector/tier/seed
+        # combinations legitimately have n_affected == 0 (e.g. "easy" tier rarely overlaps gaps).
+        n_affected = len(affected_rows)
+        n_unaffected = len(unaffected_rows)
+        n_recovered_affected = (
+            None
+            if n_affected == 0 or tau is None
+            else sum(1 for row in affected_rows if _row_recovered_safe(row, tau))
+        )
+        n_recovered_unaffected = (
+            None
+            if n_unaffected == 0 or tau is None
+            else sum(1 for row in unaffected_rows if _row_recovered_safe(row, tau))
+        )
+        recovery_rate_affected = (
+            None if n_recovered_affected is None else n_recovered_affected / n_affected
+        )
+        recovery_rate_unaffected = (
+            None if n_recovered_unaffected is None else n_recovered_unaffected / n_unaffected
+        )
+        rate_difference = (
+            recovery_rate_unaffected - recovery_rate_affected
+            if recovery_rate_affected is not None and recovery_rate_unaffected is not None
+            else None
+        )
+        rate_difference_ci = (
+            bootstrap_recovery_rate_difference(affected_rows, unaffected_rows, tau)
+            if tau is not None and affected_rows and unaffected_rows
+            else None
+        )
+        significant = (
+            None
+            if rate_difference_ci is None
+            else not (rate_difference_ci[0] <= 0.0 <= rate_difference_ci[1])
+        )
+
         per_case.append(
             CaseTierImpact(
                 case=case,
@@ -494,6 +646,15 @@ def compute_gap_recall_impact(
                 bootstrap_viable=bootstrap_viable,
                 bootstrap_ci_baseline=bootstrap_ci_baseline,
                 verdict=verdict,
+                n_affected=n_affected,
+                n_unaffected=n_unaffected,
+                n_recovered_affected=n_recovered_affected,
+                n_recovered_unaffected=n_recovered_unaffected,
+                recovery_rate_affected=recovery_rate_affected,
+                recovery_rate_unaffected=recovery_rate_unaffected,
+                rate_difference=rate_difference,
+                rate_difference_ci=rate_difference_ci,
+                significant=significant,
             )
         )
 

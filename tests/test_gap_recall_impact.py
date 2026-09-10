@@ -18,6 +18,7 @@ from meridia.evolution.gap_recall_impact import (
     _exclude_gap_affected,
     _row_key,
     _verdict,
+    bootstrap_recovery_rate_difference,
     build_gap_lookup_for_rows,
     compute_gap_recall_impact,
     compute_row_gap_overlap,
@@ -79,8 +80,9 @@ def test_row_key_mismatched_sector_does_not_join():
 def test_no_gap_data_row_passes_through_unchanged_and_is_counted():
     rows = [_bench_row("t0", 5, 42, "weak", 1.0)]
     gap_lookup = {}  # no matching gap-overlap entry at all
-    filtered, n_no_gap_data, n_zero = _exclude_gap_affected(rows, gap_lookup, 0.5)
-    assert filtered == rows  # NOT dropped
+    unaffected, affected, n_no_gap_data, n_zero = _exclude_gap_affected(rows, gap_lookup, 0.5)
+    assert unaffected == rows  # NOT dropped
+    assert affected == []
     assert n_no_gap_data == 1
     assert n_zero == 0
 
@@ -91,8 +93,9 @@ def test_no_gap_data_row_passes_through_unchanged_and_is_counted():
 def test_none_fraction_counted_as_zero_transits_not_zero_point_zero():
     rows = [_bench_row("t0", 5, 42, "weak", 1.0)]
     gap_lookup = _make_gap_lookup([("t0", 5, 42, "weak", None)])
-    filtered, n_no_gap_data, n_zero = _exclude_gap_affected(rows, gap_lookup, 0.5)
-    assert filtered == rows  # passes through unchanged, not excluded
+    unaffected, affected, n_no_gap_data, n_zero = _exclude_gap_affected(rows, gap_lookup, 0.5)
+    assert unaffected == rows  # passes through unchanged, not excluded
+    assert affected == []
     assert n_no_gap_data == 0
     assert n_zero == 1
 
@@ -113,8 +116,12 @@ def test_exclude_gap_affected_above_threshold_excluded_below_kept():
             ("equal", 5, 42, "weak", 0.5),  # exactly at threshold -- excluded (>=)
         ]
     )
-    filtered, n_no_gap_data, n_zero = _exclude_gap_affected(rows, gap_lookup, 0.5)
-    assert {r["tic_id"] for r in filtered} == {"below"}
+    unaffected, affected, n_no_gap_data, n_zero = _exclude_gap_affected(rows, gap_lookup, 0.5)
+    assert {r["tic_id"] for r in unaffected} == {"below"}
+    # affected_rows now actually RETAINS the excluded items (not just a count) -- the real fix
+    # this session's adversarial review found (a bare `continue` used to discard them).
+    assert {r["tic_id"] for r in affected} == {"above", "equal"}
+    assert all(r["case"] == "weak" for r in affected)
     assert n_no_gap_data == 0
     assert n_zero == 0
 
@@ -125,8 +132,9 @@ def test_exclude_gap_affected_no_gap_data_rows_pass_through_unchanged():
         _bench_row("unknown", 5, 42, "weak", 1.0),
     ]
     gap_lookup = _make_gap_lookup([("known", 5, 42, "weak", 0.9)])  # excluded
-    filtered, n_no_gap_data, n_zero = _exclude_gap_affected(rows, gap_lookup, 0.5)
-    assert {r["tic_id"] for r in filtered} == {"unknown"}
+    unaffected, affected, n_no_gap_data, n_zero = _exclude_gap_affected(rows, gap_lookup, 0.5)
+    assert {r["tic_id"] for r in unaffected} == {"unknown"}
+    assert {r["tic_id"] for r in affected} == {"known"}
     assert n_no_gap_data == 1
     assert n_zero == 0
 
@@ -165,6 +173,89 @@ def test_downweighted_recall_unmatched_row_gets_full_weight():
     rows = [_bench_row("t0", 5, 42, "weak", 1.0, status="exact")]
     result = _downweighted_recall(rows, {}, tau=0.5)
     assert result == pytest.approx(1.0)
+
+
+# --- bootstrap_recovery_rate_difference ------------------------------------------------------
+
+
+def _recovery_row(tic_id, seed, recovered):
+    return _bench_row(
+        tic_id, 5, seed, "weak", top_score=(1.0 if recovered else 0.0), status="exact"
+    )
+
+
+def test_bootstrap_recovery_rate_difference_detects_known_clear_difference():
+    """Affected group is mostly-not-recovered, unaffected group is mostly-recovered -- a large,
+    unambiguous true difference. The returned CI's sign must match the true direction
+    (recovery_rate_unaffected > recovery_rate_affected, i.e. a positive difference) and must
+    exclude 0 (significant). Stars are deliberately HETEROGENEOUS (each star's own recovered
+    fraction varies by star index) -- if every star had an identical row composition, resampling
+    stars with replacement would produce the exact same ratio on every draw (duplication scales
+    numerator and denominator together), collapsing the CI to a single point regardless of real
+    star-to-star sampling variance; real data is never that uniform."""
+    tau = 0.5
+    affected_rows = []
+    unaffected_rows = []
+    # 12 stars, each contributing 3 affected + 3 unaffected rows -- affected rows recover on
+    # average ~1/6 of the time, unaffected rows recover on average ~5/6, with the exact fraction
+    # varying by star so resampling produces real variance.
+    for i in range(12):
+        tic_id = f"star{i}"
+        for j, seed in enumerate((1, 2, 3)):
+            recovered = (i + j) % 6 == 0  # ~1/6 recovered
+            affected_rows.append(_recovery_row(tic_id, seed, recovered))
+        for j, seed in enumerate((11, 12, 13)):
+            recovered = (i + j) % 6 != 0  # ~5/6 recovered
+            unaffected_rows.append(_recovery_row(tic_id, seed, recovered))
+
+    result = bootstrap_recovery_rate_difference(affected_rows, unaffected_rows, tau, seed=0)
+    assert result is not None
+    ci_low, ci_high = result
+    assert ci_low > 0.0  # excludes 0 -- significant
+    assert ci_low <= ci_high
+
+
+def test_bootstrap_recovery_rate_difference_similar_rates_not_significant():
+    """Both groups have near-identical recovery rates -- the CI must be centered near 0 and must
+    NOT reliably exclude 0 (not significant). Fixed seed keeps this deterministic."""
+    tau = 0.5
+    affected_rows = []
+    unaffected_rows = []
+    for i in range(10):
+        tic_id = f"star{i}"
+        for j, seed in enumerate((1, 2, 3, 4)):
+            recovered = (i + j) % 2 == 0  # 50% recovered, varies by star
+            affected_rows.append(_recovery_row(tic_id, seed, recovered))
+        for j, seed in enumerate((11, 12, 13, 14)):
+            recovered = (i + j) % 2 == 0  # 50% recovered -- same rate as affected
+            unaffected_rows.append(_recovery_row(tic_id, seed, recovered))
+
+    result = bootstrap_recovery_rate_difference(affected_rows, unaffected_rows, tau, seed=0)
+    assert result is not None
+    ci_low, ci_high = result
+    assert ci_low <= 0.0 <= ci_high  # CI does not exclude 0 -- not significant
+    assert abs((ci_low + ci_high) / 2.0) < 0.3  # centered near 0
+
+
+def test_bootstrap_recovery_rate_difference_none_below_two_stars_in_a_group():
+    """Mirrors bootstrap_recall_ci's existing None-below-2-stars convention -- here checked
+    per-group (fewer than 2 unique stars in EITHER group -> None)."""
+    tau = 0.5
+    affected_rows = [_recovery_row("only_star", 1, False)]  # 1 unique star in affected group
+    unaffected_rows = [
+        _recovery_row("star_a", 1, True),
+        _recovery_row("star_b", 1, True),
+    ]
+    assert bootstrap_recovery_rate_difference(affected_rows, unaffected_rows, tau) is None
+    # symmetric check: too few stars in the OTHER group also returns None.
+    assert bootstrap_recovery_rate_difference(unaffected_rows, affected_rows, tau) is None
+
+
+def test_bootstrap_recovery_rate_difference_none_when_a_group_is_empty():
+    tau = 0.5
+    rows = [_recovery_row("t0", 1, True), _recovery_row("t1", 1, True)]
+    assert bootstrap_recovery_rate_difference([], rows, tau) is None
+    assert bootstrap_recovery_rate_difference(rows, [], tau) is None
 
 
 # --- _verdict -------------------------------------------------------------------------------
@@ -460,6 +551,47 @@ def test_compute_gap_recall_impact_basic_shape():
     assert weak.n_excluded == 3  # the 3 rows with fraction 0.9 >= 0.5
 
 
+def test_compute_gap_recall_impact_recovery_rate_fields_zero_denominator_guard():
+    """A case tier with NO gap-affected rows (n_affected == 0) must report None for every
+    recovery-rate field derived from that denominator, not raise ZeroDivisionError."""
+    rows = [_make_row(f"c{i}", 1, 42, "control", 0.1, "none") for i in range(6)]
+    rows += [_make_row(f"t{i}", 1, 42, "weak", 1.0, "exact") for i in range(6)]
+    # every row's fraction is well below the exclude threshold -- nothing is gap-affected.
+    gap_lookup = _make_gap_lookup([(f"t{i}", 1, 42, "weak", 0.05) for i in range(6)])
+
+    stats = compute_gap_recall_impact(rows, gap_lookup, q=0.5, detector_name="baseline", seed=42)
+    weak = {tier.case: tier for tier in stats.per_case}["weak"]
+    assert weak.n_affected == 0
+    assert weak.n_unaffected == 6
+    assert weak.n_recovered_affected is None
+    assert weak.recovery_rate_affected is None
+    assert weak.rate_difference is None
+    assert weak.rate_difference_ci is None
+    assert weak.significant is None
+    # unaffected side is well-defined and non-degenerate.
+    assert weak.n_recovered_unaffected == 6
+    assert weak.recovery_rate_unaffected == pytest.approx(1.0)
+
+
+def test_compute_gap_recall_impact_recovery_rate_fields_populated_when_both_groups_present():
+    rows = [_make_row(f"c{i}", 1, 42, "control", 0.1, "none") for i in range(6)]
+    rows += [_make_row(f"t{i}", 1, 42, "weak", 1.0, "exact") for i in range(6)]
+    gap_lookup = _make_gap_lookup([(f"t{i}", 1, 42, "weak", 0.9) for i in range(3)])
+    gap_lookup.update(_make_gap_lookup([(f"t{i}", 1, 42, "weak", 0.1) for i in range(3, 6)]))
+
+    stats = compute_gap_recall_impact(rows, gap_lookup, q=0.5, detector_name="baseline", seed=42)
+    weak = {tier.case: tier for tier in stats.per_case}["weak"]
+    assert weak.n_affected == 3
+    assert weak.n_unaffected == 3
+    assert weak.recovery_rate_affected == pytest.approx(1.0)
+    assert weak.recovery_rate_unaffected == pytest.approx(1.0)
+    assert weak.rate_difference == pytest.approx(0.0)
+    # only 1 unique star per row here would be needed for a real CI, but this fixture has enough
+    # stars per group (3 each) for bootstrap_recovery_rate_difference to return a real CI.
+    assert weak.rate_difference_ci is not None
+    assert weak.significant is not None
+
+
 def test_bootstrap_ci_is_none_for_easy_tier_not_degenerate_zero():
     """Regression test for a real bug found by /code-review: bootstrap_recall_ci's internal
     scorer (funnel.py::recall_score_from_recall_by_case) only understands case names
@@ -526,6 +658,16 @@ def test_insert_and_iter_gap_recall_impact_checks_round_trip(store):
         bootstrap_ci_low=0.5,
         bootstrap_ci_high=0.8,
         verdict="modest",
+        n_affected=4,
+        n_unaffected=6,
+        n_recovered_affected=1,
+        n_recovered_unaffected=5,
+        recovery_rate_affected=0.25,
+        recovery_rate_unaffected=5.0 / 6.0,
+        rate_difference=5.0 / 6.0 - 0.25,
+        rate_difference_ci_low=0.1,
+        rate_difference_ci_high=0.6,
+        significant=True,
     )
     assert check_id > 0
 
@@ -552,6 +694,62 @@ def test_insert_and_iter_gap_recall_impact_checks_round_trip(store):
     assert row["bootstrap_ci_low"] == pytest.approx(0.5)
     assert row["bootstrap_ci_high"] == pytest.approx(0.8)
     assert row["verdict"] == "modest"
+    assert row["n_affected"] == 4
+    assert row["n_unaffected"] == 6
+    assert row["n_recovered_affected"] == 1
+    assert row["n_recovered_unaffected"] == 5
+    assert row["recovery_rate_affected"] == pytest.approx(0.25)
+    assert row["recovery_rate_unaffected"] == pytest.approx(5.0 / 6.0)
+    assert row["rate_difference"] == pytest.approx(5.0 / 6.0 - 0.25)
+    assert row["rate_difference_ci_low"] == pytest.approx(0.1)
+    assert row["rate_difference_ci_high"] == pytest.approx(0.6)
+    assert row["significant"] is True
+
+
+def test_insert_gap_recall_impact_check_new_fields_none_round_trip(store):
+    """A row with `significant=None` (CI undefined, e.g. <2 stars in a group) round-trips as
+    None, not as False/0 -- a real tri-state, not a bool-coerced int."""
+    store.insert_gap_recall_impact_check(
+        detector_name="baseline",
+        seed=99,
+        min_fraction_to_exclude=0.5,
+        manifest_hash=None,
+        funnel_config_hash=None,
+        case="weak",
+        n_baseline=1,
+        n_excluded=0,
+        n_no_gap_data=0,
+        n_zero_transits_observed=0,
+        recall_baseline=None,
+        recall_excluded=None,
+        recall_downweighted=None,
+        delta=None,
+        n_unique_stars_baseline=1,
+        n_unique_stars_excluded=1,
+        bootstrap_viable=False,
+        bootstrap_ci_low=None,
+        bootstrap_ci_high=None,
+        verdict="down-weight-only (small-N override)",
+        n_affected=0,
+        n_unaffected=1,
+        n_recovered_affected=None,
+        n_recovered_unaffected=1,
+        recovery_rate_affected=None,
+        recovery_rate_unaffected=1.0,
+        rate_difference=None,
+        rate_difference_ci_low=None,
+        rate_difference_ci_high=None,
+        significant=None,
+    )
+    rows = store.iter_gap_recall_impact_checks(seed=99)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["n_affected"] == 0
+    assert row["n_recovered_affected"] is None
+    assert row["recovery_rate_affected"] is None
+    assert row["rate_difference"] is None
+    assert row["rate_difference_ci_low"] is None
+    assert row["significant"] is None
 
 
 def test_iter_gap_recall_impact_checks_filters_by_seed_and_detector(store):

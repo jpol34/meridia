@@ -996,6 +996,29 @@ def gap_recall_impact_command(
                 f"n_unique_stars_baseline={tier.n_unique_stars_baseline} "
                 f"bootstrap_viable={tier.bootstrap_viable}"
             )
+            rate_aff = (
+                "n/a"
+                if tier.recovery_rate_affected is None
+                else f"{tier.recovery_rate_affected:.3f}"
+            )
+            rate_unaff = (
+                "n/a"
+                if tier.recovery_rate_unaffected is None
+                else f"{tier.recovery_rate_unaffected:.3f}"
+            )
+            rate_diff_s = "n/a" if tier.rate_difference is None else f"{tier.rate_difference:+.3f}"
+            rate_ci_s = (
+                "n/a"
+                if tier.rate_difference_ci is None
+                else f"[{tier.rate_difference_ci[0]:+.3f},{tier.rate_difference_ci[1]:+.3f}]"
+            )
+            significant_s = "n/a" if tier.significant is None else str(tier.significant)
+            typer.echo(
+                f"    recovery_rate_affected={rate_aff} recovery_rate_unaffected={rate_unaff} "
+                f"rate_difference={rate_diff_s} rate_difference_ci={rate_ci_s} "
+                f"n_affected={tier.n_affected} n_unaffected={tier.n_unaffected} "
+                f"significant={significant_s}"
+            )
 
             store.insert_gap_recall_impact_check(
                 detector_name=stats.detector_name,
@@ -1022,6 +1045,20 @@ def gap_recall_impact_command(
                     None if tier.bootstrap_ci_baseline is None else tier.bootstrap_ci_baseline[1]
                 ),
                 verdict=tier.verdict,
+                n_affected=tier.n_affected,
+                n_unaffected=tier.n_unaffected,
+                n_recovered_affected=tier.n_recovered_affected,
+                n_recovered_unaffected=tier.n_recovered_unaffected,
+                recovery_rate_affected=tier.recovery_rate_affected,
+                recovery_rate_unaffected=tier.recovery_rate_unaffected,
+                rate_difference=tier.rate_difference,
+                rate_difference_ci_low=(
+                    None if tier.rate_difference_ci is None else tier.rate_difference_ci[0]
+                ),
+                rate_difference_ci_high=(
+                    None if tier.rate_difference_ci is None else tier.rate_difference_ci[1]
+                ),
+                significant=tier.significant,
             )
     finally:
         store.close()
