@@ -143,14 +143,20 @@ Same "state cost, get go-ahead, reset `RUN_MODE` after" protocol applies, plus t
 `railway variables --set` rule above — which matters most here, since a half-applied variable set
 on this job type starts a real, billed arm against the wrong `STATE_ASSET`.
 
-### `EVOLVE_WORKERS` (default 32)
+### `EVOLVE_WORKERS` (default empty — `--workers` omitted, `evolve` sizes its own pool)
 
-`run_evolve_job.sh` passes `--workers "${EVOLVE_WORKERS}"` to `meridia evolve` explicitly rather
-than letting the flag fall back to its own `os.cpu_count()` default. Inside a container that call
-reports the **host's** core count, not the plan's vCPU limit, so leaving it implicit lets the
-baseline pass size its process pool for a machine the job does not have. This dial controls the
-one-time BLS baseline pass **only** — candidate funnel concurrency is separate and stays under
+`run_evolve_job.sh` no longer hardcodes this to 32. Left unset, `--workers` is omitted from the
+`meridia evolve` invocation entirely, letting `evolution/concurrency.py::resolve_concurrency` size
+the one-time BLS baseline pass's process pool instead of a number hardcoded in this script. This
+dial controls the baseline pass **only** — candidate funnel concurrency is separate and stays under
 `${BUDGETS_CONFIG}`'s `max_concurrent_candidates` / `max_concurrent_evaluations_per_candidate`.
+
+**What "sizes its own pool" actually means depends on `cpu_scaling.mode`** (every shipped config
+ships `mode: fixed`, see `budgets.railway.yaml`'s own comment for the gated Phase 2 flip to
+`auto`): under `fixed`, the resolved width is `os.cpu_count() or 4` — the **host's** core count,
+not the plan's vCPU limit, same caveat this section used to warn about for a hardcoded 32. Only
+under `mode: auto` does it derive from the container's actual cgroup-aware CPU budget
+(`src/meridia/utils/cpu.py`). Set `EVOLVE_WORKERS` explicitly to pin a value regardless of mode.
 
 Varying it is output-safe: the baseline pass collects results in submission order and has no
 wall-clock timeout, so its rows are invariant to worker count. The startup `CPU inventory:` log

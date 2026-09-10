@@ -792,9 +792,13 @@ def test_omitted_baseline_workers_falls_through_to_the_resolved_default(monkeypa
     """Companion to the test above, for the other half of the 2026-09-08 fix: `evolve --workers`
     used to default to `os.cpu_count() or 4`, so this parameter was ALWAYS set and the
     auto-detection path in `concurrency.py::resolve_concurrency` could never fire for the baseline
-    pass. With the override omitted, the resolved value must reach the pool instead -- 1 under the
-    default `cpu_scaling.mode: fixed`, matching `ensure_baseline_rows`' own default, i.e. no
-    behavior change for any caller that never passed the flag."""
+    pass. With the override omitted, the resolved value must reach the pool instead --
+    `os.cpu_count() or 4` under the default `cpu_scaling.mode: fixed` (found live on Railway,
+    2026-09-10: an earlier version of this fallback was a literal `1`, which silently regressed
+    the baseline pass to serial for any caller relying on the omitted-flag default -- exactly what
+    `run_evolve_job.sh` became once it stopped hardcoding `--workers 32`). `os.cpu_count() or 4`
+    is what actually reproduces "no behavior change for any caller that never passed the flag",
+    since that was `evolve --workers`'s own bare default before this module existed."""
     captured_max_workers: list[int | None] = []
 
     def fake_run_baseline_benchmark(
@@ -845,7 +849,8 @@ def test_omitted_baseline_workers_falls_through_to_the_resolved_default(monkeypa
     )
 
     assert captured_max_workers, "run_baseline_benchmark was never called"
-    assert all(w == 1 for w in captured_max_workers)
+    expected = os.cpu_count() or 4
+    assert all(w == expected for w in captured_max_workers)
 
 
 class _OneSlotRaisesLLMProvider:

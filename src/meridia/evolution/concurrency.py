@@ -105,7 +105,7 @@ def resolve_concurrency(
 
     if mode != "auto":
         return ResolvedConcurrency(
-            baseline_workers=_override_or(baseline_workers_override, 1),
+            baseline_workers=_override_or(baseline_workers_override, os.cpu_count() or 4),
             max_concurrent_candidates=max(1, budgets.max_concurrent_candidates),
             max_concurrent_evaluations_per_candidate=max(
                 1, budgets.max_concurrent_evaluations_per_candidate
