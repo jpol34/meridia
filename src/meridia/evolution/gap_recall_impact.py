@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from meridia.data.quality_gaps import DEFAULT_AGGREGATE_FLAG_FRACTION
 from meridia.evolution.fitness import (
     DISPLAY_CASES,
+    FITNESS_CASES,
     matched_fpr_threshold,
     thresholded_recall_by_case,
 )
@@ -273,7 +274,19 @@ def compute_gap_recall_impact(
         )
 
         bootstrap_viable = n_unique_stars_excluded >= 2
-        bootstrap_ci_baseline = bootstrap_recall_ci(case_rows) if case_rows else None
+        # bootstrap_recall_ci -> recall_score_from_recall_by_case (funnel.py) only ever averages
+        # case names "weak"/"moderate" and silently returns 0.0 for anything else -- calling it
+        # for "easy" alone would produce a degenerate (0.0, 0.0) CI on every resample regardless
+        # of actual data (found by /code-review). Restrict to FITNESS_CASES, matching this
+        # module's own plan-stage output example, which always showed "n/a (display only)" for
+        # easy's CI column. Also note: even for weak/moderate this CI reflects
+        # recall_by_case's un-thresholded exact+harmonic status metric, not the tau-thresholded
+        # recall_baseline displayed beside it -- a real metric-mismatch caveat (flagged by
+        # /code-review as a softer, non-blocking note), kept as a cross-check on the general
+        # scale of sampling noise for this tier, not a CI on recall_baseline itself.
+        bootstrap_ci_baseline = (
+            bootstrap_recall_ci(case_rows) if case_rows and case in FITNESS_CASES else None
+        )
 
         verdict = _verdict(delta, bootstrap_viable)
 

@@ -235,6 +235,33 @@ def test_compute_gap_recall_impact_basic_shape():
     assert weak.n_excluded == 3  # the 3 rows with fraction 0.9 >= 0.5
 
 
+def test_bootstrap_ci_is_none_for_easy_tier_not_degenerate_zero():
+    """Regression test for a real bug found by /code-review: bootstrap_recall_ci's internal
+    scorer (funnel.py::recall_score_from_recall_by_case) only understands case names
+    "weak"/"moderate" and silently returns 0.0 for anything else, so calling it on "easy"-only
+    rows produced a degenerate (0.0, 0.0) CI on every resample regardless of real data. easy's
+    bootstrap_ci_baseline must be None (matching this module's own "n/a (display only)"
+    output convention), not a fake (0.0, 0.0) interval."""
+    rows = [_make_row(f"t{i}", 1, 42, "easy", 1.0, "exact") for i in range(6)]
+    quality_gap_rows = [_gap_row(f"t{i}", 1, 42, "easy", 0.1) for i in range(6)]
+
+    stats = compute_gap_recall_impact(
+        rows, quality_gap_rows, q=0.5, detector_name="baseline", seed=42
+    )
+    cases = {tier.case: tier for tier in stats.per_case}
+    assert cases["easy"].bootstrap_ci_baseline is None
+    # weak/moderate are the cases recall_score_from_recall_by_case actually understands -- confirm
+    # those still get a real (non-None) CI when there's data, i.e. the fix didn't over-broadly
+    # disable the cross-check everywhere.
+    weak_rows = [_make_row(f"t{i}", 1, 42, "weak", 1.0, "exact") for i in range(6)]
+    weak_gap_rows = [_gap_row(f"t{i}", 1, 42, "weak", 0.1) for i in range(6)]
+    weak_stats = compute_gap_recall_impact(
+        weak_rows, weak_gap_rows, q=0.5, detector_name="baseline", seed=42
+    )
+    weak_cases = {tier.case: tier for tier in weak_stats.per_case}
+    assert weak_cases["weak"].bootstrap_ci_baseline is not None
+
+
 # --- Store round-trip -------------------------------------------------------------------------
 
 
