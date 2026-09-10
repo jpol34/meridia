@@ -13,3 +13,4 @@ build/
 *.db
 HANDOFF*.md
 logs/
+docs/
