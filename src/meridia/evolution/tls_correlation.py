@@ -38,6 +38,8 @@ from dataclasses import dataclass
 
 from scipy import stats
 
+from meridia.evolution.fitness import _clears_tau
+
 _CONTROL_CASE = "control"
 _REAL_FAR_CASE = "real_far"
 
@@ -158,7 +160,14 @@ def compute_tls_correlation(
         weak_case_spearman_rho = None
 
     if tau_bls is not None and tau_tls is not None and scored_pairs:
-        agreements = sum(1 for b, t, _c in scored_pairs if (b >= tau_bls) == (t >= tau_tls))
+        # Reuses fitness.py's _clears_tau (strict >) rather than a local `>=` -- the codebase's own
+        # docstring there calls this "THE single definition," precisely because tau is itself one
+        # of the observed scores (matched_fpr_threshold returns the k-th largest control score), so
+        # a row whose score sits exactly on tau is a real, non-degenerate case this must classify
+        # consistently with every other tau comparison in the codebase (see fitness.py:265-271).
+        agreements = sum(
+            1 for b, t, _c in scored_pairs if _clears_tau(b, tau_bls) == _clears_tau(t, tau_tls)
+        )
         recovery_concordance = agreements / len(scored_pairs)
     else:
         recovery_concordance = None

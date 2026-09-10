@@ -105,6 +105,24 @@ def test_compute_tls_correlation_recovery_concordance_uses_each_detectors_own_th
     assert stats.recovery_concordance == pytest.approx(0.5)
 
 
+def test_compute_tls_correlation_recovery_concordance_uses_strict_tau_comparison():
+    """Regression test for a real bug found by /code-review: recovery_concordance must use
+    fitness.py's _clears_tau (strict `>`), not `>=`. A score sitting exactly ON tau is not a
+    corner case here -- matched_fpr_threshold returns the k-th largest control score, so tau IS
+    one of the observed scores by construction, and a `>=` implementation would misclassify that
+    exact control row as a "pass" -- the same tied-threshold degeneracy that caused the
+    candidate-245 promotion bug (docs/ROADMAP.md Phase 5.5).
+
+    Constructed so `>=` and `>` disagree on the outcome, not just the reasoning: BLS's score sits
+    exactly on tau_bls (a tie), TLS's score clearly clears tau_tls (not a tie). Under `>=` the BLS
+    tie reads as "pass", agreeing with TLS's clear pass -> concordance 1.0. Under the correct
+    strict `>`, the BLS tie reads as "fail" while TLS passes -> discordant -> concordance 0.0."""
+    bls_rows = [_row("t0", 1, "weak", 3.0)]  # top_score exactly equals tau_bls -- a tie
+    tls_rows = [_row("t0", 1, "weak", 9.0)]  # top_score clearly above tau_tls -- not a tie
+    stats = compute_tls_correlation(bls_rows, tls_rows, tau_bls=3.0, tau_tls=3.0)
+    assert stats.recovery_concordance == pytest.approx(0.0)
+
+
 def test_compute_tls_correlation_recovery_concordance_none_without_both_thresholds():
     bls_rows = [_row("t0", 1, "weak", 5.0)]
     tls_rows = [_row("t0", 1, "weak", 5.0)]
