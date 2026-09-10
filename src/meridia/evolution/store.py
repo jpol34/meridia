@@ -381,6 +381,11 @@ CREATE TABLE IF NOT EXISTS gap_recall_impact_checks (
 CREATE INDEX IF NOT EXISTS idx_gap_recall_impact_checks_scope
     ON gap_recall_impact_checks (detector_name, seed, id);
 """
+# NOTE: the recovery-rate-by-gap-affectedness columns (n_affected, n_unaffected, ...,
+# significant) below are added via _MIGRATIONS, not here in the bare CREATE TABLE DDL -- the live
+# Railway evolve.db already has rows in gap_recall_impact_checks (a real, non-hypothetical
+# production table), so a DDL-only edit would only ever apply to a brand-new DB file, never to
+# that existing one. See _MIGRATIONS below for the actual ALTER TABLE entries.
 
 # `run_id` was added after the original schema shipped -- CREATE TABLE IF NOT EXISTS above does
 # nothing for a DB file that already has an `llm_calls` table without the column, so it's added
@@ -710,6 +715,31 @@ _MIGRATIONS = [
     "ALTER TABLE promotion_attempts ADD COLUMN gate_inverted_scrambled_far REAL",
     "ALTER TABLE promotion_attempts ADD COLUMN gate_wall_clock_seconds REAL",
     "ALTER TABLE promotion_attempts ADD COLUMN gate_infra_error TEXT",
+    # Direct recovery-rate-by-gap-affectedness comparison (evolution/gap_recall_impact.py follow-
+    # up to PR #112/#114): the existing recall_baseline/recall_excluded/delta columns only let a
+    # reader INFER whether gap-affected items are disproportionately missed, by reasoning through
+    # the delta's sign/algebra. These columns add the DIRECT statistic -- recovery rate computed
+    # separately on the gap-affected vs. unaffected item groups, plus a star-resampled bootstrap
+    # significance test of the difference (NOT a per-row Fisher's exact test: rows from the same
+    # star are correlated, not independent trials -- see
+    # gap_recall_impact.py::bootstrap_recovery_rate_difference's docstring for why star-resampling,
+    # mirroring statistics.py::paired_bootstrap_delta's own resampling design, is the correct
+    # approach here). All nullable: some detector/tier/seed combinations legitimately have
+    # n_affected == 0 (e.g. the "easy" tier rarely overlaps a gap), in which case
+    # recovery_rate_affected/rate_difference/significant are NULL rather than a divide-by-zero.
+    # `significant` stores SQLite's 0/1/NULL in place of a native bool: 1 means the bootstrap CI
+    # excludes 0, 0 means it does not, NULL means the CI itself is undefined (e.g. fewer than 2
+    # unique stars in one of the two groups).
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN n_affected INTEGER",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN n_unaffected INTEGER",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN n_recovered_affected INTEGER",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN n_recovered_unaffected INTEGER",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN recovery_rate_affected REAL",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN recovery_rate_unaffected REAL",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN rate_difference REAL",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN rate_difference_ci_low REAL",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN rate_difference_ci_high REAL",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN significant INTEGER",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -2054,13 +2084,30 @@ class EvolutionStore:
         bootstrap_ci_low: float | None,
         bootstrap_ci_high: float | None,
         verdict: str,
+        n_affected: int | None = None,
+        n_unaffected: int | None = None,
+        n_recovered_affected: int | None = None,
+        n_recovered_unaffected: int | None = None,
+        recovery_rate_affected: float | None = None,
+        recovery_rate_unaffected: float | None = None,
+        rate_difference: float | None = None,
+        rate_difference_ci_low: float | None = None,
+        rate_difference_ci_high: float | None = None,
+        significant: bool | None = None,
     ) -> int:
         """Insert one gap-recall-impact diagnostic row (`evolution/gap_recall_impact.py`,
         `meridia gap-recall-impact`), one row per `DISPLAY_CASES` tier per invocation. No dedup
         guard, deliberately (same reasoning as `insert_tls_correlation_check`/
         `insert_quality_gap_check`): this diagnostic is meant to be freely re-runnable, and each
         call is a fresh, independent set of rows -- history is read via
-        `iter_gap_recall_impact_checks`, not overwritten in place."""
+        `iter_gap_recall_impact_checks`, not overwritten in place.
+
+        `n_affected`/.../`significant` (all keyword-only-by-convention, all defaulting to None):
+        the direct recovery-rate-by-gap-affectedness comparison and its star-resampled bootstrap
+        significance test (`gap_recall_impact.py::bootstrap_recovery_rate_difference`) -- see that
+        module's `CaseTierImpact` fields of the same names. Defaulting to None keeps any existing
+        caller that predates these fields working unchanged. `significant` is stored as SQLite
+        0/1/NULL (`int(significant)` when not None) -- None round-trips as NULL, not as 0/False."""
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO gap_recall_impact_checks (detector_name, seed, "
@@ -2068,8 +2115,12 @@ class EvolutionStore:
                 " n_excluded, n_no_gap_data, n_zero_transits_observed, recall_baseline, "
                 " recall_excluded, recall_downweighted, delta, n_unique_stars_baseline, "
                 " n_unique_stars_excluded, bootstrap_viable, bootstrap_ci_low, "
-                " bootstrap_ci_high, verdict, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " bootstrap_ci_high, verdict, n_affected, n_unaffected, n_recovered_affected, "
+                " n_recovered_unaffected, recovery_rate_affected, recovery_rate_unaffected, "
+                " rate_difference, rate_difference_ci_low, rate_difference_ci_high, significant, "
+                " created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?, ?)",
                 (
                     detector_name,
                     seed,
@@ -2091,6 +2142,16 @@ class EvolutionStore:
                     bootstrap_ci_low,
                     bootstrap_ci_high,
                     verdict,
+                    n_affected,
+                    n_unaffected,
+                    n_recovered_affected,
+                    n_recovered_unaffected,
+                    recovery_rate_affected,
+                    recovery_rate_unaffected,
+                    rate_difference,
+                    rate_difference_ci_low,
+                    rate_difference_ci_high,
+                    None if significant is None else int(significant),
                     datetime.now().isoformat(),
                 ),
             )
@@ -2116,7 +2177,16 @@ class EvolutionStore:
             rows = self._conn.execute(
                 f"SELECT * FROM gap_recall_impact_checks{where} ORDER BY id DESC", params
             ).fetchall()
-        return [dict(row) for row in rows]
+        results = []
+        for row in rows:
+            d = dict(row)
+            # `significant` is stored as SQLite 0/1/NULL -- convert back to bool/None on read
+            # (same pattern as `get_active_archive`'s `pauc_gated` conversion) so callers get a
+            # real tri-state (True/False/None), not an int a caller might mistake for a count.
+            if "significant" in d and d["significant"] is not None:
+                d["significant"] = bool(d["significant"])
+            results.append(d)
+        return results
 
     def get_active_archive(self, scope_key: str) -> list[dict]:
         """Non-evicted archive rows for one scope, joined with the representative candidate's
