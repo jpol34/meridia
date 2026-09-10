@@ -1538,6 +1538,24 @@ def _run_funnel_stages(
             stage_runtimes=stage_runtimes,
         )
 
+    # Phase 5.5-F: stage3 is now TWO `_run_stage` calls sharing one resume bucket, so the stored
+    # rows must be PARTITIONED between them by case label before either runs.
+    #
+    # This is not tidiness -- it is a correctness requirement. `_run_stage`'s resume path
+    # iterates the WHOLE `completed_rows` dict unconditionally (not just the entries matching its
+    # own work items) and folds every entry into `rows`/`eval_count`/`crash_count`/
+    # `elapsed_added`. Handing both calls the same unpartitioned "stage3" dict would therefore
+    # replay every completed row TWICE on `--resume` -- duplicating the entire stage, so recall
+    # and far_real would both be computed over doubled data, and the runtime budget would be
+    # charged twice for work done once.
+    stage3_completed = (completed_by_stage or {}).get("stage3") or {}
+    stage3_recall_completed = {
+        key: ev for key, ev in stage3_completed.items() if key[1] != REAL_FAR_CASE.label
+    }
+    stage3_real_far_completed = {
+        key: ev for key, ev in stage3_completed.items() if key[1] == REAL_FAR_CASE.label
+    }
+
     validation_stars = manifest.stars_in_split(SplitName.VALIDATION)
     stage3_outcome = _run_stage(
         candidate_source,
@@ -1553,7 +1571,7 @@ def _run_funnel_stages(
         control_seeds=stage3_control_seeds,
         stage_name="stage3",
         on_evaluation=on_evaluation,
-        completed_rows=(completed_by_stage or {}).get("stage3"),
+        completed_rows=stage3_recall_completed or None,
     )
     stage3_rows = stage3_outcome.rows
     cumulative_seconds += stage3_outcome.elapsed_seconds_added
@@ -1614,7 +1632,7 @@ def _run_funnel_stages(
             seeds=real_far_realization_seeds(seed),
             stage_name="stage3",
             on_evaluation=on_evaluation,
-            completed_rows=(completed_by_stage or {}).get("stage3"),
+            completed_rows=stage3_real_far_completed or None,
             # A crash here is the MEASUREMENT, not grounds to abort -- see _run_stage's docstring.
             crash_fraction_gate=False,
         )

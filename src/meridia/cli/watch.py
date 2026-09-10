@@ -87,7 +87,11 @@ def expected_stage_evaluations(
         # `n_real_far_stars * 2` (two realizations per star). Without this the progress bar's
         # denominator undercounts and the stage reads as >100% complete.
         if funnel_config.real_far_enabled:
-            total += funnel_config.real_far_n_stars * 2
+            # Clamped to the DEV split's actual size, mirroring `funnel.real_far_stars`, which
+            # returns EVERY dev star when k >= len(dev) rather than raising or truncating. Using
+            # the raw configured k would overcount the denominator on any dataset with fewer than
+            # k dev stars, leaving the bar permanently short of 100%.
+            total += min(funnel_config.real_far_n_stars, n_dev_stars) * 2
         return total
     return None
 

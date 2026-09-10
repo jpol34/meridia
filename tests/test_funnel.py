@@ -1448,6 +1448,69 @@ def test_run_funnel_resume_skips_sandbox_for_already_completed_stages(
     assert count2["n"] == len(by_stage["stage3"])
 
 
+def test_resuming_a_fully_completed_stage3_does_not_double_count_rows(
+    monkeypatch, make_synthetic_light_curve
+):
+    """Phase 5.5-F regression. stage3 is TWO `_run_stage` calls (the recall pass and the real_far
+    pass) sharing ONE resume bucket, and `_run_stage`'s resume path folds in the WHOLE
+    `completed_rows` dict it is handed -- not just the entries matching its own work items. So
+    the stage3 history has to be partitioned by case label before either call sees it; handing
+    both the same unpartitioned dict replays every completed row TWICE, silently doubling the
+    stage so that recall and far_real are computed over duplicated data and the runtime budget is
+    charged twice for work done once."""
+    _patch_data_layer(monkeypatch, make_synthetic_light_curve)
+    fake1, _count1 = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake1)
+
+    manifest = _manifest(["d1", "d2", "d3"], ["v1", "v2"])
+    config = FunnelConfig(stage1_n_dev_stars=1)
+    collected: list = []
+    first = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        config,
+        300.0,
+        champion_recall_score=None,
+        on_evaluation=collected.append,
+    )
+    assert first.passed is True
+    by_stage = _events_by_stage(collected)
+    assert first.stage3_raw_rows is not None
+    # The history genuinely spans BOTH sub-passes, or this test proves nothing.
+    assert {"real_far"} < {key[1] for key in by_stage["stage3"]}
+
+    fake2, count2 = _counting_sandbox_always_correct()
+    monkeypatch.setattr(fn_module, "run_candidate_in_sandbox", fake2)
+    resumed = run_funnel(
+        _VALID_CANDIDATE_SOURCE,
+        manifest,
+        ".",
+        1,
+        config,
+        300.0,
+        champion_recall_score=None,
+        completed_by_stage=by_stage,
+    )
+
+    assert resumed.passed is True
+    assert resumed.stage3_raw_rows is not None
+    # Nothing left to run: every stage was fully covered by history.
+    assert count2["n"] == 0
+    # The row count must MATCH the original, not double it.
+    assert len(resumed.stage3_raw_rows) == len(first.stage3_raw_rows)
+    for case in ("weak", "moderate", "control", "real_far"):
+        assert len([r for r in resumed.stage3_raw_rows if r["case"] == case]) == len(
+            [r for r in first.stage3_raw_rows if r["case"] == case]
+        ), case
+    # And the derived numbers are unchanged, which is what the duplication would have corrupted.
+    assert resumed.recall_score == pytest.approx(first.recall_score)
+    assert real_far_rate(resumed.stage3_raw_rows, 0.1) == pytest.approx(
+        real_far_rate(first.stage3_raw_rows, 0.1)
+    )
+
+
 def test_run_stage_crash_tolerant_counts_preloaded_crashes_toward_max_crash_fraction(
     monkeypatch, make_synthetic_light_curve
 ):
