@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 
 from meridia.evolution.failure_artifacts import FailureArtifact, render_failure_artifacts
 from meridia.evolution.fitness import MISS_KIND_STAGE_HINT
+from meridia.injection.sampling import _PERIOD_MAX_DAYS, _PERIOD_MIN_DAYS
 
 SYSTEM_PROMPT = """\
 You are an algorithm researcher improving a transit-detection pipeline for TESS light curves.
@@ -90,15 +91,45 @@ Rules for the Python module:
   affects your score. If your change genuinely spans stages, name the one it changes most.
 """
 
-# Realistic-expectations note (docs/phase1_plan_draft.md Section 1.5, review items A.3/C): at a
-# single TESS sector the number of observed transits N ranges from ~50 down to 1-2, and the
-# literature's own completeness ceiling for N=1-2 at typical planet sizes is only ~50-60% -- part
-# of the hardest "weak" tier is a real information-theoretic limit, not a pure algorithm gap. The
-# block below is framed accordingly (ideas to consider, not a checklist) and is deliberately kept
-# free of the excluded reference detector's own template-refit/chi-squared-landscape technique
-# (docs/ENDPOINT.md quarantine) -- see the closing paragraph and `test_prompt_scaffolding_never_
-# names_tls` in tests/test_llm_prompts.py.
-DOMAIN_SCIENCE_BLOCK = """\
+# Realistic-expectations note (docs/phase1_plan_draft.md Section 1.5, review items A.3/C; corrected
+# 2026-09 per docs/ROADMAP.md Phase 5.5-E -- the previous "0.5-15 day periods"/"down to 1-2 observed
+# transits" text here did not match `injection/sampling.py::sample_base_params`'s actual behavior,
+# which has always sampled periods in `[_PERIOD_MIN_DAYS, _PERIOD_MAX_DAYS]` and, by construction
+# (see that function's own docstring), guarantees at least 2 observed transits per star -- the
+# synthetic benchmark this prompt describes provably never produces an N=1 case): at a single TESS
+# sector the number of observed transits N ranges from roughly `_SECTOR_BASELINE_DAYS /
+# _PERIOD_MIN_DAYS` down to a guaranteed minimum of `_MIN_OBSERVED_TRANSITS`, and the literature's
+# own completeness ceiling for N=2 at typical planet sizes is only ~50-60% -- part of the hardest
+# "weak" tier is a real information-theoretic limit, not a pure algorithm gap. The block below is
+# framed accordingly (ideas to consider, not a checklist) and is deliberately kept free of the
+# excluded reference detector's own template-refit/chi-squared-landscape technique (docs/ENDPOINT.md
+# quarantine) -- see the closing paragraph and `test_prompt_scaffolding_never_names_tls` in
+# tests/test_llm_prompts.py.
+#
+# Sourced from `injection/sampling.py`'s actual constants (not restated as disconnected magic
+# numbers) so this prompt text can't silently drift out of sync with the sampler again --
+# `_SECTOR_BASELINE_DAYS`/`_MIN_OBSERVED_TRANSITS` are this module's own illustrative constants
+# (sampling.py has no equivalent named minimum-transit constant; the floor falls out of
+# `_PERIOD_MAX_DAYS` vs. the ~27-day single-sector baseline by construction, per sample_base_params's
+# docstring), not values sampling.py itself exposes.
+_SECTOR_BASELINE_DAYS = 27
+_MIN_OBSERVED_TRANSITS = 2
+_MAX_OBSERVED_TRANSITS_APPROX = round(_SECTOR_BASELINE_DAYS / _PERIOD_MIN_DAYS)
+
+_REGIME_FACTS_PARAGRAPH = (
+    f"Regime facts. Each star has a single TESS sector (~{_SECTOR_BASELINE_DAYS} days) at "
+    f"2-minute cadence; injected periods run {_PERIOD_MIN_DAYS:g}-{_PERIOD_MAX_DAYS:g} days, so "
+    f"the number of observed transits N ranges from roughly {_MAX_OBSERVED_TRANSITS_APPROX} down "
+    f'to a guaranteed minimum of {_MIN_OBSERVED_TRANSITS}. The hard "weak" tier concentrates at '
+    f"the few-transit, shallow-depth end of that range. Realistically, the literature's own "
+    f"completeness ceiling for N={_MIN_OBSERVED_TRANSITS} observed transits at typical planet "
+    f"sizes is only about 50-60% -- some fraction of the weak cases may be genuinely undetectable "
+    f"at single-sector SNR no matter the algorithm. Don't over-fit chasing every last one of "
+    f"those; a detector that is honest about its own uncertainty on them is doing the right thing."
+)
+
+DOMAIN_SCIENCE_BLOCK = (
+    """\
 Domain notes on TESS single-sector transit detection
 
 The following are ideas to consider, not a checklist -- pick whatever your hypothesis actually
@@ -106,13 +137,9 @@ needs. The population is already prone to collapsing onto one recipe; a detector
 every item below is not the goal, and a detector that implements none of them but has a clear,
 well-tested idea is fine too.
 
-Regime facts. Each star has a single TESS sector (~27 days) at 2-minute cadence; injected periods
-run 0.5-15 days, so the number of observed transits N ranges from roughly 50 down to 1-2. The hard
-"weak" tier concentrates at the few-transit, shallow-depth end of that range. Realistically, the
-literature's own completeness ceiling for N=1-2 observed transits at typical planet sizes is only
-about 50-60% -- some fraction of the weak cases may be genuinely undetectable at single-sector SNR
-no matter the algorithm. Don't over-fit chasing every last one of those; a detector that is honest
-about its own uncertainty on them is doing the right thing.
+"""
+    + _REGIME_FACTS_PARAGRAPH
+    + """
 
 A. SES-first detection strategy (priority 1). Build around a per-cadence, duration-gridded,
 noise-whitened single-event statistic (SES): for each candidate time t and trial duration D, the
@@ -174,6 +201,7 @@ fitted-shape badness-of-fit your primary detection statistic -- these are delibe
 directions here, not omissions. The plain box/top-hat matched filter in (A) is the intended
 starting point; a more elaborate dip shape is not what closes the gap on this benchmark.
 """
+)
 
 
 # Phase 3 (docs/ROADMAP.md 3.1): a recommended (not enforced) named-stage class skeleton, gated
@@ -291,6 +319,7 @@ def build_program_block(
     concrete_misses: list[ConcreteMiss] | None = None,
     failure_artifacts: list[FailureArtifact] | None = None,
     stage_hints: bool = False,
+    diagnostic_metadata_notes: list[str] | None = None,
 ) -> str:
     """One archive program as prompt context: its idea, its thresholded per-case performance,
     the specific items it fails that the best archive member recovers, and its code.
@@ -329,7 +358,16 @@ def build_program_block(
     via `render_failure_artifacts` -- one line (plus optional error/stderr-tail continuation
     lines) per artifact. `None`/`[]` (the default) renders nothing. Per D8 (show-once), the
     caller (`evolution/loop.py::_program_block_for`) passes this only when rendering the PARENT
-    block, never the inspiration block."""
+    block, never the inspiration block.
+
+    Phase 5.5-A (docs/ROADMAP.md): `diagnostic_metadata_notes` is a list of pre-formatted,
+    one-line-each strings surfacing this program's own detector-computed `DetectionResult.metadata`
+    (e.g. a `fallback` flag some detectors set when they silently degrade to a default/backup code
+    path -- previously computed by the sandbox and correctly transported all the way to
+    `evolution/funnel.py`'s row dicts, but never rendered anywhere a human or the LLM could see it).
+    `None`/`[]` (the default) renders nothing. Caller contract mirrors `concrete_misses`/
+    `failure_artifacts` (show-once, PARENT block only) -- see `evolution/loop.py::
+    _program_block_for`."""
     lines = [f"### {label}"]
     if pauc_gate_note:
         lines.append(f"NOTE: {pauc_gate_note}")
@@ -415,6 +453,10 @@ def build_program_block(
                 if hint is not None:
                     line = f"{line} [likely stage: {hint}]"
             lines.append(line)
+    if diagnostic_metadata_notes:
+        lines.append("Detector-reported diagnostic metadata from stage3 runs:")
+        for note in diagnostic_metadata_notes:
+            lines.append(f"- {note}")
     failure_artifacts_block = render_failure_artifacts(failure_artifacts)
     if failure_artifacts_block:
         lines.append(failure_artifacts_block)

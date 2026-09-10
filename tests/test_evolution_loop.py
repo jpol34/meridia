@@ -3140,6 +3140,105 @@ def test_program_block_for_parent_shows_concrete_misses_when_flag_on():
     assert "Specific cases this program misses" in block
 
 
+# --- Phase 5.5-A: detector metadata (e.g. a `fallback` flag) wiring in _program_block_for ------
+
+
+def test_program_block_for_parent_surfaces_fallback_metadata_flag():
+    """A stage3 row carrying a non-empty, `fallback`-style detector metadata flag (as computed by
+    the sandbox and threaded into `funnel.py`'s row dicts, see `_capped_row_metadata`) must reach
+    the actual RENDERED program block text the LLM sees -- not just an internal row dict/data
+    structure. This is the regression test for docs/ROADMAP.md 5.5-A's specific finding: this
+    exact signal (a detector silently falling back) was previously computed and transported all
+    the way to the row dict, but dropped before ever reaching the prompt."""
+    from meridia.evolution.archive import ArchiveEntry
+    from meridia.llm.prompt_config import PromptingConfig
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+    )
+    rows = [
+        {
+            "tic_id": "T1",
+            "seed": 1,
+            "case": "easy",
+            "injected_rp_rs": 0.12,
+            "true_period_days": 5.0,
+            "recovered_period_days": 5.0,
+            "status": "exact",
+            "top_score": 42.0,
+            "metadata": {"fallback": True, "reason": "grid_defaults"},
+        },
+    ]
+    ctx = loop_module._GenerationPromptContext(
+        digest="",
+        best_entry=entry,
+        budget_summary="$0 spent; 0 calls",
+        prompting=PromptingConfig(concrete_misses_limit=0),  # off, isolates this feature
+        selection_q=0.5,
+        stage3_rows_by_candidate={5: rows},
+    )
+    block = loop_module._program_block_for(entry, "PARENT program", ctx, [], is_parent=True)
+    assert "Detector-reported diagnostic metadata" in block
+    assert "FALLBACK=True" in block
+    assert "TIC T1 easy seed 1" in block
+    assert "reason='grid_defaults'" in block
+
+
+def test_program_block_for_inspiration_never_shows_diagnostic_metadata():
+    """Show-once (D8): diagnostic metadata is rendered for the PARENT block only, mirroring
+    concrete_misses/failure_artifacts."""
+    from meridia.evolution.archive import ArchiveEntry
+    from meridia.llm.prompt_config import PromptingConfig
+
+    entry = ArchiveEntry(
+        archive_id=1,
+        signature="sig",
+        candidate_id=5,
+        fitness=0.3,
+        threshold=None,
+        recall_weak=None,
+        recall_moderate=None,
+        source_len=10,
+        status="active",
+        hypothesis="h",
+        source_code="DETECTOR = None",
+    )
+    rows = [
+        {
+            "tic_id": "T1",
+            "seed": 1,
+            "case": "easy",
+            "injected_rp_rs": 0.12,
+            "true_period_days": 5.0,
+            "recovered_period_days": 5.0,
+            "status": "exact",
+            "top_score": 42.0,
+            "metadata": {"fallback": True},
+        },
+    ]
+    ctx = loop_module._GenerationPromptContext(
+        digest="",
+        best_entry=entry,
+        budget_summary="$0 spent; 0 calls",
+        prompting=PromptingConfig(concrete_misses_limit=0),
+        selection_q=0.5,
+        stage3_rows_by_candidate={5: rows},
+    )
+    block = loop_module._program_block_for(entry, "Inspiration program", ctx, [], is_parent=False)
+    assert "Detector-reported diagnostic metadata" not in block
+    assert "FALLBACK" not in block
+
+
 def test_program_block_for_inspiration_never_shows_concrete_misses():
     """Show-once rule (docs/phase1_plan_draft.md D8): even with rows available and the flag on,
     an inspiration block (is_parent=False) must never render the miss table."""

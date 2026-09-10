@@ -263,6 +263,40 @@ def test_build_program_block_failure_artifacts_renders_when_present():
     assert "sandbox timed out" in block
 
 
+# --- 5.5-A: diagnostic_metadata_notes -----------------------------------------------------------
+
+
+def test_build_program_block_diagnostic_metadata_notes_none_or_empty_renders_nothing():
+    block_default = build_program_block(
+        "PARENT program", "DETECTOR = None", "an idea", 0.3, None, None
+    )
+    block_empty = build_program_block(
+        "PARENT program",
+        "DETECTOR = None",
+        "an idea",
+        0.3,
+        None,
+        None,
+        diagnostic_metadata_notes=[],
+    )
+    assert "Detector-reported diagnostic metadata" not in block_default
+    assert "Detector-reported diagnostic metadata" not in block_empty
+
+
+def test_build_program_block_diagnostic_metadata_notes_renders_when_present():
+    block = build_program_block(
+        "PARENT program",
+        "DETECTOR = None",
+        "an idea",
+        0.3,
+        None,
+        None,
+        diagnostic_metadata_notes=["TIC T1 easy seed 1: FALLBACK=True; reason='grid_defaults'"],
+    )
+    assert "Detector-reported diagnostic metadata from stage3 runs:" in block
+    assert "- TIC T1 easy seed 1: FALLBACK=True; reason='grid_defaults'" in block
+
+
 # --- 1.5: build_system_prompt / DOMAIN_SCIENCE_BLOCK -----------------------------------------
 
 

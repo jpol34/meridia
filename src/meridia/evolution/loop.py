@@ -386,6 +386,50 @@ def _budget_summary(store: EvolutionStore, run_id: str, gen: int, budgets: Budge
     )
 
 
+# Phase 5.5-A (docs/ROADMAP.md): a candidate's stage3 rows may carry per-item detector metadata
+# (`evolution/funnel.py`'s `"metadata"` row key -- e.g. a `fallback` flag some detectors set when
+# they silently degrade to a default/backup code path) that was previously computed and threaded
+# all the way to the row dict but never rendered anywhere a human or the LLM could see it. Capped
+# independently of `concrete_misses_limit` (a small fixed cap, not a config knob) -- this is a
+# rare, small-payload diagnostic, not a routine per-generation reporting surface worth its own
+# tunable.
+_DIAGNOSTIC_METADATA_NOTES_LIMIT = 5
+
+
+def _diagnostic_metadata_notes(
+    rows: list[dict] | None, limit: int = _DIAGNOSTIC_METADATA_NOTES_LIMIT
+) -> list[str] | None:
+    """One short line per stage3 row that carries non-empty detector metadata (see
+    `funnel.py::_capped_row_metadata`), most-diagnostic-first: rows whose metadata sets a truthy
+    `fallback` key sort before everything else, matching docs/ROADMAP.md 5.5-A's ask to surface
+    that flag "prominently when present" -- this specific bug (a detector silently falling back)
+    would have been visible immediately had this reached the prompt. `None` (not `[]`) when there
+    is nothing to show, matching `concrete_misses`'/`failure_artifacts`' own "omit the whole
+    section" convention in `llm/prompts.py::build_program_block`."""
+    if not rows:
+        return None
+    with_metadata = [r for r in rows if r.get("metadata")]
+    if not with_metadata:
+        return None
+    with_metadata.sort(key=lambda r: not bool(r["metadata"].get("fallback")))
+    notes = []
+    for row in with_metadata[:limit]:
+        metadata = row["metadata"]
+        case_text = f"TIC {row.get('tic_id')} {row.get('case')} seed {row.get('seed')}"
+        if metadata.get("_truncated"):
+            notes.append(f"{case_text}: metadata present but too large to render (truncated)")
+            continue
+        fallback = metadata.get("fallback")
+        rest = {k: v for k, v in metadata.items() if k != "fallback"}
+        parts = []
+        if fallback:
+            parts.append(f"FALLBACK={fallback!r}")
+        if rest:
+            parts.append(", ".join(f"{k}={v!r}" for k, v in sorted(rest.items())))
+        notes.append(f"{case_text}: {'; '.join(parts)}")
+    return notes or None
+
+
 def _program_block_for(
     entry: ArchiveEntry,
     label: str,
@@ -417,13 +461,18 @@ def _program_block_for(
         recall_by_case_view["easy"] = {"recall": entry.recall_easy}
     show_pauc = ctx.prompting.show_pauc_and_tau
     misses = None
-    if is_parent and ctx.prompting.concrete_misses_limit > 0:
+    diagnostic_metadata_notes = None
+    if is_parent:
         rows = ctx.stage3_rows_by_candidate.get(entry.candidate_id)
         if rows:
-            misses = (
-                concrete_misses(rows, q=ctx.selection_q, limit=ctx.prompting.concrete_misses_limit)
-                or None
-            )
+            if ctx.prompting.concrete_misses_limit > 0:
+                misses = (
+                    concrete_misses(
+                        rows, q=ctx.selection_q, limit=ctx.prompting.concrete_misses_limit
+                    )
+                    or None
+                )
+            diagnostic_metadata_notes = _diagnostic_metadata_notes(rows)
     failure_artifacts = (
         ctx.failure_artifacts_by_parent.get(entry.candidate_id) if is_parent else None
     )
@@ -441,6 +490,7 @@ def _program_block_for(
         concrete_misses=misses,
         failure_artifacts=failure_artifacts,
         stage_hints=ctx.prompting.include_pipeline_skeleton_block,
+        diagnostic_metadata_notes=diagnostic_metadata_notes,
     )
 
 

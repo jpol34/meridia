@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable
 from concurrent.futures import as_completed
@@ -40,6 +41,38 @@ from meridia.sandbox.runner import (
     run_candidate_in_sandbox,  # noqa: F401 -- re-exported; tests monkeypatch this module-level name
 )
 from meridia.sandbox.validate import validate_candidate_source
+
+# Phase 5.5-A (docs/ROADMAP.md): `DetectionResult.metadata` is a detector-computed diagnostic dict
+# (e.g. a `fallback` flag some detectors set when they silently degrade to a default/backup code
+# path) that was correctly transported across the sandbox boundary
+# (`sandbox/worker.py`->`sandbox/runner.py`->`sandbox/pool.py`->`SandboxResult.detection_result.
+# metadata`) but then silently dropped here -- this stage's row dicts never read `.metadata` at
+# all, so nothing downstream (fitness, prompt context) could ever see it, even though it's exactly
+# the kind of diagnostic that would have made a real bug (a detector quietly falling back) visible
+# immediately instead of just looking like an unexplained bad score.
+#
+# `sandbox/worker.py::_sanitize_metadata` already caps the RAW metadata at 2048 bytes and to
+# bool/int/float/str values before it ever leaves the sandbox -- this is a SECOND, smaller cap
+# applied here, specifically because this dict is about to be embedded in an LLM prompt
+# (`llm/prompts.py::build_program_block`), not just stored: prompt tokens cost real money per
+# candidate per generation, so a per-row budget well under the sandbox's own cap keeps a single
+# chatty candidate's diagnostics from crowding out everything else in the program block. Mirrors
+# `failure_artifacts.py`'s "hard cap + truncation flag" shape (its `stderr_tail`/`_cap_error`)
+# rather than silently dropping keys past the budget.
+_MAX_ROW_METADATA_BYTES = 300
+
+
+def _capped_row_metadata(metadata: dict | None) -> dict | None:
+    """`None` for an empty/missing dict (the common case -- keeps row dicts flat when a detector
+    sets no metadata at all, same convention as `crashed`/other optional row keys in this module).
+    Otherwise the metadata dict, dropped entirely (not partially truncated key-by-key, which could
+    leave a misleadingly-partial value) if its JSON encoding exceeds `_MAX_ROW_METADATA_BYTES`."""
+    if not metadata:
+        return None
+    encoded = json.dumps(metadata, sort_keys=True)
+    if len(encoded.encode("utf-8")) > _MAX_ROW_METADATA_BYTES:
+        return {"_truncated": True, "_original_keys": sorted(metadata.keys())}
+    return metadata
 
 
 def _estimate_star_noise_ppm(flux: np.ndarray) -> float | None:
@@ -667,6 +700,12 @@ def _run_stage(
                     "a_rs": ev.get("a_rs"),
                     "duration_days": ev.get("duration_days"),
                     "star_noise_ppm": ev.get("star_noise_ppm"),
+                    # Always None on the resume path: `EvaluationEvent`/`evaluation_events` has no
+                    # metadata column, so a resumed row can never recover the detector's
+                    # `DetectionResult.metadata` from a prior attempt -- present anyway (not
+                    # omitted) so every row dict this function produces has the same shape and a
+                    # consumer can uniformly do `row.get("metadata")` regardless of resume state.
+                    "metadata": None,
                 }
             )
     else:
@@ -804,6 +843,9 @@ def _run_stage(
                         "star_noise_ppm": (
                             case_flux_result.star_noise_ppm if case_flux_result else None
                         ),
+                        # A crash means `sandbox_result.detection_result` is None -- there is no
+                        # metadata to carry, same reasoning as the resume path above.
+                        "metadata": None,
                     }
                 )
         else:
@@ -836,6 +878,10 @@ def _run_stage(
                     "star_noise_ppm": (
                         case_flux_result.star_noise_ppm if case_flux_result else None
                     ),
+                    # Phase 5.5-A (docs/ROADMAP.md): thread the detector's own diagnostic metadata
+                    # (e.g. a `fallback` flag) through to the row dict -- see
+                    # `_capped_row_metadata`'s docstring for the size-cap rationale.
+                    "metadata": _capped_row_metadata(sandbox_result.detection_result.metadata),
                 }
             )
 

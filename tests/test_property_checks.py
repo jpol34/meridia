@@ -144,7 +144,7 @@ def test_format_property_violations_renders_multiple_kinds_semicolon_joined():
 
 def test_load_property_check_config_reads_real_config_file():
     cfg = load_property_check_config(Path("configs/property_checks.yaml"))
-    assert cfg.enabled is False
+    assert cfg.enabled is True
     assert cfg.constant_score_min_items == 4
 
 
@@ -153,3 +153,18 @@ def test_property_check_config_rejects_unknown_fields():
 
     with pytest.raises(ValidationError):
         PropertyCheckConfig.model_validate({"enabled": False, "not_a_real_field": 1})
+
+
+def test_shipped_config_has_all_three_checks_enabled():
+    """Phase 5.5-A (docs/ROADMAP.md): config-drift regression guard. The master `enabled` switch
+    plus all three individual check switches were flipped on together, only after
+    `scripts/replay_property_checks.py` measured each check's false-positive rate against every
+    real archived candidate (see that PR's description for the numbers) -- this test exists so the
+    shipped config can never silently regress back to inert/disabled (either the master switch or
+    any one of the three checks) without a human noticing via a failing test, the way the original
+    `enabled: false` landing sat inert for a whole follow-up PR cycle with nothing flagging it."""
+    cfg = load_property_check_config(Path("configs/property_checks.yaml"))
+    assert cfg.enabled is True
+    assert cfg.constant_score_enabled is True
+    assert cfg.time_shift_enabled is True
+    assert cfg.determinism_enabled is True
