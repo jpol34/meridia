@@ -15,12 +15,14 @@ import pytest
 from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from meridia.data.splits import SplitName, SplitRatios
 from meridia.evaluation.controls import real_far_realization_seeds
+from meridia.evaluation.promotion_gate import PromotionGateResult
 from meridia.evolution import carry_over as carry_over_module
 from meridia.evolution import loop as loop_module
 from meridia.evolution.archive import SelectionConfig
 from meridia.evolution.budgets import Budgets
 from meridia.evolution.funnel import CandidateFunnelResult, FunnelConfig
 from meridia.evolution.loop import run_evolution
+from meridia.evolution.racing import RacingResult
 from meridia.evolution.store import EvolutionStore
 from meridia.llm.provider import LLMResponse
 
@@ -3891,17 +3893,20 @@ def test_reliability_check_disabled_by_default_never_invoked(monkeypatch, store,
     assert calls == []
 
 
-def test_resume_ignores_selection_config_changes_including_reliability_check_enabled(
+def test_resume_rejects_selection_config_changes_including_reliability_check_enabled(
     monkeypatch, store, tmp_path
 ):
-    """Regression (Phase 5.0): `SelectionConfig.reliability_check_enabled`'s own docstring claims
-    it is "naturally covered by _hash_selection_config's whole-model-dump hash ... for the
-    --resume mismatch guard, same as every other field in this class" -- but `run_evolution`'s
-    resume block (loop.py) computes `selection_config_hash` and NEVER compares it against
-    anything; only population/model/prompting_config_hash/property_check_config_hash are checked
-    against the original run. This test proves flipping `reliability_check_enabled` (or any other
-    SelectionConfig field) across a --resume boundary does NOT raise ResumeConfigMismatchError,
-    confirming selection_config_hash is not actually consulted on resume despite that docstring."""
+    """Regression (Phase 5.5-B, supersedes a same-named-in-spirit test that documented the
+    opposite): `SelectionConfig.reliability_check_enabled`'s own docstring used to claim it was
+    "naturally covered by _hash_selection_config's whole-model-dump hash ... for the --resume
+    mismatch guard, same as every other field in this class" -- but `run_evolution`'s resume block
+    (loop.py) computed `selection_config_hash` and never compared it against anything; only
+    population/model/prompting_config_hash/property_check_config_hash were checked against the
+    original run. Phase 5.5-B closed this (see `store.py::get_run_config`'s docstring) because the
+    new `promotion_reliability_gate_enabled` field makes silently flipping this config mid-run via
+    --resume a real promotion-safety gap, not just a stale docstring. This test now proves the
+    opposite of its old assertion: flipping `reliability_check_enabled` (or any other
+    SelectionConfig field) across a --resume boundary DOES raise ResumeConfigMismatchError."""
     _patch_baseline(monkeypatch)
     monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
     manifest = _manifest()
@@ -3935,7 +3940,61 @@ def test_resume_ignores_selection_config_changes_including_reliability_check_ena
 
     monkeypatch.setattr(loop_module, "run_reliability_check", lambda *a, **kw: None)
 
-    # Must NOT raise ResumeConfigMismatchError despite selection_config_hash differing.
+    with pytest.raises(loop_module.ResumeConfigMismatchError, match="selection_config_hash"):
+        run_evolution(
+            generations=1,
+            population=1,
+            manifest=manifest,
+            cache_dir=tmp_path,
+            seed=1,
+            llm_provider=FakeLLMProvider(),
+            store=store,
+            budgets=budgets,
+            funnel_config=funnel_config,
+            pricing=_PRICING,
+            selection_config=different_selection,
+            resume=True,
+        )
+
+
+def test_resume_allows_selection_config_change_when_original_hash_is_null(
+    monkeypatch, store, tmp_path
+):
+    """Phase 5.5-B: a run started before `selection_config_hash` was ever compared on resume (or
+    any legacy run predating the column) has NULL for it in the `runs` table -- resuming such a
+    run must not retroactively hard-fail; NULL means 'unknown, allow', the same rule already
+    applied to `prompting_config_hash`/`property_check_config_hash`."""
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.01))
+    manifest = _manifest()
+    funnel_config = FunnelConfig()
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+
+    original_selection = SelectionConfig(reliability_check_enabled=False)
+    run_evolution(
+        generations=1,
+        population=1,
+        manifest=manifest,
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=funnel_config,
+        pricing=_PRICING,
+        selection_config=original_selection,
+    )
+    run_id = _only_run_id(store)
+    _mark_run_unfinished(store, run_id)
+    with store._lock:
+        store._conn.execute(
+            "UPDATE runs SET selection_config_hash = NULL WHERE run_id = ?", (run_id,)
+        )
+        store._conn.commit()
+
+    monkeypatch.setattr(loop_module, "run_reliability_check", lambda *a, **kw: None)
+
+    different_selection = SelectionConfig(reliability_check_enabled=True)
     result = run_evolution(
         generations=1,
         population=1,
@@ -4921,3 +4980,201 @@ def test_bootstrap_executor_is_built_once_per_run_not_once_per_generation(
         "the bootstrap executor must be built once per run, not once per generation "
         f"(built {len(constructions)} times across 3 generations)"
     )
+
+
+# ---------------------------------------------------------------------------------------------
+# Phase 5.5-B: pre-promotion reliability gate wiring (docs/ROADMAP.md)
+# ---------------------------------------------------------------------------------------------
+
+
+def _run_one_promotable_generation(monkeypatch, store, selection_config, tmp_path):
+    _patch_baseline(monkeypatch)
+    monkeypatch.setattr(loop_module, "run_funnel", lambda *a, **kw: _passing_funnel_result(0.99))
+    budgets = Budgets(max_llm_calls_per_generation=10, max_external_spend_usd=1000.0)
+    return run_evolution(
+        generations=1,
+        population=1,
+        manifest=_manifest(),
+        cache_dir=tmp_path,
+        seed=1,
+        llm_provider=FakeLLMProvider(),
+        store=store,
+        budgets=budgets,
+        funnel_config=FunnelConfig(),
+        pricing=_PRICING,
+        selection_config=selection_config,
+    )
+
+
+def test_promotion_gate_disabled_by_default_never_invoked(monkeypatch, store, tmp_path):
+    """SelectionConfig.promotion_reliability_gate_enabled defaults to False -- the gate must not
+    even be called, and a real challenger must still be promoted normally."""
+    calls = []
+    monkeypatch.setattr(
+        loop_module,
+        "check_promotion_candidate",
+        lambda *a, **kw: (
+            calls.append(1)
+            or PromotionGateResult(
+                ran=True,
+                passed=False,
+                inverted_far=1.0,
+                inverted_scrambled_far=1.0,
+                n_stars_evaluated=15,
+                wall_clock_seconds=0.1,
+                infra_error=None,
+            )
+        ),
+    )
+    summary = _run_one_promotable_generation(
+        monkeypatch, store, SelectionConfig(promotion_reliability_gate_enabled=False), tmp_path
+    )
+    assert calls == []
+    assert summary.champion_history[-1].promoted is True
+
+
+def test_promotion_gate_veto_blocks_promotion_and_records_failure(monkeypatch, store, tmp_path):
+    """A gate that runs and reports a real, over-cap failure must reset `winner` -- the champion
+    is NOT promoted this generation, and the winning challenger's `promotion_attempts` row records
+    `gate_ran=1, gate_passed=0` with the reported FAR values."""
+    monkeypatch.setattr(
+        loop_module,
+        "check_promotion_candidate",
+        lambda *a, **kw: PromotionGateResult(
+            ran=True,
+            passed=False,
+            inverted_far=0.9,
+            inverted_scrambled_far=0.9,
+            n_stars_evaluated=15,
+            wall_clock_seconds=1.23,
+            infra_error=None,
+        ),
+    )
+    summary = _run_one_promotable_generation(
+        monkeypatch, store, SelectionConfig(promotion_reliability_gate_enabled=True), tmp_path
+    )
+    assert summary.champion_history[-1].promoted is False
+
+    row = store._conn.execute(
+        "SELECT * FROM promotion_attempts ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert row["gate_ran"] == 1
+    assert row["gate_passed"] == 0
+    assert row["gate_inverted_far"] == pytest.approx(0.9)
+    assert row["gate_inverted_scrambled_far"] == pytest.approx(0.9)
+    assert row["promoted"] == 0
+
+
+def test_promotion_gate_infra_failure_allows_promotion(monkeypatch, store, tmp_path):
+    """An infra/inconclusive gate result (passed=None) must NOT veto -- promotion proceeds, and
+    the row records `gate_ran=0` with the infra reason, not a false pass."""
+    monkeypatch.setattr(
+        loop_module,
+        "check_promotion_candidate",
+        lambda *a, **kw: PromotionGateResult(
+            ran=False,
+            passed=None,
+            inverted_far=None,
+            inverted_scrambled_far=None,
+            n_stars_evaluated=0,
+            wall_clock_seconds=0.5,
+            infra_error="MAST unreachable",
+        ),
+    )
+    summary = _run_one_promotable_generation(
+        monkeypatch, store, SelectionConfig(promotion_reliability_gate_enabled=True), tmp_path
+    )
+    assert summary.champion_history[-1].promoted is True
+
+    row = store._conn.execute(
+        "SELECT * FROM promotion_attempts ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert row["gate_ran"] == 0
+    assert row["gate_passed"] is None
+    assert row["gate_infra_error"] == "MAST unreachable"
+    assert row["promoted"] == 1
+
+
+def test_promotion_gate_skipped_when_racing_already_vetoes(monkeypatch, store, tmp_path):
+    """Cost-ordering: the cheaper racing veto runs first, and if it already rejects the winner,
+    the more expensive real-data gate must never be invoked at all."""
+    calls = []
+    monkeypatch.setattr(
+        loop_module,
+        "resolve_near_tie",
+        lambda *a, **kw: RacingResult(
+            outcome="cap_exhausted_still_tied",
+            bootstrap=None,
+            extra_rounds_spent=1,
+            champion_rows=[],
+            challenger_rows=[],
+        ),
+    )
+    monkeypatch.setattr(
+        loop_module,
+        "check_promotion_candidate",
+        lambda *a, **kw: (
+            calls.append(1)
+            or PromotionGateResult(
+                ran=True,
+                passed=True,
+                inverted_far=0.0,
+                inverted_scrambled_far=0.0,
+                n_stars_evaluated=15,
+                wall_clock_seconds=0.1,
+                infra_error=None,
+            )
+        ),
+    )
+    summary = _run_one_promotable_generation(
+        monkeypatch,
+        store,
+        SelectionConfig(promotion_reliability_gate_enabled=True, racing_near_tie_enabled=True),
+        tmp_path,
+    )
+    assert calls == []
+    assert summary.champion_history[-1].promoted is False
+
+
+def test_promotion_gate_crash_at_call_site_does_not_crash_run_and_allows_promotion(
+    monkeypatch, store, tmp_path
+):
+    """Defense in depth: even if `check_promotion_candidate` itself raises (rather than returning
+    an infra PromotionGateResult, which is its own contract), the loop.py call site must not
+    propagate the exception -- treated the same as an infra failure, promotion proceeds."""
+
+    def _raise(*a, **kw):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(loop_module, "check_promotion_candidate", _raise)
+    summary = _run_one_promotable_generation(
+        monkeypatch, store, SelectionConfig(promotion_reliability_gate_enabled=True), tmp_path
+    )
+    assert summary.champion_history[-1].promoted is True
+
+
+def test_promotion_gate_fixes_promoted_column_for_racing_veto_too(monkeypatch, store, tmp_path):
+    """Bonus regression (found during Phase 5.5-B's design review): moving the
+    `insert_promotion_attempt` call to after both veto stages fixes a pre-existing bug for the
+    RACING veto path too -- a candidate racing vetoes must get `promoted=0` in its own row, not a
+    stale `promoted=1` from before the veto ran."""
+    monkeypatch.setattr(
+        loop_module,
+        "resolve_near_tie",
+        lambda *a, **kw: RacingResult(
+            outcome="cap_exhausted_still_tied",
+            bootstrap=None,
+            extra_rounds_spent=1,
+            champion_rows=[],
+            challenger_rows=[],
+        ),
+    )
+    summary = _run_one_promotable_generation(
+        monkeypatch, store, SelectionConfig(racing_near_tie_enabled=True), tmp_path
+    )
+    assert summary.champion_history[-1].promoted is False
+
+    row = store._conn.execute(
+        "SELECT * FROM promotion_attempts ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert row["promoted"] == 0

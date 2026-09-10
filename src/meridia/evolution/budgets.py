@@ -28,6 +28,27 @@ class Budgets(BaseModel):
     # from any real measurement -- this check has never been run for real end-to-end. Retune from
     # the first live `meridia reliability-check` invocation's actual wall-clock time.
     reliability_check_max_seconds: float = 3600.0
+    # Phase 5.5-B (docs/ROADMAP.md): per-PROMOTION-EVENT wall-clock cap for
+    # `evaluation/promotion_gate.py::check_promotion_candidate`. Deliberately a SEPARATE, smaller
+    # budget from `reliability_check_max_seconds` above rather than reused: this check runs on a
+    # much smaller star sample (`promotion_reliability_gate_n_stars` below, not the full
+    # VALIDATION split) and skips the BLS-baseline pass entirely (`include_baseline=False`),
+    # neither of which apply to the end-of-run reliability check. PLACEHOLDER: not yet measured
+    # against real MAST data for this exact code path (fewer stars, no baseline) -- retune from
+    # the first live verification run's actual wall-clock time before flipping
+    # `promotion_reliability_gate_enabled` true, same convention as `reliability_check_max_seconds`
+    # itself.
+    promotion_reliability_gate_max_seconds: float = 900.0
+    # How many VALIDATION-split stars the pre-promotion gate samples (deterministically, seeded --
+    # see `reliability_check.py::run_reliability_check`'s `max_stars` param), rather than the full
+    # split `reliability_check_max_seconds` above scores. Smaller than `FunnelConfig.real_far_n_stars`'s
+    # 20 DEV-split stars (5.5-F) would suggest is proportionate, because this check pays a real,
+    # per-promotion wall-clock cost in the hot path of a live `evolve` run (not amortized per
+    # candidate like real_far) -- 15 was chosen to match Phase 5.1's existing "open" real-planet
+    # split size, a precedent for "small but real" in this same project, not derived from a
+    # specific cost measurement. Retune alongside `promotion_reliability_gate_max_seconds` above
+    # once a live run measures actual cost.
+    promotion_reliability_gate_n_stars: int = 15
     max_llm_calls_per_generation: int = 10
     llm_max_output_tokens: int = 8000
     llm_max_repair_attempts: int = 2

@@ -357,6 +357,76 @@ def test_champion_reeval_never_attempted_not_flagged(store, db_path):
     assert "never attempted" in format_report(report)
 
 
+def test_promotion_gate_failure_flagged(store, db_path):
+    """Phase 5.5-B: a genuine, real-data-backed gate veto (gate_ran=1, gate_passed=0) must be
+    visible in analyze-run's flags without a manual DB query."""
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "claude-sonnet-5", "smoke", 42)
+    store.insert_promotion_attempt(
+        "run1",
+        1,
+        5,
+        None,
+        0.6,
+        0.5,
+        0.1,
+        0.0179,
+        True,
+        True,
+        0.01,
+        10,
+        False,
+        gate_ran=True,
+        gate_passed=False,
+        gate_inverted_far=0.9,
+        gate_inverted_scrambled_far=0.9,
+        gate_wall_clock_seconds=12.3,
+    )
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert any("PROMOTION GATE FAILED" in f for f in report.flags)
+    assert not any("inconclusive" in f for f in report.flags)
+
+
+def test_promotion_gate_inconclusive_flagged_separately_from_failure(store, db_path):
+    """An infra/inconclusive gate result (gate_ran=0) is a lower-severity, distinct flag from a
+    genuine veto -- must not be reported as (or alongside) a "PROMOTION GATE FAILED" line."""
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "claude-sonnet-5", "smoke", 42)
+    store.insert_promotion_attempt(
+        "run1",
+        1,
+        5,
+        None,
+        0.6,
+        0.5,
+        0.1,
+        0.0179,
+        True,
+        True,
+        0.01,
+        10,
+        True,
+        gate_ran=False,
+        gate_infra_error="MAST unreachable",
+        gate_wall_clock_seconds=0.5,
+    )
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert any("inconclusive" in f for f in report.flags)
+    assert not any("PROMOTION GATE FAILED" in f for f in report.flags)
+
+
+def test_promotion_gate_columns_absent_not_flagged(store, db_path):
+    """A promotion_attempts row from before Phase 5.5-B (all six gate_* columns NULL) must not be
+    mistaken for either an inconclusive or a failed gate result."""
+    store.insert_run("run1", "2026-01-01T00:00:00", 1, 1, "claude-sonnet-5", "smoke", 42)
+    store.insert_promotion_attempt(
+        "run1", 1, 5, None, 0.6, 0.5, 0.1, 0.0179, True, True, 0.01, 10, True
+    )
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert not any("PROMOTION GATE" in f or "inconclusive" in f for f in report.flags)
+
+
 def test_cache_flag_fires_when_hit_rate_near_zero_across_enough_calls(store, db_path):
     store.insert_run("run1", "2026-01-01T00:00:00", 3, 3, "claude-sonnet-5", "smoke", 42)
     for _ in range(CACHE_FLAG_MIN_CALLS):

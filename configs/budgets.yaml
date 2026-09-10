@@ -133,3 +133,13 @@ max_concurrent_evaluations_per_candidate: 2
 # over that single measurement for cache-miss/contention variance -- retune again if a later run
 # on different hardware (e.g. Railway) or a larger VALIDATION split comes in meaningfully higher.
 reliability_check_max_seconds: 1500.0
+# Phase 5.5-B (docs/ROADMAP.md): per-PROMOTION-EVENT wall-clock cap for
+# evaluation/promotion_gate.py -- deliberately separate from and smaller than
+# reliability_check_max_seconds above (smaller star sample, no BLS-baseline pass). PLACEHOLDER,
+# not yet measured for this exact code path -- retune from the first live verification run before
+# flipping selection.yaml's promotion_reliability_gate_enabled true.
+promotion_reliability_gate_max_seconds: 900.0
+# How many VALIDATION-split stars the pre-promotion gate samples. See
+# evolution/budgets.py::Budgets.promotion_reliability_gate_n_stars's docstring for why this is
+# smaller than FunnelConfig.real_far_n_stars would suggest is proportionate.
+promotion_reliability_gate_n_stars: 15

@@ -544,6 +544,32 @@ def build_run_health_report(
             "promoted score"
         )
 
+    # Phase 5.5-B (docs/ROADMAP.md): surface the pre-promotion reliability gate's outcome without
+    # requiring a manual DB query, same "must be visible, not just logged" goal Phase 5.0 stated
+    # for champion_reeval above. `gate_ran=1, gate_passed=0` rows are genuine, real-data-backed
+    # vetoes -- distinct from and more severe than `gate_ran=0` rows (infra/inconclusive results
+    # the gate allowed through anyway, per check_promotion_candidate's fail-open policy) -- the two
+    # are reported as separate flags so a real veto is never buried among routine infra noise.
+    gate_failures = [
+        a for a in promotion_attempts if a.get("gate_ran") and not a.get("gate_passed")
+    ]
+    gate_inconclusive = [
+        a for a in promotion_attempts if a.get("gate_ran") == 0 and a.get("gate_infra_error")
+    ]
+    if gate_failures:
+        flags.append(
+            f"PROMOTION GATE FAILED: {len(gate_failures)} promotion attempt(s) this run were "
+            "vetoed by the pre-promotion real-data reliability gate (5.5-B) -- see "
+            "promotion_attempts.gate_infra_error/gate_inverted_far/gate_inverted_scrambled_far "
+            "for detail"
+        )
+    if gate_inconclusive:
+        flags.append(
+            f"promotion gate inconclusive {len(gate_inconclusive)} time(s) this run (MAST/timeout/"
+            "too-few-stars) -- promotion was allowed to proceed each time (fail-open policy); see "
+            "promotion_attempts.gate_infra_error for detail"
+        )
+
     return RunHealthReport(
         run_id=run_id,
         scope_key=scope_key,

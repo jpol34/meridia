@@ -82,3 +82,16 @@ racing_max_extra_seed_fraction: 0.5
 # Phase 5 exist to catch -- not a reason to leave the check off. See docs/ROADMAP.md's Phase 5.0
 # closeout entry.
 reliability_check_enabled: true
+
+# Phase 5.5-B (docs/ROADMAP.md): pre-promotion real-data sanity gate
+# (evaluation/promotion_gate.py) -- runs a cheap subset of reliability_check.py's VALIDATION-split
+# battery against the Holm-accepted challenger BEFORE it becomes champion, closing the gap
+# reliability_check_enabled above only ever reported well after the fact.
+#
+# Left OFF pending a live verification run against real MAST data (see docs/ROADMAP.md's Phase
+# 5.5-B rollout checklist) -- this is NEW machinery sitting in the promotion HOT PATH (every
+# promotion event, not once per run), unlike reliability_check_enabled's own once-per-run cost, so
+# it must be proven end-to-end (forced-failure smoke test, then a real-threshold pass) before being
+# trusted as an always-on gate. Flip to true only after that run, with a changelog comment here
+# citing its numbers, mirroring reliability_check_enabled's own comment above.
+promotion_reliability_gate_enabled: false

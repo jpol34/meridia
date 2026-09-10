@@ -70,3 +70,9 @@ max_concurrent_evaluations_per_candidate: 4
 # (2000s, ~3.1x) rather than the same 1500s, since this hasn't been measured on Railway's own
 # container specifically -- retune down once a real Railway run reports its own wall-clock time.
 reliability_check_max_seconds: 2000.0
+# Phase 5.5-B (docs/ROADMAP.md): scaled up from budgets.yaml's 900.0/15 the same proportional way
+# reliability_check_max_seconds above was (~1.33x) -- unmeasured on Railway specifically, retune
+# once a real Railway run reports its own wall-clock time for this exact (fewer-stars,
+# no-baseline) code path.
+promotion_reliability_gate_max_seconds: 1200.0
+promotion_reliability_gate_n_stars: 15

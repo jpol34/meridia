@@ -27,16 +27,38 @@ docs/ROADMAP.md's Phase 4.3 entry for the full rationale):
    `store.py::get_last_completed_generation`'s `finished_at IS NULL` filter), and the manual CLI
    command is explicitly meant to be freely re-runnable -- see `cli/main.py`'s `reliability-check`
    command.
+
+Phase 5.5-B (docs/ROADMAP.md) reuses this module's machinery for a second purpose: a cheap
+pre-promotion sanity gate, invoked SYNCHRONOUSLY inside `evolution/loop.py`'s promotion block
+(between the racing-near-tie veto and promotion finalization), not only at end-of-run/milestone as
+points 1-4 above assume. Three additive, default-preserving parameters support this:
+
+- `champion_override` (a `VerifiedChampion`): used verbatim in place of `resolve_verified_champion`'s
+  lookup. The promotion gate needs to score a Holm-accepted CHALLENGER, which the archive/store has
+  no record of ever being promoted -- `resolve_verified_champion` would not find it.
+- `include_baseline=False`: skips the paired BLS-baseline pass entirely (both the per-star BLS
+  `detect()` calls and the final `_run_battery_for_source("bls_baseline", ...)` call). The
+  promotion gate's pass/fail criterion never reads `bls_baseline`, so scoring it is pure waste in
+  the promotion hot path; the end-of-run/CLI call paths keep `include_baseline=True` (default) so
+  their existing paired-baseline report is unchanged.
+- `max_stars`: deterministically subsamples the VALIDATION split down to this many stars (seeded by
+  `seed`, stable across calls) instead of scoring the full split. See
+  `evaluation/promotion_gate.py::check_promotion_candidate` for how the gate uses all three; the
+  full 6-variant-battery/full-VALIDATION-split cost budgeted for `reliability_check_max_seconds`
+  intentionally does NOT need to be paid on every promotion.
 """
 
 from __future__ import annotations
 
+import hashlib
 import time as time_module
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from meridia.data.dataset_manifest import DatasetManifest
+import numpy as np
+
+from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from meridia.data.splits import SplitName
 from meridia.detectors.baseline.bls import BLSDetector
 from meridia.evaluation.reliability_transforms import (
@@ -46,7 +68,7 @@ from meridia.evaluation.reliability_transforms import (
 from meridia.evolution.archive import Archive, SelectionConfig
 from meridia.evolution.fitness import matched_fpr_threshold
 from meridia.evolution.funnel import _PreparedStarCache
-from meridia.evolution.store import EvolutionStore, resolve_verified_champion
+from meridia.evolution.store import EvolutionStore, VerifiedChampion, resolve_verified_champion
 from meridia.sandbox.runner import run_candidate_in_sandbox
 from meridia.sandbox.validate import validate_candidate_source
 
@@ -56,6 +78,14 @@ _SCR_LABELS = ("scrambled_scr1", "scrambled_scr2", "scrambled_scr3")
 # The realizations actually reported as false-alarm-rate axes (the genuinely new information this
 # check exists to surface -- see docs/ROADMAP.md's Phase 4.3 entry).
 _REPORTED_FAR_LABELS = ("inverted", "inverted_scrambled")
+
+
+def _hash64(*parts) -> int:
+    """Same deterministic RNG-seed derivation as `evolution/archive.py::_hash64`/
+    `evolution/funnel.py::_hash64` -- duplicated here rather than imported, matching those two
+    modules' own established convention of not taking a cross-layer dependency just for this one
+    helper."""
+    return int.from_bytes(hashlib.sha256(repr(parts).encode("utf-8")).digest()[:8], "big")
 
 
 @dataclass
@@ -162,6 +192,26 @@ def _run_battery_for_source(
     )
 
 
+def _subsample_stars(
+    stars: list[DatasetStarEntry], max_stars: int | None, seed: int
+) -> list[DatasetStarEntry]:
+    """Deterministic subsample for Phase 5.5-B's cheap promotion-gate mode: stable across calls
+    for the same `(stars, max_stars, seed)` (sorted by `tic_id` first so the input order never
+    matters), never used when `max_stars` is `None` or already covers the whole split -- the
+    end-of-run/CLI call paths never pass `max_stars`, so they are byte-for-byte unaffected. Uses
+    this codebase's established domain-separated seeding convention
+    (`_hash64(seed, "<purpose>")` feeding `np.random.default_rng`) rather than a bare
+    `random.Random(seed)`, matching `funnel.py::real_far_stars`'s identical "draw K stars
+    deterministically" pattern -- keeps this file consistent with the rest of the codebase even
+    though the two RNG implementations don't share state either way."""
+    if max_stars is None or max_stars >= len(stars):
+        return stars
+    ordered = sorted(stars, key=lambda entry: entry.tic_id)
+    rng = np.random.default_rng(_hash64(seed, "promotion_gate_stars"))
+    chosen = rng.choice(len(ordered), size=max_stars, replace=False)
+    return [ordered[int(i)] for i in sorted(chosen)]
+
+
 def run_reliability_check(
     store: EvolutionStore,
     scope_key: str,
@@ -174,6 +224,9 @@ def run_reliability_check(
     max_wall_clock_seconds: float,
     star_cache: _PreparedStarCache | None = None,
     workers: int = 1,
+    champion_override: VerifiedChampion | None = None,
+    include_baseline: bool = True,
+    max_stars: int | None = None,
 ) -> ReliabilityCheckReport | None:
     """Full orchestration: resolve the champion via the promotion-gate-verified rule
     (`evolution/store.py::resolve_verified_champion`, built on `get_resumable_champion` -- see
@@ -221,11 +274,24 @@ def run_reliability_check(
     exceeded, no NEW star is dispatched, but stars already claimed by a worker thread run to
     completion -- bounded overshoot of at most `workers` stars, matching `_run_stage`'s own
     accepted bound for the same reason (an in-flight sandboxed subprocess can't be preempted
-    mid-evaluation)."""
+    mid-evaluation).
+
+    `champion_override`, when given, is used verbatim in place of `resolve_verified_champion`'s
+    lookup -- used by Phase 5.5-B's pre-promotion gate to check a Holm-accepted CHALLENGER (not
+    yet the champion) without the archive/store containing any evidence it was ever promoted.
+    Callers passing this should always set `champion.is_baseline=False`; the baseline-degrade path
+    just below (missing/invalid source) still applies unchanged regardless of how `champion` was
+    obtained. `include_baseline=False` skips the paired BLS-baseline pass entirely (see module
+    docstring); `max_stars` deterministically subsamples the VALIDATION split via
+    `_subsample_stars` instead of scoring it in full."""
     archive = Archive(store, scope_key, universe=[], config=selection_config, run_seed=seed)
-    if not archive.sampleable():
+    if champion_override is None and not archive.sampleable():
         return None
-    champion = resolve_verified_champion(store, scope_key, seed)
+    champion = (
+        champion_override
+        if champion_override is not None
+        else resolve_verified_champion(store, scope_key, seed)
+    )
     champion_is_baseline = champion.is_baseline
     champion_candidate_id = champion.candidate_id
     champion_source = champion.source_code
@@ -252,7 +318,7 @@ def run_reliability_check(
                 champion_candidate_id = None
                 champion_source = None
 
-    stars = manifest.stars_in_split(SplitName.VALIDATION)
+    stars = _subsample_stars(manifest.stars_in_split(SplitName.VALIDATION), max_stars, seed)
     cache = star_cache if star_cache is not None else _PreparedStarCache()
     sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
     bls_detector = BLSDetector()
@@ -264,12 +330,18 @@ def run_reliability_check(
 
     def _process_star(
         entry,
-    ) -> tuple[str, dict[str, float | None] | None, dict[str, float | None] | None, list[str]]:
-        """One star's full battery pass (BLS baseline, and the champion unless
-        `champion_is_baseline`), run entirely on whichever worker thread claims it. Returns
-        `(tic_id, bls_star_scores, champ_star_scores, star_errors)`; the two score dicts are
-        `None` together only when star preparation itself failed (an infra failure, not a
-        detector failure) -- mirrors the pre-parallelization skip-this-star behavior exactly."""
+    ) -> tuple[
+        str, bool, dict[str, float | None] | None, dict[str, float | None] | None, list[str]
+    ]:
+        """One star's full battery pass (BLS baseline, unless `include_baseline=False`, and the
+        champion unless `champion_is_baseline`), run entirely on whichever worker thread claims
+        it. Returns `(tic_id, prepared_ok, bls_star_scores, champ_star_scores, star_errors)`.
+        `prepared_ok=False` means star preparation itself failed (an infra failure, not a detector
+        failure) -- the star contributes nothing to either score list. `bls_star_scores` is `None`
+        when `prepared_ok` and `include_baseline=False` and `champion_is_baseline` is also False
+        (baseline genuinely not needed and not computed); it is ALWAYS computed, regardless of
+        `include_baseline`, when `champion_is_baseline` is True, since that's the only source of
+        scores in the degenerate/no-candidate-source case."""
         star_errors: list[str] = []
         try:
             time_arr, flux_arr, flux_err, _base_params, _noise = cache.get_or_prepare(
@@ -277,21 +349,27 @@ def run_reliability_check(
             )
         except Exception as exc:  # noqa: BLE001 -- an infra failure on one star must not abort the check
             star_errors.append(f"{entry.tic_id}: star preparation failed: {exc}")
-            return entry.tic_id, None, None, star_errors
+            return entry.tic_id, False, None, None, star_errors
 
         realizations = dr25_style_realizations(time_arr, flux_arr, entry.tic_id, seed)
 
-        bls_star_scores: dict[str, float | None] = {}
-        for variant, variant_flux in realizations.items():
-            try:
-                result = bls_detector.detect(time_arr, variant_flux, flux_err)
-                bls_star_scores[variant] = _top_score(result)
-            except Exception as exc:  # noqa: BLE001 -- one variant's failure must not sink the star
-                star_errors.append(f"{entry.tic_id}/{variant}: BLS baseline detect failed: {exc}")
-                bls_star_scores[variant] = None
+        bls_star_scores: dict[str, float | None] | None = None
+        if include_baseline or champion_is_baseline:
+            bls_star_scores = {}
+            for variant, variant_flux in realizations.items():
+                try:
+                    result = bls_detector.detect(time_arr, variant_flux, flux_err)
+                    bls_star_scores[variant] = _top_score(result)
+                except Exception as exc:  # noqa: BLE001 -- one variant's failure must not sink the star
+                    star_errors.append(
+                        f"{entry.tic_id}/{variant}: BLS baseline detect failed: {exc}"
+                    )
+                    bls_star_scores[variant] = None
 
         if champion_is_baseline:
-            return entry.tic_id, bls_star_scores, dict(bls_star_scores), star_errors
+            # `bls_star_scores` is guaranteed non-None here (the `if` above always computes it
+            # when `champion_is_baseline`), and stands in as the champion's own scores too.
+            return entry.tic_id, True, bls_star_scores, dict(bls_star_scores), star_errors
 
         champ_star_scores: dict[str, float | None] = {}
         for variant, variant_flux in realizations.items():
@@ -310,7 +388,7 @@ def run_reliability_check(
                 champ_star_scores[variant] = None
             else:
                 champ_star_scores[variant] = _top_score(sandbox_result.detection_result)
-        return entry.tic_id, bls_star_scores, champ_star_scores, star_errors
+        return entry.tic_id, True, bls_star_scores, champ_star_scores, star_errors
 
     # REQUIRED FIX (adversarial code review): dispatch each star's battery pass to `workers`
     # worker threads instead of one subprocess spawn at a time on this single thread -- see this
@@ -338,24 +416,32 @@ def run_reliability_check(
         while in_flight:
             done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
             for future in done:
-                tic_id, bls_star_scores, champ_star_scores, star_errors = future.result()
+                tic_id, prepared_ok, bls_star_scores, champ_star_scores, star_errors = (
+                    future.result()
+                )
                 errors.extend(star_errors)
-                if bls_star_scores is not None:
-                    bls_scores.append((tic_id, bls_star_scores))
+                if prepared_ok:
+                    if bls_star_scores is not None:
+                        bls_scores.append((tic_id, bls_star_scores))
                     champion_scores.append((tic_id, champ_star_scores))
                 next_future = _try_submit(executor)
                 if next_future is not None:
                     in_flight.add(next_future)
 
     champion_result = _run_battery_for_source("champion", champion_candidate_id, champion_scores, q)
-    bls_result = _run_battery_for_source("bls_baseline", None, bls_scores, q)
+    # `bls_result` is None when `include_baseline=False` and the champion wasn't degraded to
+    # baseline-only reporting (i.e. `bls_scores` was never populated) -- callers must treat a None
+    # `bls_baseline` as "not scored", never as "baseline scored zero-star".
+    bls_result = (
+        _run_battery_for_source("bls_baseline", None, bls_scores, q) if bls_scores else None
+    )
 
     return ReliabilityCheckReport(
         scope_key=scope_key,
         q=q,
         champion_is_baseline=champion_is_baseline,
         n_stars_total=len(stars),
-        n_stars_evaluated=len(bls_scores),
+        n_stars_evaluated=len(champion_scores),
         budget_exhausted=budget_exhausted,
         champion=champion_result,
         bls_baseline=bls_result,
