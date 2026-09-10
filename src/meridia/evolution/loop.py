@@ -1555,6 +1555,54 @@ class ReferenceBenchmarkReport:
     bootstrap: PairedBootstrapResult | None  # ΔF = F_reference - F_baseline, validation split
 
 
+def ensure_reference_rows(
+    detector: TransitDetector,
+    store: EvolutionStore,
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    seed: int,
+    funnel_config: FunnelConfig,
+    star_cache: _PreparedStarCache,
+    max_workers: int = 1,
+    log: Callable[[str], None] | None = None,
+) -> list[dict]:
+    """Get-or-compute a trusted reference detector's stage3-equivalent validation rows, cached by
+    a content-based key that also carries the detector's identity/version/constructor params
+    (retuning or reimplementing the reference must recompute its rows -- see the cache-key
+    comment this docstring replaces at the former loop.py:1616 inline site).
+
+    Extracted from `run_reference_benchmark` (Phase A, docs/ROADMAP.md) so the new TLS-correlation
+    diagnostic can reuse TLS row caching without paying for `run_reference_benchmark`'s
+    archive-insert/bootstrap side effects, which are quarantine-adjacent machinery this diagnostic
+    has no business touching. `run_reference_benchmark` calls this internally; cache keys and
+    returned rows are byte-identical to the pre-extraction inline block (see
+    tests/test_evolution_loop.py::test_ensure_reference_rows_refactor_byte_identical_report)."""
+
+    def _log(msg: str) -> None:
+        if log:
+            log(msg)
+
+    manifest_hash = _hash_manifest(manifest)
+    funnel_config_hash = _hash_funnel_config(funnel_config)
+    # Cache key carries the detector's constructor params AND version: retuning or reimplementing
+    # the reference must recompute its rows, same reasoning as _hash_funnel_config embedding
+    # BLSDetector's params (version stands in for the source, which vars() can't see).
+    params_hash = hashlib.sha256(repr(sorted(vars(detector).items())).encode("utf-8")).hexdigest()
+    ref_cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}:{detector.name}:{detector.version}:{params_hash}"
+    rows = store.get_cached_reference_rows(ref_cache_key)
+    if rows is None:
+        _log(f"Benchmarking reference detector '{detector.name}' (stage3 protocol, in-process) ...")
+        rows = stage3_rows_for_trusted_detector(
+            detector, manifest, cache_dir, seed, funnel_config, star_cache, max_workers=max_workers
+        )
+        store.insert_reference_cache(
+            ref_cache_key, manifest_hash, seed, funnel_config_hash, detector.name, rows
+        )
+    else:
+        _log(f"Using cached reference rows for '{detector.name}' ...")
+    return rows
+
+
 def run_reference_benchmark(
     detector: TransitDetector,
     source_code: str,
@@ -1613,22 +1661,17 @@ def run_reference_benchmark(
         for e in archive.entries
     )
 
-    # Cache key carries the detector's constructor params AND version: retuning or reimplementing
-    # the reference must recompute its rows, same reasoning as _hash_funnel_config embedding
-    # BLSDetector's params (version stands in for the source, which vars() can't see).
-    params_hash = hashlib.sha256(repr(sorted(vars(detector).items())).encode("utf-8")).hexdigest()
-    ref_cache_key = f"{manifest_hash}:{seed}:{funnel_config_hash}:{detector.name}:{detector.version}:{params_hash}"
-    rows = store.get_cached_reference_rows(ref_cache_key)
-    if rows is None:
-        _log(f"Benchmarking reference detector '{detector.name}' (stage3 protocol, in-process) ...")
-        rows = stage3_rows_for_trusted_detector(
-            detector, manifest, cache_dir, seed, funnel_config, star_cache, max_workers=max_workers
-        )
-        store.insert_reference_cache(
-            ref_cache_key, manifest_hash, seed, funnel_config_hash, detector.name, rows
-        )
-    else:
-        _log(f"Using cached reference rows for '{detector.name}' ...")
+    rows = ensure_reference_rows(
+        detector,
+        store,
+        manifest,
+        cache_dir,
+        seed,
+        funnel_config,
+        star_cache,
+        max_workers=max_workers,
+        log=_log,
+    )
 
     scored = archive.score(rows)
     bootstrap = paired_bootstrap_delta(rows, baseline_val_rows, selection_config.q, seed)

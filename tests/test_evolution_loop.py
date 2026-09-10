@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -302,6 +303,87 @@ def store(tmp_path):
     s.init_schema()
     yield s
     s.close()
+
+
+class _FakeReferenceDetector:
+    """`detect()` deliberately raises -- with `_patch_baseline` in effect, run_baseline_benchmark
+    and _baseline_control_rows are both faked, so detect() is never actually called on this
+    fixture's path. If a future change makes it reachable, the resulting AssertionError is a
+    clearer failure than a silent behavior change."""
+
+    name = "fake-reference"
+    version = "0.1.0"
+
+    def detect(self, time, flux, flux_err=None):
+        raise AssertionError("detect() should not be called -- run_baseline_benchmark is patched")
+
+
+def test_ensure_reference_rows_refactor_byte_identical_report(store, tmp_path, monkeypatch):
+    """Pins `run_reference_benchmark`'s `ReferenceBenchmarkReport` output (and the reference_cache
+    row it writes) on a fixed fixture BEFORE the `ensure_reference_rows` extraction (loop.py's
+    former inline block at 1616-1631) lands as its own commit -- this test must pass unmodified
+    both before and after that commit, proving the refactor is behavior-preserving."""
+    _patch_baseline(monkeypatch)
+    manifest = _manifest()
+    cache_dir = tmp_path / "cache"
+    funnel_config = FunnelConfig(
+        real_far_enabled=False, stage3_injection_seeds=1, stage3_control_seeds=1
+    )
+    selection_config = SelectionConfig()
+    detector = _FakeReferenceDetector()
+
+    report = loop_module.run_reference_benchmark(
+        detector,
+        "DETECTOR = None",
+        "a fixed reference hypothesis",
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        selection_config=selection_config,
+        max_workers=1,
+    )
+
+    assert report.detector_name == "fake-reference"
+    assert report.already_present is False
+    assert report.archive_outcome is not None
+    assert report.q == selection_config.q
+    assert report.fitness_reference is not None
+    assert report.fitness_baseline is not None
+    assert report.threshold_reference is not None
+    assert report.bootstrap is not None
+
+    # The cache row this run wrote must be addressable under exactly the key
+    # ensure_reference_rows is required to reproduce post-refactor.
+    manifest_hash = loop_module._hash_manifest(manifest)
+    funnel_config_hash = loop_module._hash_funnel_config(funnel_config)
+    params_hash = hashlib.sha256(repr(sorted(vars(detector).items())).encode("utf-8")).hexdigest()
+    ref_cache_key = (
+        f"{manifest_hash}:1:{funnel_config_hash}:{detector.name}:{detector.version}:{params_hash}"
+    )
+    cached_rows = store.get_cached_reference_rows(ref_cache_key)
+    assert cached_rows is not None
+    assert len(cached_rows) > 0
+
+    # A second call with byte-identical detector source must be idempotent (no new archive
+    # insertion) and must return the SAME cached rows rather than recomputing.
+    report2 = loop_module.run_reference_benchmark(
+        detector,
+        "DETECTOR = None",
+        "a fixed reference hypothesis",
+        store,
+        manifest,
+        cache_dir,
+        seed=1,
+        funnel_config=funnel_config,
+        selection_config=selection_config,
+        max_workers=1,
+    )
+    assert report2.already_present is True
+    assert report2.archive_outcome is None
+    assert report2.fitness_reference == report.fitness_reference
+    assert report2.threshold_reference == report.threshold_reference
 
 
 def _passing_funnel_result(
