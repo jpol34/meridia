@@ -563,6 +563,54 @@ preventing recurrence).
   carefully demote/replace one contaminated champion inside state that predates the fix. Simpler and
   lower-risk than surgical cleanup, and avoids leaving other not-yet-discovered rot in the same
   archive from before this gap was known about.
+- **5.5-F: fold a held-out real-noise FAR term into `fitness()` itself.** ✅ Built (this PR).
+  5.5-B moves a real-data check *before promotion*; this item goes further and puts the term in
+  the function that drives selection *every generation*, because a check that only runs at
+  promotion time still lets the whole search climb toward high-real-FAR candidates and only
+  discovers it at the end. New fitness:
+
+      F'(q) = f_recall(q) × clip((far_cap − far_real) / (far_cap − q), 0, 1)
+
+  with `q=0.10`, `far_cap=0.50`. `far_real` = the fraction of a candidate's `real_far` rows
+  (K=20 DEV stars × 2 DR25-style signal-destroying realizations, `inverted` and
+  `inverted_scrambled`) that clear the candidate's own control-derived `tau`, with **crashed rows
+  counting as alarms** — crashing on inverted flux (`2.0 − flux`) is a real failure on real data,
+  and it is the failure mode most likely to be silently dropped.
+
+  **What was actually missing, stated precisely** (this framing was corrected once on review and
+  should not regress): stage3's `control` case is *not* synthetic — it is real, never-injected
+  VALIDATION flux, and `matched_fpr_threshold` already derives `tau` from it, which already
+  creates real selection gradient. The gap is **generalization**: nothing checked whether a `tau`
+  fitted to that in-sample pool still holds on real noise the candidate was never thresholded
+  against. This mirrors `reliability_check.py`'s own split between in-sample `scr_variant_far`
+  and held-out `inverted_far`/`inverted_scrambled_far`.
+
+  **Calibrated, not guessed.** `far_cap` was fixed by an offline replay of all 278 archived
+  stage3 candidates against this exact battery (~11k sandboxed evaluations,
+  `scripts/replay_real_far_calibration.py`) *before* any live wiring was written, against a
+  preregistered decision rule on `z` (the fraction of currently-F>0 candidates driven to F'=0).
+  See the PR for the measured `z` and which branch it took. A replay-fidelity note worth
+  remembering: 164 of the 278 candidates predate the `transitforge` → `meridia` package rename
+  and must have the import prefix rewritten, or they all score as 100% crashes and the measured
+  distribution is garbage.
+
+  **Promotion-gate integration is the delicate part.** `paired_bootstrap_delta` partitions rows
+  into a resampled block (INJECTED + CONTROL, keyed by `tic_id`) and a fixed block (REAL_FAR).
+  DEV real-noise stars and VALIDATION injected stars are not exchangeable units — pooling them
+  would take `n_stars` 46 → 66 — and `real_far` is deliberately constant within a run, so
+  bootstrapping it would add variance corresponding to no real uncertainty. The result is that
+  `far_penalty` is a provably constant scalar per candidate across all resamples.
+
+  Also landed here: a `CaseKind` enum replacing every `rp_rs is None` dispatch (a `real_far` case
+  also has `rp_rs=None` and would have silently taken the control branch, getting the *wrong
+  flux* with no crash); `f_recall`/`far_real`/`far_penalty` persisted as separate columns so a
+  reliability zero is distinguishable from a found-nothing zero; and real_far rows mirrored onto
+  the trusted comparators, which would otherwise enjoy an implicit `far_penalty=1` by absence.
+
+  Depends on **5.5-A2** (PR #99): `far_real`'s comparator must match `_row_recovered`'s, so both
+  route through one `_clears_tau` helper. Note that zeroing the *degenerate constant-score*
+  candidate is A2's job, not this one's — under the current non-strict `>=` such a candidate
+  still reads `f_recall = 1.0`.
 - Sequencing: needs its own plan + adversarial `plan-review` pass before building (this is a real
   change to the promotion gate, not a small fix) — do not build directly from this roadmap entry
   alone.

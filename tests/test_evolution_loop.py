@@ -14,6 +14,7 @@ import pytest
 
 from meridia.data.dataset_manifest import DatasetManifest, DatasetStarEntry
 from meridia.data.splits import SplitName, SplitRatios
+from meridia.evaluation.controls import real_far_realization_seeds
 from meridia.evolution import carry_over as carry_over_module
 from meridia.evolution import loop as loop_module
 from meridia.evolution.archive import SelectionConfig
@@ -326,30 +327,34 @@ def _passing_funnel_result(
     items = [
         (tic, sd, case) for sd in (1, 1001) for case in ("weak", "moderate") for tic in ("v0", "v1")
     ]
-    stage3_raw_rows = [
-        {
-            "tic_id": tic,
-            "seed": sd,
-            "case": case,
-            "status": "exact" if i < n_rec else "not_recovered",
-            "true_period_days": 3.5,
-            "top_score": 50.0 if i < n_rec else 3.0,
-        }
-        for i, (tic, sd, case) in enumerate(items)
-    ] + [
-        {
-            "tic_id": tic,
-            "seed": 1 + 500_000 * i,
-            "case": "control",
-            "injected_rp_rs": None,
-            "true_period_days": None,
-            "recovered_period_days": None,
-            "status": None,
-            "top_score": 1.0 + 0.1 * i,
-        }
-        for tic in ("v0", "v1")
-        for i in range(8)
-    ]
+    stage3_raw_rows = (
+        [
+            {
+                "tic_id": tic,
+                "seed": sd,
+                "case": case,
+                "status": "exact" if i < n_rec else "not_recovered",
+                "true_period_days": 3.5,
+                "top_score": 50.0 if i < n_rec else 3.0,
+            }
+            for i, (tic, sd, case) in enumerate(items)
+        ]
+        + [
+            {
+                "tic_id": tic,
+                "seed": 1 + 500_000 * i,
+                "case": "control",
+                "injected_rp_rs": None,
+                "true_period_days": None,
+                "recovered_period_days": None,
+                "status": None,
+                "top_score": 1.0 + 0.1 * i,
+            }
+            for tic in ("v0", "v1")
+            for i in range(8)
+        ]
+        + _fake_real_far_rows(1)
+    )
     return CandidateFunnelResult(
         stage_reached="stage3",
         passed=True,
@@ -363,6 +368,32 @@ def _passing_funnel_result(
         static_violations=[],
         stage3_raw_rows=stage3_raw_rows,
     )
+
+
+def _fake_real_far_rows(seed: int = 1, top_score: float = 0.1) -> list[dict]:
+    """Phase 5.5-F: the real_far rows a post-5.5-F funnel always produces at stage3.
+
+    These fake funnel results must include them or every candidate scores `fitness = None`:
+    with the axis enabled, "no real_far rows" means the sub-stage never completed, which is
+    deliberately undefined rather than silently unpenalized (see fitness.py::fitness).
+
+    `top_score=0.1` sits below these fixtures' control scores (1.0+), so `far_real == 0.0` and
+    `far_penalty == 1.0` -- i.e. these rows are present and measured but apply NO penalty,
+    keeping every pre-existing assertion about fitness VALUES unchanged."""
+    return [
+        {
+            "tic_id": tic,
+            "seed": realization_seed,
+            "case": "real_far",
+            "injected_rp_rs": None,
+            "true_period_days": None,
+            "recovered_period_days": None,
+            "status": None,
+            "top_score": top_score,
+        }
+        for tic in ("d0", "d1")
+        for realization_seed in real_far_realization_seeds(seed)
+    ]
 
 
 def _passing_funnel_result_for_seed(score: float, seed: int) -> CandidateFunnelResult:
@@ -379,30 +410,34 @@ def _passing_funnel_result_for_seed(score: float, seed: int) -> CandidateFunnelR
         for case in ("weak", "moderate")
         for tic in ("v0", "v1")
     ]
-    stage3_raw_rows = [
-        {
-            "tic_id": tic,
-            "seed": sd,
-            "case": case,
-            "status": "exact" if i < n_rec else "not_recovered",
-            "true_period_days": 3.5,
-            "top_score": 50.0 if i < n_rec else 3.0,
-        }
-        for i, (tic, sd, case) in enumerate(items)
-    ] + [
-        {
-            "tic_id": tic,
-            "seed": seed + 500_000 * i,
-            "case": "control",
-            "injected_rp_rs": None,
-            "true_period_days": None,
-            "recovered_period_days": None,
-            "status": None,
-            "top_score": 1.0 + 0.1 * i,
-        }
-        for tic in ("v0", "v1")
-        for i in range(8)
-    ]
+    stage3_raw_rows = (
+        [
+            {
+                "tic_id": tic,
+                "seed": sd,
+                "case": case,
+                "status": "exact" if i < n_rec else "not_recovered",
+                "true_period_days": 3.5,
+                "top_score": 50.0 if i < n_rec else 3.0,
+            }
+            for i, (tic, sd, case) in enumerate(items)
+        ]
+        + [
+            {
+                "tic_id": tic,
+                "seed": seed + 500_000 * i,
+                "case": "control",
+                "injected_rp_rs": None,
+                "true_period_days": None,
+                "recovered_period_days": None,
+                "status": None,
+                "top_score": 1.0 + 0.1 * i,
+            }
+            for tic in ("v0", "v1")
+            for i in range(8)
+        ]
+        + _fake_real_far_rows(seed)
+    )
     return CandidateFunnelResult(
         stage_reached="stage3",
         passed=True,

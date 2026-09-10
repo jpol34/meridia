@@ -261,6 +261,20 @@ class ArchiveEntry:
     # legacy pre-migration row and a row with no reeval attempt at all). See
     # champion_reeval.py::classify_reeval_gap.
     reeval_status: str | None = None
+    # Phase 5.5-F: the three FACTORS behind `fitness`, persisted separately rather than only the
+    # product F' = f_recall * far_penalty. Keeping them apart is the whole point -- with only the
+    # product, a zero is ambiguous between three completely different situations that call for
+    # completely different responses:
+    #   * f_recall == 0        -> the detector found nothing (a capability problem)
+    #   * far_penalty == 0     -> it found things but fires on real noise (a reliability problem)
+    #   * far_real == 1.0 with every real_far row crashed -> it cannot even run on real inverted
+    #                             flux (a robustness problem)
+    # Collapsing those into one number is precisely the loss of visibility that let candidate 245
+    # look like a good detector. All three are None for legacy rows, for the baseline/reference
+    # entries, and whenever the real_far axis is disabled.
+    f_recall: float | None = None
+    far_real: float | None = None
+    far_penalty: float | None = None
 
     @property
     def is_baseline(self) -> bool:
@@ -279,20 +293,44 @@ class Archive:
         universe: list[ItemKey],
         config: SelectionConfig,
         run_seed: int,
+        # Phase 5.5-F: whether this run's funnel is producing real_far rows
+        # (`FunnelConfig.real_far_enabled`). Threaded in from loop.py rather than read off
+        # SelectionConfig, because it is a FUNNEL-shape fact -- it belongs to
+        # `funnel_config_hash`/`scope_key`, and putting it on SelectionConfig would bust the
+        # unrelated selection-config hash instead.
+        #
+        # It is what distinguishes the two disjoint undefined-value cases in `fitness()`: a
+        # candidate with no real_far rows in a run where the axis is ON never completed the
+        # sub-stage (budget exhaustion or a rejected sub-stage) and must score None -- undefined,
+        # NOT silently unpenalized, which would be a fresh instance of the exact bug 5.5-F
+        # exists to close. With the axis off, the same row set is just pre-5.5-F data and scores
+        # f_recall as it always did.
+        require_real_far: bool = False,
     ) -> None:
         self.store = store
         self.scope_key = scope_key
         self.universe = universe
         self.config = config
         self.run_seed = run_seed
+        self.require_real_far = require_real_far
         self.entries: list[ArchiveEntry] = [
             ArchiveEntry(**row) for row in store.get_active_archive(scope_key)
         ]
 
     # ---------------------------------------------------------------- scoring
 
-    def score(self, rows: list[dict]) -> ScoredRows:
-        return score_rows(rows, self.config.q, self.universe)
+    def score(self, rows: list[dict], require_real_far: bool | None = None) -> ScoredRows:
+        """Score one candidate's rows. `require_real_far` defaults to this archive's setting;
+        pass it explicitly only to override for a row set the requirement should not apply to
+        (see `seed_baseline`)."""
+        return score_rows(
+            rows,
+            self.config.q,
+            self.universe,
+            require_real_far=(
+                self.require_real_far if require_real_far is None else require_real_far
+            ),
+        )
 
     # ---------------------------------------------------------------- insertion
 
@@ -307,8 +345,21 @@ class Archive:
         Phase-0, since `generations.champion_pauc` at gen 0 already computes this exact value).
         If a baseline entry already exists (idempotent resume) with `pauc is None` -- a legacy
         scope seeded before this field existed -- it is backfilled here via
-        `store.update_archive_pauc`, both in the DB and in memory, rather than left stale."""
-        scored = self.score(rows)
+        `store.update_archive_pauc`, both in the DB and in memory, rather than left stale.
+
+        Phase 5.5-F: scored with `require_real_far=False` even when the run's axis is ON, and the
+        asymmetry with candidate scoring is deliberate. That flag exists to catch a CANDIDATE that
+        was supposed to produce real_far rows and didn't -- which for a candidate means its
+        sub-stage was skipped (budget exhaustion or a rejected sub-stage) and its fitness is
+        genuinely undefined. The baseline is TRUSTED in-process code, not a sandboxed candidate on
+        a runtime budget: it has no way to "skip" the pass, so absent rows here mean legacy/cached
+        rows from before this feature, not an unmeasured candidate. Scoring those None would take
+        an un-penalizable NOT NULL violation on `archive.fitness` (the baseline cluster is
+        mandatory and never evicted) in exchange for no signal. Note this is NOT an exemption from
+        the penalty: `loop.py::_baseline_real_far_rows` mirrors real_far rows onto both trusted
+        comparators, so in a live run the baseline HAS them and is penalized on the same footing
+        as every candidate."""
+        scored = self.score(rows, require_real_far=False)
         if scored.signature is None:
             raise ValueError("baseline rows produced no scoreable signature (no control rows?)")
         baseline_pauc = partial_auc(rows, self.config.q)
@@ -517,6 +568,9 @@ class Archive:
             pauc_gated_vs_champion_pauc=pauc_gated_vs_champion_pauc,
             pauc_gated=pauc_gated,
             recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
+            f_recall=scored.f_recall,
+            far_real=scored.far_real,
+            far_penalty=scored.far_penalty,
         )
         self.entries.append(
             ArchiveEntry(
@@ -536,6 +590,9 @@ class Archive:
                 pauc_gated,
                 recall_easy=(scored.recall_by_case or {}).get("easy", {}).get("recall"),
                 approach_axis=approach_axis,
+                f_recall=scored.f_recall,
+                far_real=scored.far_real,
+                far_penalty=scored.far_penalty,
             )
         )
         self._evict_if_over_capacity()
@@ -683,9 +740,35 @@ class Archive:
         regression. The actual cost (wasted LLM calls re-deriving an already-known-bad trick) is
         addressed instead by surfacing the gate outcome in the prompt when such an entry IS
         sampled (see llm/prompts.py::build_program_block's pauc_gate_note param) -- do not "fix"
-        this into silent exclusion without re-deriving why that tradeoff was rejected."""
+        this into silent exclusion without re-deriving why that tradeoff was rejected.
+
+        Phase 5.5-F -- the zero-region tie-break. The sort key gained a middle term, `far_real`,
+        making it `(-fitness, far_real, signature)`. This is REQUIRED by 5.5-F's preregistered
+        decision rule at the measured `z` (the fraction of currently-scoring archive candidates
+        driven to F'=0 by the new real-noise penalty; the offline replay measured z in the
+        0.25-0.50 band, which is exactly the band that mandates this term).
+
+        Why it is needed there and only there: folding `far_penalty` into fitness creates a
+        genuine ZERO REGION -- every candidate at or above `far_cap` scores exactly 0.0, so a
+        meaningful slice of the archive becomes tied at the top-level key. Without a tie-break
+        those ties would be broken by `signature` alone, i.e. by an arbitrary hash, which would
+        make parent sampling among the penalized entries effectively random with respect to how
+        badly they actually failed. Ordering by `far_real` ascending inside a fitness tie means
+        that when the search is forced to draw from penalized candidates, it draws the ones
+        CLOSEST to passing first.
+
+        It is a STRICT REFINEMENT of the previous key and provably a no-op wherever fitnesses
+        differ: `far_real` is only ever consulted after `-fitness` compares equal. Determinism is
+        preserved -- `far_real` is a float on a fixed 1/(2K) grid and `signature` still breaks any
+        residual tie, so the total order is still total. `None` far_real (legacy rows, the
+        baseline/reference entries, runs with the axis disabled) sorts as -1.0, i.e. ahead of
+        every measured value: an unmeasured entry is not evidence of failure and must not be
+        demoted below one that measurably failed."""
         pool = [e for e in self.entries if e.status in (ACTIVE_STATUS, BASELINE_STATUS)]
-        return sorted(pool, key=lambda e: (-e.fitness, e.signature))
+        return sorted(
+            pool,
+            key=lambda e: (-e.fitness, -1.0 if e.far_real is None else e.far_real, e.signature),
+        )
 
     def sample_parents(
         self, generation: int, slot: int

@@ -72,7 +72,30 @@ def test_stage2_includes_control_when_not_skipped():
 
 def test_stage3_default_seed_counts():
     config = FunnelConfig(stage3_injection_seeds=2, stage3_control_seeds=8)
-    # 10 stars x (3 injected cases x 2 seeds + 8 control seeds) = 10 x 14 = 140
+    # Recall pass: 10 validation stars x (3 injected cases x 2 seeds + 8 control seeds) = 140.
+    # Phase 5.5-F real_far pass: min(real_far_n_stars=20, n_dev_stars=20) DEV stars x 2
+    # realizations = 40. It runs over the DEV split, so it CANNOT be folded into the
+    # validation-star term above. Total 180.
+    assert (
+        expected_stage_evaluations(config, n_dev_stars=20, n_validation_stars=10, stage="stage3")
+        == 140 + 40
+    )
+
+
+def test_stage3_real_far_term_is_clamped_to_the_dev_split_size():
+    """`funnel.real_far_stars` returns EVERY dev star when k exceeds the split, so the progress
+    denominator must clamp the same way -- otherwise a dataset with fewer than k dev stars leaves
+    the bar permanently short of 100%."""
+    config = FunnelConfig(stage3_injection_seeds=2, stage3_control_seeds=8, real_far_n_stars=20)
+    # Only 3 dev stars available -> 3 x 2 = 6 real_far evaluations, not 20 x 2 = 40.
+    assert (
+        expected_stage_evaluations(config, n_dev_stars=3, n_validation_stars=10, stage="stage3")
+        == 140 + 6
+    )
+
+
+def test_stage3_real_far_disabled_restores_the_pre_5_5_f_total():
+    config = FunnelConfig(stage3_injection_seeds=2, stage3_control_seeds=8, real_far_enabled=False)
     assert (
         expected_stage_evaluations(config, n_dev_stars=20, n_validation_stars=10, stage="stage3")
         == 140
@@ -81,10 +104,12 @@ def test_stage3_default_seed_counts():
 
 def test_stage3_clamps_zero_seed_counts_to_one():
     config = FunnelConfig(stage3_injection_seeds=0, stage3_control_seeds=0)
-    # max(1, 0) == 1 for both, matching run_funnel's own clamping.
-    assert expected_stage_evaluations(
-        config, n_dev_stars=20, n_validation_stars=5, stage="stage3"
-    ) == 5 * (3 + 1)
+    # max(1, 0) == 1 for both, matching run_funnel's own clamping. Plus the real_far pass's
+    # min(20, 20) x 2 = 40, which has no seed dial of its own to clamp.
+    assert (
+        expected_stage_evaluations(config, n_dev_stars=20, n_validation_stars=5, stage="stage3")
+        == 5 * (3 + 1) + 40
+    )
 
 
 def test_unrecognized_stage_returns_none():

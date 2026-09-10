@@ -25,7 +25,7 @@ from meridia.dashboard import queries
 from meridia.dashboard.data_sources import resolve_db_path, resolve_manifest_path
 from meridia.data.dataset_manifest import DatasetManifest
 from meridia.data.splits import SplitName
-from meridia.evaluation.benchmark import DEFAULT_CASES
+from meridia.evaluation.benchmark import DEFAULT_CASES, CaseKind
 from meridia.evolution.funnel import FunnelConfig, load_funnel_config
 from meridia.evolution.run_health import TRUNCATION_RATE_FLAG
 
@@ -38,7 +38,10 @@ COLOR_NEUTRAL = "#616161"  # gray -- rejected, not promoted / in-flight
 COLOR_WARNING = "#C62828"  # red -- crashed / error
 COLOR_ACCENT = "#1565C0"  # blue -- headers, secondary emphasis
 
-_N_INJECTED_CASES = sum(1 for c in DEFAULT_CASES if c.rp_rs is not None)
+# Semantics unchanged (easy/moderate/weak), but stated as an explicit kind test rather than
+# `rp_rs is not None` -- Phase 5.5-F added a second non-injected case, so the old negation is no
+# longer a safe proxy for "injected" anywhere in the codebase.
+_N_INJECTED_CASES = sum(1 for c in DEFAULT_CASES if c.kind is CaseKind.INJECTED)
 _CASE_LABEL_ORDER = [c.label for c in DEFAULT_CASES]
 _STAGE_COLUMN_WIDTH = len("starting...")
 
@@ -78,7 +81,18 @@ def expected_stage_evaluations(
     if stage == "stage3":
         injection_seeds = max(1, funnel_config.stage3_injection_seeds)
         control_seeds = max(1, funnel_config.stage3_control_seeds)
-        return n_validation_stars * (_N_INJECTED_CASES * injection_seeds + control_seeds)
+        total = n_validation_stars * (_N_INJECTED_CASES * injection_seeds + control_seeds)
+        # Phase 5.5-F: the real_far sub-pass runs over its OWN star list (K DEV stars), not the
+        # validation stars, so it cannot be folded into the term above -- it needs its own
+        # `n_real_far_stars * 2` (two realizations per star). Without this the progress bar's
+        # denominator undercounts and the stage reads as >100% complete.
+        if funnel_config.real_far_enabled:
+            # Clamped to the DEV split's actual size, mirroring `funnel.real_far_stars`, which
+            # returns EVERY dev star when k >= len(dev) rather than raising or truncating. Using
+            # the raw configured k would overcount the denominator on any dataset with fewer than
+            # k dev stars, leaving the bar permanently short of 100%.
+            total += min(funnel_config.real_far_n_stars, n_dev_stars) * 2
+        return total
     return None
 
 

@@ -20,12 +20,18 @@ from meridia.data.splits import SplitName
 from meridia.detectors.base import TransitDetector
 from meridia.detectors.baseline.bls import BLSDetector
 from meridia.evaluation.baseline_benchmark import recall_by_case, run_baseline_benchmark
-from meridia.evaluation.controls import control_realization_seeds, scramble_control_flux
+from meridia.evaluation.benchmark import REAL_FAR_CASE
+from meridia.evaluation.controls import (
+    control_realization_seeds,
+    real_far_realization_seeds,
+    scramble_control_flux,
+)
 from meridia.evaluation.reliability_check import (
     format_reliability_report,
     persist_reliability_check,
     run_reliability_check,
 )
+from meridia.evaluation.reliability_transforms import real_far_realizations
 from meridia.evolution.archive import (
     ACTIVE_STATUS,
     REFERENCE_STATUS,
@@ -54,6 +60,7 @@ from meridia.evolution.funnel import (
     EvaluationEvent,
     FunnelConfig,
     _PreparedStarCache,
+    real_far_stars,
     recall_score_from_recall_by_case,
     run_funnel,
 )
@@ -307,8 +314,11 @@ def _pauc_gate_note_for(entry: ArchiveEntry) -> str | None:
     point-in-time comparison value, never overwritten independently of the gate flag -- see
     `store.py::update_archive_representative`'s docstring) as "at the time", rather than implying
     `entry.pauc` itself is that historical value."""
+    real_far_note = _real_far_note_for(entry)
     if not entry.pauc_gated:
-        return None
+        # A real_far penalty is worth surfacing on its own, even for an entry that was never
+        # pAUC-gated -- it is a different and (for Phase 5.5's purposes) more important failure.
+        return real_far_note
     current_pauc_text = f"{entry.pauc:.0%}" if entry.pauc is not None else "an unknown value"
     champion_pauc_text = (
         f"{entry.pauc_gated_vs_champion_pauc:.0%}"
@@ -319,6 +329,27 @@ def _pauc_gate_note_for(entry: ArchiveEntry) -> str | None:
         f"was gated at insertion: its pAUC(q) was {current_pauc_text} vs champion "
         f"{champion_pauc_text} at the time, beyond the regression tolerance. If you build on it, "
         "fix the scoring/threshold change that caused this, don't carry it forward unchanged."
+        + (f" Also, {real_far_note}" if real_far_note else "")
+    )
+
+
+def _real_far_note_for(entry: ArchiveEntry) -> str | None:
+    """Phase 5.5-F: a one-line archive-digest note whenever this entry's fitness was actually
+    REDUCED by the held-out real-noise false-alarm penalty (`far_penalty < 1`).
+
+    Rendered through the existing `pauc_gate_note` channel rather than a new prompt parameter, so
+    llm/prompts.py needs no change. Deliberately states the penalized fitness alongside the
+    unpenalized recall, because seeing only the product is exactly what makes a reliability
+    failure look like a capability failure -- the ambiguity Phase 5.5 exists to remove."""
+    if entry.far_penalty is None or entry.far_penalty >= 1.0 or entry.far_real is None:
+        return None
+    recall_text = f"{entry.f_recall:.3f}" if entry.f_recall is not None else "an unknown value"
+    return (
+        f"its real-noise false-alarm rate on held-out DEV stars was {entry.far_real:.0%}, "
+        f"which scaled its fitness by {entry.far_penalty:.2f} (recall alone was {recall_text}, "
+        f"scored {entry.fitness:.3f}). It fires on real, transit-free light curves. Fix that "
+        "before chasing more recall -- a detector that flags inverted real noise has not found "
+        "anything."
     )
 
 
@@ -1310,6 +1341,59 @@ def _baseline_control_rows(
     return rows
 
 
+def _baseline_real_far_rows(
+    manifest: DatasetManifest,
+    cache_dir: Path,
+    detector: TransitDetector,
+    seed: int,
+    funnel_config: FunnelConfig,
+    star_cache: _PreparedStarCache,
+) -> list[dict]:
+    """Phase 5.5-F: the trusted comparators' real_far rows, produced under exactly the protocol
+    candidates get in `funnel.py`'s real_far sub-pass -- the SAME K DEV stars from
+    `funnel.real_far_stars(manifest, seed, ...)`, the SAME two `real_far_realization_seeds`, and
+    the SAME `real_far_realizations` transforms.
+
+    Trusted code runs in-process (no sandbox), matching `_baseline_control_rows`; a star that
+    fails preparation is skipped as an isolated infra failure. Kept serial deliberately: this is
+    at most K x 2 = 40 detections against `_baseline_control_rows`' 46 x 8 = 368, so the pool
+    plumbing that function needs would be all cost and no benefit here.
+
+    Unlike a candidate's real_far pass, a crash here is NOT scored as an alarm -- a trusted
+    comparator raising is an infrastructure bug to fix, not evidence about the detector's
+    real-noise behavior, and silently scoring it as a false alarm would corrupt the very baseline
+    every challenger is measured against. It propagates, same as `_control_rows_for_star`."""
+    real_far_seeds = real_far_realization_seeds(seed)
+    rows: list[dict] = []
+    for entry in real_far_stars(manifest, seed, funnel_config.real_far_n_stars):
+        try:
+            time_arr, flux_arr, flux_err, _params, _noise = star_cache.get_or_prepare(
+                entry, cache_dir, seed
+            )
+        except Exception:  # noqa: BLE001 -- infra failure, isolate like _baseline_control_rows
+            continue
+        for i, label in enumerate(("inverted", "inverted_scrambled")):
+            realization_seed = real_far_seeds[i]
+            flux = real_far_realizations(
+                time_arr, flux_arr, entry.tic_id, realization_seed, warn_identity=False
+            )[label]
+            result = detector.detect(time_arr, flux, flux_err)
+            top = result.candidates[0] if result.candidates else None
+            rows.append(
+                {
+                    "tic_id": entry.tic_id,
+                    "seed": realization_seed,
+                    "case": REAL_FAR_CASE.label,
+                    "injected_rp_rs": None,
+                    "true_period_days": None,
+                    "recovered_period_days": top.period_days if top else None,
+                    "status": None,
+                    "top_score": top.score if top else None,
+                }
+            )
+    return rows
+
+
 def stage3_rows_for_trusted_detector(
     detector: TransitDetector,
     manifest: DatasetManifest,
@@ -1375,8 +1459,20 @@ def stage3_rows_for_trusted_detector(
             split=split,
             pool=pool,
         )
+        # Phase 5.5-F: mirror the real_far rows for the trusted comparators too. Without this,
+        # the BLS baseline and the TLS-like reference would carry NO real_far rows, and
+        # `fitness()` would hand them an implicit far_penalty of 1.0 by sheer absence -- i.e.
+        # every LLM candidate would be scored against a real-noise bar the comparators are
+        # silently exempt from. That is not a level comparison, and since the baseline is what
+        # the promotion gate measures challengers against, the exemption would flow straight
+        # into every promotion decision.
+        real_far_rows = (
+            _baseline_real_far_rows(manifest, cache_dir, detector, seed, funnel_config, star_cache)
+            if funnel_config.real_far_enabled
+            else []
+        )
     val_df = pd.concat(val_dfs, ignore_index=True)
-    return val_df.to_dict(orient="records") + control_rows
+    return val_df.to_dict(orient="records") + control_rows + real_far_rows
 
 
 def ensure_baseline_rows(
@@ -1869,7 +1965,14 @@ def _run_evolution_locked(
     )
     scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
     universe = item_universe_from_rows([baseline_val_rows])
-    archive = Archive(store, scope_key, universe, selection, seed)
+    archive = Archive(
+        store,
+        scope_key,
+        universe,
+        selection,
+        seed,
+        require_real_far=funnel_config.real_far_enabled,
+    )
     baseline_scored = archive.seed_baseline(baseline_val_rows, run_id)
     _log(
         f"Archive: {len(archive.sampleable())} cluster(s); baseline F(q={selection.q})="
@@ -2271,6 +2374,11 @@ def _run_evolution_locked(
                 scored.threshold,
                 scored.signature,
                 pauc=candidate_pauc,
+                # Phase 5.5-F: persist the factors, not just the product -- see
+                # store.update_stage3_fitness's docstring.
+                f_recall=scored.f_recall,
+                far_real=scored.far_real,
+                far_penalty=scored.far_penalty,
             )
 
             is_challenger = scored.fitness > champion_fitness

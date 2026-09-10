@@ -42,6 +42,20 @@ _SCRAMBLE_BLOCK_DAYS: dict[str, float] = {
 # evaluation/controls.py::control_realization_seeds' 500_000 stride (the live per-generation
 # control-realization protocol) or with each other -- an accidental collision would silently
 # correlate this check's "independent" realizations with the search-time control distribution.
+#
+# THE SEED-STRIDE REGISTRY (single documented home for the disjointness invariant -- every new
+# per-realization seed scheme in this codebase must be registered HERE, not just next to its own
+# implementation, or the next author has no way to check for a collision):
+#   * stage3 injections    -- `seed + 1000 * i`, i in [0, stage3_injection_seeds)  (funnel.py)
+#   * control realizations -- stride   500_000   (evaluation/controls.py::control_realization_seeds)
+#   * this battery         -- stride   700_000   (below, x1..x4)
+#   * real_far realizations-- stride   900_000   (evaluation/controls.py::real_far_realization_seeds,
+#                             Phase 5.5-F: base + 900_000 for "inverted", base + 1_800_000 for
+#                             "inverted_scrambled" -- i.e. 900_000 x1 and x2)
+# The 900_000 stride is disjoint from 500_000 and 700_000 over the multipliers each scheme
+# actually uses (500_000 x{0..7}, 700_000 x{1..4}, 900_000 x{1,2}): 900_000 and 1_800_000 are not
+# reachable as 500_000*i (not multiples of 500_000) nor as 700_000*i (not multiples of 700_000),
+# and the 1000-strided injection offsets never reach six figures at this project's seed counts.
 _SCRAMBLE_SEED_STRIDE = 700_000
 
 BATTERY_LABELS: tuple[str, ...] = (
@@ -112,6 +126,46 @@ def dr25_style_realizations(
     realizations["inverted_scrambled"] = inverted_scrambled
 
     return realizations
+
+
+def real_far_realizations(
+    time: np.ndarray,
+    flux: np.ndarray,
+    tic_id: str,
+    seed: int,
+    warn_identity: bool = True,
+) -> dict[str, np.ndarray]:
+    """The two-realization real-noise false-alarm battery used by Phase 5.5-F's `real_far` stage3
+    sub-pass: `{"inverted": ..., "inverted_scrambled": ...}`.
+
+    This is deliberately a SEPARATE entry point from `dr25_style_realizations`, not a call into
+    it, for two reasons that only bite in the hot loop (this runs for every candidate x every
+    generation, unlike the once-per-milestone reliability check):
+
+    1. `dr25_style_realizations` computes all six battery variants, including the three `scr1/2/3`
+       block scrambles this axis never looks at -- roughly 3x the needed work per star.
+    2. It calls `_warn_if_silently_identity` unconditionally on every call, which would emit the
+       same warning for the same star on every candidate of every generation. Here that check is
+       caller-gated via `warn_identity` so the funnel can memoize it once per
+       `(tic_id, resolved_sector)` instead (see funnel.py's `_PreparedStarCache`).
+
+    The VALUES are identical to `dr25_style_realizations`'s corresponding entries for the same
+    `(time, flux, tic_id, seed)` -- same `invert_flux`, same single `scramble_control_flux` call
+    at scr1's `block_days` and the same `seed + _SCRAMBLE_SEED_STRIDE * 4` scramble seed.
+    `tests/test_reliability_transforms.py` asserts that bitwise, so the two implementations
+    cannot silently drift apart."""
+    flux = np.asarray(flux, dtype=float)
+    inverted = invert_flux(flux)
+    inverted_scrambled = scramble_control_flux(
+        time,
+        inverted,
+        seed + _SCRAMBLE_SEED_STRIDE * 4,
+        tic_id,
+        block_days=_SCRAMBLE_BLOCK_DAYS["scrambled_scr1"],
+    )
+    if warn_identity:
+        _warn_if_silently_identity("inverted_scrambled", tic_id, inverted, inverted_scrambled)
+    return {"inverted": inverted, "inverted_scrambled": inverted_scrambled}
 
 
 def _warn_if_silently_identity(

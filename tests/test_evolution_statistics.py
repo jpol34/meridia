@@ -1,6 +1,14 @@
 from __future__ import annotations
 
-from meridia.evolution.statistics import bootstrap_recall_ci
+import pytest
+
+from meridia.evolution.fitness import (
+    far_penalty,
+    matched_fpr_threshold,
+    real_far_rate,
+    recall_fitness,
+)
+from meridia.evolution.statistics import bootstrap_recall_ci, paired_bootstrap_delta
 
 
 def _rows(star_statuses: dict) -> list[dict]:
@@ -148,3 +156,151 @@ def test_process_and_thread_executors_give_identical_bootstrap_results(monkeypat
     assert len(thread_results) == 3
     assert all(r is not None for r in thread_results)
     assert thread_results == process_results  # dataclass equality: every field, exactly
+
+
+# --- Phase 5.5-F: real_far rows are FIXED, never resampled ------------------------------------
+#
+# `paired_bootstrap_delta` resamples STARS with replacement. real_far rows come from a different
+# split (DEV) over a different star list than the injected/control rows (VALIDATION), and are a
+# deliberately fixed quantity within a run. Pooling them into the resample would (a) silently
+# inflate `n_stars` from 46 to 66 and (b) inject spurious variance into the gate's CI. These
+# tests pin both halves of the intended behavior.
+
+_N_VALIDATION_STARS = 46
+_N_REAL_FAR_STARS = 20
+_Q = 0.1
+
+
+def _candidate_rows(recovered_fraction: float, n_real_far_alarms: int) -> list[dict]:
+    """One candidate's full stage3 row set.
+
+    Controls are all scored 1.0, so `matched_fpr_threshold` returns tau = 1.0 exactly and the
+    thresholding is fully determined -- these tests are about the PARTITIONING, so every other
+    moving part is pinned flat on purpose.
+    """
+    rows: list[dict] = []
+    n_recovered = round(recovered_fraction * _N_VALIDATION_STARS)
+    for i in range(_N_VALIDATION_STARS):
+        tic = f"V{i:03d}"
+        rows.append({"tic_id": tic, "seed": 0, "case": "control", "status": None, "top_score": 1.0})
+        for case in ("weak", "moderate"):
+            hit = i < n_recovered
+            rows.append(
+                {
+                    "tic_id": tic,
+                    "seed": 0,
+                    "case": case,
+                    "true_period_days": 5.0,
+                    "injected_rp_rs": 0.025,
+                    "status": "exact" if hit else "not_recovered",
+                    # 10.0 clears tau=1.0; 0.5 does not.
+                    "top_score": 10.0 if hit else 0.5,
+                }
+            )
+    # real_far: 20 DEV stars x 2 realizations = 40 rows. `n_real_far_alarms` of them score above
+    # tau (an alarm); the rest score below it.
+    n_rf_rows = 0
+    for i in range(_N_REAL_FAR_STARS):
+        for seed in (900_000, 1_800_000):
+            rows.append(
+                {
+                    "tic_id": f"D{i:03d}",  # DEV stars -- disjoint tic_ids from the V-series
+                    "seed": seed,
+                    "case": "real_far",
+                    "true_period_days": None,
+                    "injected_rp_rs": None,
+                    "status": None,
+                    "top_score": 10.0 if n_rf_rows < n_real_far_alarms else 0.5,
+                }
+            )
+            n_rf_rows += 1
+    return rows
+
+
+def test_paired_bootstrap_does_not_resample_real_far_stars():
+    """n_stars must stay 46 (the VALIDATION stars), NOT 66. If real_far's 20 DEV stars leaked
+    into the resampled pool, this is the number that would silently change -- and every CI and
+    p-value built on it would be quietly wrong rather than visibly broken."""
+    rows_a = _candidate_rows(0.5, n_real_far_alarms=8)  # far_real = 8/40 = 0.20
+    rows_b = _candidate_rows(0.25, n_real_far_alarms=8)
+
+    result = paired_bootstrap_delta(rows_a, rows_b, q=_Q, seed=7, n_resamples=200)
+    assert result is not None
+    assert result.n_stars == _N_VALIDATION_STARS
+    assert result.n_stars != _N_VALIDATION_STARS + _N_REAL_FAR_STARS
+
+
+def test_far_penalty_is_a_constant_scalar_across_every_resample():
+    """With both candidates carrying the SAME fixed far_penalty p, the entire bootstrap delta
+    distribution must be exactly `p x` the recall-only distribution, resample for resample.
+
+    That equality is only possible if the penalty never varies across resamples -- i.e. if the
+    real_far rows really are held fixed. Any leakage of real_far into the star resample would
+    make p wobble per-resample and break this identity. The same RNG seed and n_resamples are
+    used on both sides, so the drawn star sets are identical and the comparison is exact.
+    """
+    # far_real = 8/40 = 0.20 for BOTH candidates ->
+    # far_penalty = (0.50 - 0.20) / (0.50 - 0.10) = 0.75
+    expected_penalty = 0.75
+    rows_a = _candidate_rows(0.5, n_real_far_alarms=8)
+    rows_b = _candidate_rows(0.25, n_real_far_alarms=8)
+    assert real_far_rate(rows_a, _Q) == pytest.approx(0.20)
+    assert far_penalty(0.20, _Q) == pytest.approx(expected_penalty)
+
+    with_rf = paired_bootstrap_delta(rows_a, rows_b, q=_Q, seed=11, n_resamples=300)
+    # The recall-only comparison: identical rows with the real_far block stripped out.
+    recall_only = paired_bootstrap_delta(
+        [r for r in rows_a if r["case"] != "real_far"],
+        [r for r in rows_b if r["case"] != "real_far"],
+        q=_Q,
+        seed=11,
+        n_resamples=300,
+    )
+    assert with_rf is not None and recall_only is not None
+
+    assert with_rf.n_stars == recall_only.n_stars == _N_VALIDATION_STARS
+    assert with_rf.delta_observed == pytest.approx(recall_only.delta_observed * expected_penalty)
+    # The whole distribution scales, not just the point estimate -- both CI bounds move by
+    # exactly the same factor.
+    assert with_rf.ci_lower == pytest.approx(recall_only.ci_lower * expected_penalty)
+    assert with_rf.ci_upper == pytest.approx(recall_only.ci_upper * expected_penalty)
+    # A pure positive rescale cannot change any delta's SIGN, so the tail counts -- and hence the
+    # p-value -- must be identical too.
+    assert with_rf.p_value == pytest.approx(recall_only.p_value)
+
+
+def test_unequal_far_penalties_scale_each_candidate_separately():
+    """The general case: delta = f_recall_a * p_a - f_recall_b * p_b, with p_a != p_b both fixed.
+    Here candidate B is the better recall detector but fires on real noise far more often, and
+    the penalty is what reverses the observed sign -- exactly the pressure 5.5-F exists to add."""
+    rows_a = _candidate_rows(0.5, n_real_far_alarms=0)  # far_real 0.00 -> penalty 1.00
+    rows_b = _candidate_rows(1.0, n_real_far_alarms=16)  # far_real 0.40 -> penalty 0.25
+    assert far_penalty(real_far_rate(rows_a, _Q), _Q) == pytest.approx(1.0)
+    assert far_penalty(real_far_rate(rows_b, _Q), _Q) == pytest.approx(0.25)
+
+    f_a = recall_fitness(rows_a, _Q)
+    f_b = recall_fitness(rows_b, _Q)
+    result = paired_bootstrap_delta(rows_a, rows_b, q=_Q, seed=3, n_resamples=200)
+    assert result is not None
+    assert result.delta_observed == pytest.approx(f_a * 1.0 - f_b * 0.25)
+    # Un-penalized, B wins outright; penalized, A does. The gate now sees the reversal.
+    assert f_a - f_b < 0 < result.delta_observed
+
+
+def test_real_far_rows_never_reach_the_matched_fpr_threshold():
+    """tau is derived from CONTROL rows only. A real_far row scoring enormously high must not
+    drag tau upward -- if it did, a candidate could dodge its own penalty by inflating exactly
+    the scores this axis is measuring."""
+    rows = _candidate_rows(0.5, n_real_far_alarms=0)
+    tau_before = matched_fpr_threshold(rows, _Q)
+    inflated = rows + [
+        {
+            "tic_id": "D000",
+            "seed": 900_000,
+            "case": "real_far",
+            "status": None,
+            "top_score": 1e9,
+            "true_period_days": None,
+        }
+    ]
+    assert matched_fpr_threshold(inflated, _Q) == tau_before
