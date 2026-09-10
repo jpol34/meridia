@@ -22,18 +22,48 @@ never a caller's own locals and never `Archive(...).best()` (Phase 5.5-A3, docs/
 `Archive.best()` is plain fitness-argmax over sampleable archive rows and ignores
 `promotion_attempts` entirely, which let a candidate the promotion gate had explicitly rejected
 be treated as "the champion" by this report). `evaluation/holdout.py::select_entrant` is the one
-deliberate exception -- see that resolution helper's own docstring for why."""
+deliberate exception -- see that resolution helper's own docstring for why.
+
+6.0.4 FINDING (docs/ROADMAP.md Phase 6.0 closeout -- read before trusting the band verdict below):
+this banding machinery currently has ZERO usable data to fire against. `datasets/real_planets.json`
+holds 100 stars, of which exactly two (TIC 320411045, TIC 332558858) have `n_observed_events <= 2`
+-- both at N=2, with no true N=1 monotransits anywhere in the set -- and BOTH sit in the `sealed`
+block. The default `meridia real-planet-recall` invocation scores `open_stars()` only, whose
+minimum `n_observed_events` is 3, so the few-event stratum gets `n_stars=0 -> recall=None ->
+StratumBandStatus.UNDEFINED` every time. `_format_stratum`/`format_real_planet_recall_report`
+print that explicitly rather than letting an empty stratum read as a quiet pass. Deliberately NOT
+fixed by adding N<=2 stars to the dataset: flagging the emptiness is the honest deliverable;
+fabricating or hastily sourcing entries to make a band light up green is not."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from enum import Enum
 from pathlib import Path
 
 import numpy as np
 
 from meridia.data.real_planet_set import RealPlanetSet, RealPlanetStar
+
+# 6.0.4 (docs/ROADMAP.md): the completeness-regime constants, the band enum, the Wilson helper and
+# `stratum_label_for` now live in `evaluation/completeness_regimes.py` -- a module whose only
+# import is `enum`, so a Streamlit caption or any other light consumer can read them without
+# dragging in Archive/EvolutionStore/sandbox/batman through THIS module (measured ~2.8s, ~860
+# modules). They are re-exported here unchanged so every pre-6.0.4 import site and test keeps
+# working verbatim; this module is still their documented home for reading purposes.
+from meridia.evaluation.completeness_regimes import (  # noqa: F401 -- re-export for back-compat
+    _WILSON_Z_95,
+    FEW_EVENT_CEILING_HIGH,
+    FEW_EVENT_CEILING_LOW,
+    FEW_EVENT_LABEL,
+    FEW_EVENT_MAX_N,
+    MANY_EVENT_LABEL,
+    MANY_EVENT_REFERENCE_COMPLETENESS,
+    StratumBandStatus,
+    regime_caveat_text,
+    stratum_label_for,
+    wilson_interval,
+)
 from meridia.evaluation.real_planet_divergence import (
     DivergenceResult,
     run_real_planet_divergence,
@@ -44,60 +74,9 @@ from meridia.evolution.store import EvolutionStore, resolve_verified_champion
 from meridia.sandbox.runner import run_candidate_in_sandbox
 from meridia.sandbox.validate import validate_candidate_source
 
-# Phase 1.5 (docs/ROADMAP.md): "the literature's own completeness ceiling for 1-2 observed
-# transits at typical planet sizes is ~50-60%." 5.2-A cites this band directly -- do not change
-# without re-reading that section.
-FEW_EVENT_CEILING_LOW = 0.50
-FEW_EVENT_CEILING_HIGH = 0.60
-# Stars with n_observed_events in [1, FEW_EVENT_MAX_N] fall in the banded stratum; everything
-# above is the unbanded "3+ events" stratum.
-FEW_EVENT_MAX_N = 2
-
-FEW_EVENT_LABEL = "1-2 events"
-MANY_EVENT_LABEL = "3+ events"
-
-# z-score for a two-sided 95% Wilson interval (== scipy.stats.norm.ppf(0.975)); hardcoded rather
-# than importing scipy.stats for one constant.
-_WILSON_Z_95 = 1.959963984540054
-
 LightCurveProvider = Callable[
     ["RealPlanetStar"], tuple[np.ndarray, np.ndarray, "np.ndarray | None"]
 ]
-
-
-class StratumBandStatus(str, Enum):
-    """5.2-A's explicit status enum -- matching `evolution/champion_reeval.py::
-    classify_reeval_gap`'s house style ("explicit status enum instead of silent NULL") -- for the
-    few-event stratum's completeness-ceiling band."""
-
-    PASS = "pass"
-    BELOW_BAND = "below_band"  # a real gap against the literature's own ceiling
-    ABOVE_BAND = "above_band_check_overfitting"  # exceeding the ceiling is suspicious, not a win
-    NOT_BANDED = "not_banded"  # the 3+-event stratum: no band applies, per 5.2-A
-    UNDEFINED = "undefined"  # no stars in this stratum -- recall is undefined
-
-
-def wilson_interval(successes: int, n: int, z: float = _WILSON_Z_95) -> tuple[float, float] | None:
-    """5.2-B: closed-form Wilson score interval for a binomial proportion `successes / n`.
-
-    Chosen over a bootstrap or a leave-one-out/jackknife CI: the second adversarial plan review
-    rejected jackknife as not producing a usable CI, and the star-level sampling unit here is a
-    simple Bernoulli trial per star (recovered / not) with no correlated-rows structure the way
-    `evolution/statistics.py::bootstrap_recall_ci` has to account for (that one resamples
-    (tic_id, seed, case) rows and exists specifically to handle within-star correlation across
-    seeds/cases) -- so a closed-form interval is both simpler and exact here, with no resampling
-    loop needed. Wilson (not the normal/Wald approximation) specifically because it stays
-    well-behaved at small n and at proportions near 0 or 1, both of which are realistic at this
-    stratum's typical size (a handful to a few dozen stars).
-
-    Returns None for n <= 0 (recall itself is undefined with no stars)."""
-    if n <= 0:
-        return None
-    phat = successes / n
-    denom = 1.0 + z**2 / n
-    center = (phat + z**2 / (2 * n)) / denom
-    margin = (z / denom) * ((phat * (1 - phat) / n + z**2 / (4 * n**2)) ** 0.5)
-    return max(0.0, center - margin), min(1.0, center + margin)
 
 
 @dataclass
@@ -137,10 +116,6 @@ class RealPlanetRecallReport:
     many_event_stratum: StratumReport
     stars: list[StarRecallRow]
     errors: list[str] = field(default_factory=list)
-
-
-def stratum_label_for(n_observed_events: int) -> str:
-    return FEW_EVENT_LABEL if n_observed_events <= FEW_EVENT_MAX_N else MANY_EVENT_LABEL
 
 
 def _band_status(label: str, recall: float | None) -> StratumBandStatus:
@@ -316,6 +291,20 @@ def run_real_planet_recall(
 
 def _format_stratum(stratum: StratumReport) -> str:
     if stratum.recall is None:
+        if stratum.label == FEW_EVENT_LABEL:
+            # 6.0.4: an empty few-event stratum must never read as a quiet pass. Say what it is --
+            # but say it about THIS run only. `--real-planet-set` can point at any set, so this
+            # message must not assert facts about the shipped datasets/real_planets.json that were
+            # never read here (the shipped-set specifics live in README/ROADMAP instead).
+            return (
+                f"  {stratum.label}: NO STARS SCORED -- band status "
+                f"{StratumBandStatus.UNDEFINED.value.upper()}, NOT a pass. The "
+                f"~{FEW_EVENT_CEILING_LOW:.0%}-{FEW_EVENT_CEILING_HIGH:.0%} few-transit "
+                "completeness ceiling is UNMEASURED by this run: none of the stars scored here "
+                f"had n_observed_events <= {FEW_EVENT_MAX_N}, so there was nothing to calibrate "
+                "against. If this is the shipped real-planet set, that is the expected outcome -- "
+                "see README's Limitations and docs/ROADMAP.md 6.0.4 for why."
+            )
         return f"  {stratum.label}: no stars scored"
     ci = (
         f"[{stratum.ci_lower:.3f}, {stratum.ci_upper:.3f}] 95% Wilson CI"

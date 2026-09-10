@@ -666,6 +666,346 @@ def compute_gap_recall_impact(
     )
 
 
+# --------------------------------------------------------------------------------------------
+# 6.0.4 (docs/ROADMAP.md Phase 6.0): benchmark N-mix calibration report.
+#
+# The "calibrate" half of 6.0.4, as opposed to the caption/README "report the regime" half. The
+# question it answers, with real numbers rather than prose: what fraction of this benchmark's
+# injected case-rows actually sit in the few-transit (N <= FEW_EVENT_MAX_N) regime where the
+# achievable completeness ceiling is ~50-60%, versus the many-transit regime -- and does recovery
+# rate differ between the two buckets?
+#
+# It reuses `_row_key` and the exact (tic_id, sector, seed, case) join this module's gap-overlap
+# analysis already uses, `matched_fpr_threshold`/`_row_recovered` for the recovery outcome, and
+# `completeness_regimes.wilson_interval`/`stratum_label_for` for the bucketing and CI. It does NOT
+# touch the gap-overlap computation above.
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class NBucketStats:
+    """One N bucket (few-transit or many-transit) within one scope (overall, or one case tier)."""
+
+    label: str  # FEW_EVENT_LABEL or MANY_EVENT_LABEL
+    n_rows: int
+    fraction_of_bucketed_rows: float | None  # of rows that HAVE an N value and N >= 1
+    n_unique_stars: int
+    n_recovered: int | None  # None when tau is undefined (no recovery outcome computable)
+    recovery_rate: float | None
+    # Row-level Wilson CI. ANTI-CONSERVATIVE by construction -- rows from one star are correlated
+    # (up to 8 seeds x 3 case tiers per star), so this is a scale-of-noise indicator, not a claim.
+    # Printed with that caveat attached everywhere; see `wilson_interval`'s own docstring.
+    ci_lower: float | None
+    ci_upper: float | None
+
+
+@dataclass
+class NMixScope:
+    """The N mix for one scope: `case` is None for the all-injected-tiers overall scope."""
+
+    case: str | None
+    n_rows_total: int  # injected rows in this scope, before any N filtering
+    n_rows_no_n_data: int  # no matching entry in the N lookup at all
+    n_rows_zero_transits: int  # N == 0: the injected transit was never observable
+    few: NBucketStats
+    many: NBucketStats
+
+
+@dataclass
+class NMixView:
+    """One whole N mix computed on ONE counting basis -- see `NOMINAL_BASIS`/`GAP_CORRECTED_BASIS`
+    and `compute_benchmark_n_mix`'s docstring for why two are reported rather than one."""
+
+    basis: str
+    overall: NMixScope
+    per_case: list[NMixScope] = field(default_factory=list)
+
+
+# The two counting bases the report brackets the true few-transit share between.
+#
+# NOMINAL: `TransitGapOverlapResult.n_transits_observed` as computed -- every transit epoch
+# enumerated inside the cleaned observation window, INCLUDING epochs whose window overlaps a
+# quality-mask gap (`compute_transit_gap_overlap` counts those separately in
+# `n_transits_overlapping_gap` but does not subtract them). This is an UPPER bound on the usable
+# transit count, and therefore a LOWER bound on the few-transit share.
+#
+# GAP-CORRECTED: `n_transits_observed - n_transits_overlapping_gap`. A gap-overlapping epoch is
+# not necessarily fully unusable (the overlap test is "this epoch's +/- 2-duration window touches
+# a gap"), so removing all of them is pessimistic: a LOWER bound on the usable transit count, and
+# therefore an UPPER bound on the few-transit share.
+#
+# Reporting only NOMINAL would materially understate the few-transit share on real data -- this
+# module's own docstring cites PR #110's finding that 76-79% of stars have >=50% of their observed
+# transits gap-affected -- and that share is the single headline number this report exists to
+# produce. Reporting only GAP-CORRECTED would overstate it. Neither is "the" answer, so both are
+# computed and printed, and the text says the truth lies between them.
+NOMINAL_BASIS = "nominal"
+GAP_CORRECTED_BASIS = "gap-corrected"
+
+
+@dataclass
+class BenchmarkNMixReport:
+    detector_name: str
+    seed: int
+    q: float
+    tau: float | None
+    nominal: NMixView
+    gap_corrected: NMixView
+
+
+def _n_transits_on_basis(result: TransitGapOverlapResult, basis: str) -> int | None:
+    if result.n_transits_observed is None:
+        return None
+    if basis == NOMINAL_BASIS:
+        return result.n_transits_observed
+    overlapping = result.n_transits_overlapping_gap or 0
+    return max(0, result.n_transits_observed - overlapping)
+
+
+def _build_n_bucket(
+    label: str,
+    bucket_rows: list[dict],
+    n_bucketed_total: int,
+    tau: float | None,
+) -> NBucketStats:
+    from meridia.evaluation.completeness_regimes import wilson_interval
+
+    n_rows = len(bucket_rows)
+    fraction = (n_rows / n_bucketed_total) if n_bucketed_total else None
+    if tau is None or n_rows == 0:
+        n_recovered = None
+        recovery_rate = None
+        ci = None
+    else:
+        n_recovered = sum(1 for row in bucket_rows if _row_recovered_safe(row, tau))
+        recovery_rate = n_recovered / n_rows
+        ci = wilson_interval(n_recovered, n_rows)
+    return NBucketStats(
+        label=label,
+        n_rows=n_rows,
+        fraction_of_bucketed_rows=fraction,
+        n_unique_stars=_unique_stars(bucket_rows),
+        n_recovered=n_recovered,
+        recovery_rate=recovery_rate,
+        ci_lower=None if ci is None else ci[0],
+        ci_upper=None if ci is None else ci[1],
+    )
+
+
+def _build_n_mix_scope(
+    case: str | None,
+    scope_rows: list[dict],
+    gap_lookup: dict[tuple, TransitGapOverlapResult],
+    basis: str,
+    tau: float | None,
+) -> NMixScope:
+    from meridia.evaluation.completeness_regimes import (
+        FEW_EVENT_LABEL,
+        MANY_EVENT_LABEL,
+        stratum_label_for,
+    )
+
+    few_rows: list[dict] = []
+    many_rows: list[dict] = []
+    n_no_n_data = 0
+    n_zero_transits = 0
+
+    for row in scope_rows:
+        key = _row_key(row, sector_field="sector", case_field="case")
+        # `key not in lookup` and a lookup entry with a None count are the same thing for this
+        # report's purposes (no usable N), and both are counted together deliberately and NOT
+        # folded into either bucket -- an unmeasured row must never be silently counted as
+        # many-transit.
+        result = gap_lookup.get(key)
+        n_transits = None if result is None else _n_transits_on_basis(result, basis)
+        if n_transits is None:
+            n_no_n_data += 1
+            continue
+        if n_transits <= 0:
+            # N == 0: no usable transit on this basis -- either no epoch fell inside the
+            # observation window at all (nominal), or every epoch that did was gap-affected
+            # (gap-corrected). Either way there is no transit to detect, so this is NOT a
+            # few-transit data point and is reported on its own line rather than inflating the
+            # few-transit bucket's denominator.
+            n_zero_transits += 1
+            continue
+        if stratum_label_for(n_transits) == FEW_EVENT_LABEL:
+            few_rows.append(row)
+        else:
+            many_rows.append(row)
+
+    n_bucketed = len(few_rows) + len(many_rows)
+    return NMixScope(
+        case=case,
+        n_rows_total=len(scope_rows),
+        n_rows_no_n_data=n_no_n_data,
+        n_rows_zero_transits=n_zero_transits,
+        few=_build_n_bucket(FEW_EVENT_LABEL, few_rows, n_bucketed, tau),
+        many=_build_n_bucket(MANY_EVENT_LABEL, many_rows, n_bucketed, tau),
+    )
+
+
+def compute_benchmark_n_mix(
+    rows: list[dict],
+    gap_lookup: dict[tuple, TransitGapOverlapResult],
+    q: float,
+    detector_name: str,
+    seed: int,
+) -> BenchmarkNMixReport:
+    """Pure function -- no I/O. 6.0.4's real calibration deliverable.
+
+    `rows`: the same `baseline_cache`/`reference_cache` `val_raw_rows` `compute_gap_recall_impact`
+    consumes. `gap_lookup`: the SAME `(tic_id, sector, seed, case) -> TransitGapOverlapResult` map
+    `compute_gap_recall_impact` takes, pre-built by `build_gap_lookup_for_rows` -- each row's
+    transit geometry computed FRESH from that row's own real `seed` and real `injected_rp_rs`, so
+    coverage is 100% by construction.
+
+    DELIBERATELY NOT sourced from persisted `quality_gap_checks` rows. Two independent reasons,
+    either one fatal: (1) since PR #114, `data/quality_gaps.py::_persist_star_check` writes every
+    row with `seed=None`, `case_label=None` and `n_transits_observed=None` -- transit-overlap is
+    not computed there at all any more -- so such a lookup would key on `(tic_id, sector, None,
+    None)`, match nothing, and carry no N even if it did; (2) even the pre-#114 rows that do carry
+    an N were computed for ONE hardcoded injection seed while real scoring uses 8 per-item seeds,
+    which is exactly the ~1-in-8 coverage bug that redesign existed to fix. An earlier draft of
+    this report offered a `--source quality-gap-checks` path with a "~1-in-8 coverage" warning;
+    that warning was itself out of date (the real figure is 0%) and the path was removed rather
+    than documented, since a silently-empty report is precisely the failure mode 6.0.4 exists to
+    prevent elsewhere.
+
+    Only INJECTED rows in `DISPLAY_CASES` participate: control/`real_far` rows carry no injected
+    transit, so "how many transits were observed" is not a meaningful question for them and
+    including them would make the N mix a statement about the control fraction instead. `tau` is
+    computed ONCE over the FULL, unfiltered `rows` via `matched_fpr_threshold` -- the same
+    "one shared threshold, never refit per subgroup" rule `compute_gap_recall_impact` follows, so
+    a difference between the two buckets' recovery rates cannot be an artifact of a moving
+    threshold.
+
+    TWO COUNTING BASES, both returned. `n_transits_observed` counts every enumerated transit epoch
+    inside the observation window, INCLUDING epochs whose window overlaps a quality-mask gap. On
+    real data that materially understates the few-transit share (PR #110: 76-79% of stars have
+    >=50% of their observed transits gap-affected), and the few-transit share is the headline
+    number here. So the report carries both `nominal` and `gap_corrected` views -- see
+    `NOMINAL_BASIS`/`GAP_CORRECTED_BASIS` for why each is a bound rather than an answer, and why
+    the true share is bracketed between them rather than asserted.
+
+    Both buckets' CIs are ROW-level Wilson intervals and are anti-conservative (rows within a star
+    are correlated); every printed CI says so. A star-resampled bootstrap of the few-vs-many
+    difference is deliberately NOT computed here: unlike `bootstrap_recovery_rate_difference`'s
+    affected/unaffected split, this report's job is the POPULATION MIX (what fraction of the
+    benchmark is even in the few-transit regime), and the per-bucket rate is context for that mix,
+    not a significance claim."""
+    tau = matched_fpr_threshold(rows, q)
+
+    injected_rows = [
+        row
+        for row in rows
+        if row.get("injected_rp_rs") is not None and row.get("case") in DISPLAY_CASES
+    ]
+
+    def _view(basis: str) -> NMixView:
+        return NMixView(
+            basis=basis,
+            overall=_build_n_mix_scope(None, injected_rows, gap_lookup, basis, tau),
+            per_case=[
+                _build_n_mix_scope(
+                    case,
+                    [r for r in injected_rows if r.get("case") == case],
+                    gap_lookup,
+                    basis,
+                    tau,
+                )
+                for case in DISPLAY_CASES
+            ],
+        )
+
+    return BenchmarkNMixReport(
+        detector_name=detector_name,
+        seed=seed,
+        q=q,
+        tau=tau,
+        nominal=_view(NOMINAL_BASIS),
+        gap_corrected=_view(GAP_CORRECTED_BASIS),
+    )
+
+
+def format_benchmark_n_mix_report(report: BenchmarkNMixReport) -> str:
+    """Operator-facing text form (same quarantine rules as everything else in this module: never
+    formatted into a prompt-facing string)."""
+    from meridia.evaluation.completeness_regimes import (
+        BENCHMARK_REGIME_CAVEAT,
+        FEW_EVENT_CEILING_HIGH,
+        FEW_EVENT_CEILING_LOW,
+        FEW_EVENT_MAX_N,
+    )
+
+    def _bucket_line(bucket: NBucketStats) -> str:
+        frac = (
+            "n/a"
+            if bucket.fraction_of_bucketed_rows is None
+            else f"{bucket.fraction_of_bucketed_rows:.1%}"
+        )
+        rate = "n/a" if bucket.recovery_rate is None else f"{bucket.recovery_rate:.3f}"
+        ci = "n/a" if bucket.ci_lower is None else f"[{bucket.ci_lower:.3f},{bucket.ci_upper:.3f}]"
+        recovered = "n/a" if bucket.n_recovered is None else str(bucket.n_recovered)
+        return (
+            f"    {bucket.label:<12} rows={bucket.n_rows:<6} share={frac:>7}  "
+            f"stars={bucket.n_unique_stars:<4} recovered={recovered:<6} "
+            f"recovery_rate={rate:>6} wilson95={ci}"
+        )
+
+    def _scope_block(scope: NMixScope) -> list[str]:
+        name = "OVERALL (all injected tiers)" if scope.case is None else f"case={scope.case}"
+        return [
+            f"  {name}: {scope.n_rows_total} injected rows "
+            f"({scope.n_rows_no_n_data} with no N data, "
+            f"{scope.n_rows_zero_transits} with N=0 / no usable transit on this basis)",
+            _bucket_line(scope.few),
+            _bucket_line(scope.many),
+        ]
+
+    def _view_block(view: NMixView) -> list[str]:
+        if view.basis == NOMINAL_BASIS:
+            header = (
+                f"BASIS: {NOMINAL_BASIS} -- every transit epoch inside the observation window, "
+                "INCLUDING epochs whose window overlaps a quality-mask gap. Upper bound on usable "
+                "transits, so a LOWER bound on the few-transit share."
+            )
+        else:
+            header = (
+                f"BASIS: {GAP_CORRECTED_BASIS} -- gap-overlapping epochs subtracted. A "
+                "gap-overlapping epoch is not necessarily fully unusable, so this is a lower bound "
+                "on usable transits and an UPPER bound on the few-transit share."
+            )
+        return ["", header, *_scope_block(view.overall)] + [
+            line for scope in view.per_case for line in _scope_block(scope)
+        ]
+
+    def _share(view: NMixView) -> str:
+        frac = view.overall.few.fraction_of_bucketed_rows
+        return "n/a" if frac is None else f"{frac:.1%}"
+
+    lines = [
+        f"Benchmark N-mix calibration (roadmap 6.0.4): detector={report.detector_name} "
+        f"seed={report.seed} q={report.q} "
+        f"tau={'n/a' if report.tau is None else f'{report.tau:.6g}'}",
+        f"  Buckets use the same N<={FEW_EVENT_MAX_N} threshold as the real-planet-recall band "
+        f"(~{FEW_EVENT_CEILING_LOW:.0%}-{FEW_EVENT_CEILING_HIGH:.0%} achievable completeness "
+        f"ceiling at N<={FEW_EVENT_MAX_N}).",
+        "  'share' is of rows that HAVE an N value and N>=1; wilson95 is a ROW-level interval and "
+        "is ANTI-CONSERVATIVE (rows within a star are correlated) -- read it as scale-of-noise, "
+        "not as a significance claim.",
+        f"  HEADLINE -- share of injected rows in the few-transit (N<={FEW_EVENT_MAX_N}) regime is "
+        f"BRACKETED between {_share(report.nominal)} ({NOMINAL_BASIS} basis) and "
+        f"{_share(report.gap_corrected)} ({GAP_CORRECTED_BASIS} basis). Neither endpoint is 'the' "
+        "answer; the true share lies between them. See each basis block below.",
+    ]
+    lines.extend(_view_block(report.nominal))
+    lines.extend(_view_block(report.gap_corrected))
+    lines.append("")
+    lines.append(BENCHMARK_REGIME_CAVEAT)
+    return "\n".join(lines)
+
+
 def _row_recovered_safe(row: dict, tau: float) -> bool:
     """Thin wrapper around `fitness.py::_row_recovered` -- imported lazily inside
     `compute_gap_recall_impact`/`_downweighted_recall` (not at module top-level) purely to keep
