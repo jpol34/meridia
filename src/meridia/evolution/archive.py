@@ -156,11 +156,39 @@ class SelectionConfig(BaseModel):
     # budget tracking does not account for. Deliberately does NOT participate in `scope_key_for`
     # (evolution/loop.py) -- it changes nothing about the item universe candidates are scored/
     # clustered over, only whether a wholly separate, never-prompt-facing report gets written
-    # after the fact (see `reliability_checks`'s own store-table isolation warning). It IS
-    # naturally covered by `_hash_selection_config`'s whole-model-dump hash (loop.py) for the
-    # `--resume` mismatch guard, same as every other field in this class -- no special-casing
-    # needed, same as `champion_reeval_enabled`.
+    # after the fact (see `reliability_checks`'s own store-table isolation warning). Covered by
+    # `_hash_selection_config`'s whole-model-dump hash (loop.py) for the `--resume` mismatch guard
+    # -- CORRECTED 2026-09-09 (Phase 5.5-B): that hash is computed and stored at `insert_run` time
+    # but was NOT actually compared against on `--resume` until Phase 5.5-B fixed it (see
+    # `store.py::get_run_config`'s docstring and `run_evolution`'s resume block, loop.py) -- this
+    # comment previously (and incorrectly) claimed the guard already existed.
     reliability_check_enabled: bool = False
+
+    # Phase 5.5-B (docs/ROADMAP.md): a pre-promotion real-data sanity gate
+    # (evaluation/promotion_gate.py), run on the Holm-accepted challenger between the racing
+    # near-tie veto and promotion finalization (loop.py) -- catches a degenerate promotion BEFORE
+    # it becomes the champion, closing the gap `reliability_check_enabled` above only ever
+    # reported well after the fact (the 5.5-A3 finding: a promotion-gate-rejected candidate could
+    # still be resolved as "the champion" elsewhere for a time). Reuses
+    # `reliability_check.py`'s already-hang-guarded VALIDATION-split machinery on a cheap
+    # `Budgets.promotion_reliability_gate_n_stars`-star subsample with the BLS-baseline pass
+    # skipped (the gate criterion never reads it), gating only on `inverted_far`/
+    # `inverted_scrambled_far` vs. the already-calibrated `FunnelConfig.real_far_cap` (5.5-F) --
+    # `scr_variant_far` stays a sanity-only axis, never a gate criterion. FAILS OPEN on an
+    # infra/inconclusive result (MAST outage, timeout, too few stars) -- a network blip must not
+    # be able to permanently stall every future promotion for the rest of a run; 5.5-F's DEV-side
+    # `far_cap` penalty remains the backstop against a genuinely bad candidate regardless. See
+    # `evaluation/promotion_gate.py::check_promotion_candidate`'s docstring for the full pass/
+    # fail/infra classification.
+    #
+    # Defaults to False, same off-by-default convention as `reliability_check_enabled` before its
+    # own live-verification flip (Phase 5.0-A, PR #97): this is NEW machinery sitting in the
+    # promotion HOT PATH (every promotion event, not once per run) and must be proven end-to-end
+    # against live MAST data by a manual, human-triggered run before being trusted as an
+    # always-on gate -- this project's standing rule that a real-data check against live MAST is
+    # manually triggered, not run by an agent unprompted. Do not flip this true without such a
+    # run (see docs/ROADMAP.md's Phase 5.5-B entry for its rollout checklist).
+    promotion_reliability_gate_enabled: bool = False
 
 
 def load_selection_config(path: Path) -> SelectionConfig:

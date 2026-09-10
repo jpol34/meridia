@@ -555,6 +555,64 @@ preventing recurrence).
   evaluations, so the existing ~636s/46-star reliability-check cost is plausibly affordable per
   promotion event even unchanged; a cheaper subset (e.g. the open real-planet-set split, or a
   smaller VALIDATION sample) is the fallback if it isn't.
+
+  **Built (this PR, code complete; live-verification rollout still pending — see below).**
+  Went with the cheaper-subset fallback, not the unchanged full battery: an adversarial plan review
+  found that reusing `reliability_check.py`'s full 6-variant/paired-BLS-baseline battery unchanged
+  would have mostly re-checked what Phase 5.5-F's DEV-side `far_real`/`far_cap` fitness penalty
+  already enforces, while also paying a cost close to the full ~636s per promotion (the baseline
+  pass runs unconditionally regardless of variant selection). The genuine, novel signal is the
+  *same* `inverted`/`inverted_scrambled` real-FAR check Phase 5.5-F already uses, run on the
+  **VALIDATION split instead of DEV** — a real-data population the candidate's fitness was never
+  scored against — for a `Budgets.promotion_reliability_gate_n_stars`-star subsample (default 15)
+  of the winning challenger only, with the BLS-baseline pass skipped entirely
+  (`reliability_check.py`'s new `champion_override`/`include_baseline`/`max_stars` params).
+
+  New module `evaluation/promotion_gate.py::check_promotion_candidate` classifies the result into
+  exactly two buckets and **fails open on infra, closed only on a real over-cap detection
+  result**: a MAST outage, a timeout, too-few-stars, a validation hiccup that silently degraded to
+  baseline-only reporting, or a reported-champion identity mismatch never vetoes a promotion (Phase
+  5.5-F's fitness penalty remains the backstop) — only a real, scoreable `inverted_far`/
+  `inverted_scrambled_far` result above `FunnelConfig.real_far_cap` (0.50, the same already-
+  calibrated constant 5.5-F uses) does. Wired into `evolution/loop.py`'s promotion block between
+  the racing-near-tie veto and finalization — can only veto whatever survived Holm + racing, never
+  promote something they rejected.
+
+  Moving `insert_promotion_attempt` to run once, after both veto stages resolve `winner` (rather
+  than during the earlier per-challenger loop), fixed a **pre-existing, independent bug** for free:
+  a candidate later vetoed by `racing_near_tie_enabled` previously kept a stale `promoted=1` row
+  with no correction path — confirmed by a new regression test
+  (`test_promotion_gate_fixes_promoted_column_for_racing_veto_too`). Also closed, in the same PR
+  (found during design review): `SelectionConfig`'s `selection_config_hash` was computed and
+  stored on `runs.selection_config_hash` at `insert_run` time but never actually compared on
+  `--resume` — `reliability_check_enabled`'s own docstring incorrectly claimed it was. Since the
+  new `promotion_reliability_gate_enabled` field is specifically promotion-blocking, silently
+  flipping it mid-run via `--resume` would have been a real safety gap, not just a stale claim —
+  `get_run_config`/`run_evolution`'s resume path now compare it, same "NULL = unknown, allow" rule
+  as the other two hashed configs.
+
+  New `promotion_attempts` columns (`gate_ran`, `gate_passed`, `gate_inverted_far`,
+  `gate_inverted_scrambled_far`, `gate_wall_clock_seconds`, `gate_infra_error`), populated only on
+  the row belonging to whichever candidate the gate actually evaluated; surfaced in `analyze-run`
+  as two severity-distinct flags (`PROMOTION GATE FAILED` for a real veto vs. a lower-severity
+  inconclusive note for an infra skip) rather than conflated into one line.
+
+  **Deliberately deferred, not built**: wiring `real_planet_recall.py` into this gate — it has no
+  wall-clock budget and its per-star `except` records a MAST failure as `real_status=
+  "not_recovered"`, indistinguishable from a genuinely bad detector, which would make it an
+  actively misleading blocking signal today. Needs its own `_PreparedStarCache`-equivalent
+  hardening first.
+
+  **`promotion_reliability_gate_enabled` defaults to `false`** (`configs/selection.yaml`), same
+  off-by-default convention `reliability_check_enabled` followed before its own live-verification
+  flip (Phase 5.0-A) — this is new machinery in the promotion HOT PATH (every promotion event, not
+  once per run) and must be proven end-to-end against live MAST data (a forced-failure smoke test,
+  then a real-threshold pass, per this project's standing rule that a real-data check against live
+  MAST is manually triggered, not run by an agent unprompted) before its default flips true.
+  `Budgets.promotion_reliability_gate_max_seconds` (900.0) is an **unmeasured placeholder**
+  extrapolated from `reliability_check_max_seconds`'s single 636s/46-star data point — retune from
+  the live verification run's actual wall-clock time before flipping the flag, same convention
+  `reliability_check_max_seconds` itself followed.
 - **5.5-C: reset, don't surgically fix, the existing archive.** No real search has run under
   production stakes yet — this is a pre-production system finding a real gap in itself, which is
   the point of Phase 5. Once 5.5-A/B's guardrails land, wipe the archive DB (`evolve.db` and its

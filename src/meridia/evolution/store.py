@@ -580,6 +580,23 @@ _MIGRATIONS = [
     "ALTER TABLE archive ADD COLUMN f_recall REAL",
     "ALTER TABLE archive ADD COLUMN far_real REAL",
     "ALTER TABLE archive ADD COLUMN far_penalty REAL",
+    # Phase 5.5-B (docs/ROADMAP.md): the pre-promotion real-data sanity gate
+    # (evaluation/promotion_gate.py) result, recorded on whichever `promotion_attempts` row
+    # belongs to the Holm-accepted challenger the gate actually evaluated -- every other
+    # challenger's row in the same generation keeps all six of these NULL, meaning "the gate never
+    # evaluated this row", not "ran and passed trivially". `gate_ran=0` (with `gate_passed` NULL)
+    # means the gate was enabled but produced an infra/inconclusive result (MAST outage, timeout,
+    # too few stars, or a validation hiccup that degraded to baseline-only reporting) -- promotion
+    # was allowed to proceed regardless (fail-open on infra, per check_promotion_candidate's
+    # docstring); `gate_infra_error` carries the reason. `gate_ran=1, gate_passed=0` means a real,
+    # scoreable VALIDATION-split result exceeded `FunnelConfig.real_far_cap` and the promotion was
+    # actually vetoed.
+    "ALTER TABLE promotion_attempts ADD COLUMN gate_ran INTEGER",
+    "ALTER TABLE promotion_attempts ADD COLUMN gate_passed INTEGER",
+    "ALTER TABLE promotion_attempts ADD COLUMN gate_inverted_far REAL",
+    "ALTER TABLE promotion_attempts ADD COLUMN gate_inverted_scrambled_far REAL",
+    "ALTER TABLE promotion_attempts ADD COLUMN gate_wall_clock_seconds REAL",
+    "ALTER TABLE promotion_attempts ADD COLUMN gate_infra_error TEXT",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -1224,14 +1241,28 @@ class EvolutionStore:
         pauc: float | None = None,
         champion_pauc_before: float | None = None,
         pauc_regression_flagged: bool | None = None,
+        gate_ran: bool | None = None,
+        gate_passed: bool | None = None,
+        gate_inverted_far: float | None = None,
+        gate_inverted_scrambled_far: float | None = None,
+        gate_wall_clock_seconds: float | None = None,
+        gate_infra_error: str | None = None,
     ) -> None:
+        """`gate_*` params (Phase 5.5-B): the pre-promotion reliability-gate outcome, if any --
+        the caller (loop.py) passes these only for the row belonging to whichever candidate the
+        gate actually evaluated (the Holm-accepted challenger, win or lose the gate itself); every
+        other challenger's row this generation gets all six as None/NULL, meaning "not evaluated",
+        not "passed trivially". See the `_MIGRATIONS` comment above these columns' `ALTER TABLE`
+        statements for the full None-vs-0-vs-1 semantics."""
         with self._lock:
             self._conn.execute(
                 "INSERT INTO promotion_attempts "
                 "(run_id, generation, candidate_id, champion_candidate_id_before, candidate_score, champion_score_before, "
                 " margin, margin_required, margin_met, significant, p_value, n_discordant, promoted, created_at, "
-                " p_value_adjusted, test_kind, pauc, champion_pauc_before, pauc_regression_flagged) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " p_value_adjusted, test_kind, pauc, champion_pauc_before, pauc_regression_flagged, "
+                " gate_ran, gate_passed, gate_inverted_far, gate_inverted_scrambled_far, "
+                " gate_wall_clock_seconds, gate_infra_error) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     generation,
@@ -1252,6 +1283,12 @@ class EvolutionStore:
                     pauc,
                     champion_pauc_before,
                     None if pauc_regression_flagged is None else int(pauc_regression_flagged),
+                    None if gate_ran is None else int(gate_ran),
+                    None if gate_passed is None else int(gate_passed),
+                    gate_inverted_far,
+                    gate_inverted_scrambled_far,
+                    gate_wall_clock_seconds,
+                    gate_infra_error,
                 ),
             )
             self._append_state_event_locked(
@@ -2123,19 +2160,32 @@ class EvolutionStore:
                 return None
             return (row["manifest_hash"], row["funnel_config_hash"], row["seed"])
 
-    def get_run_config(self, run_id: str) -> tuple[int, str, str | None, str | None] | None:
-        """(population, model, prompting_config_hash, property_check_config_hash) as recorded for
-        `run_id` at `insert_run` time -- used by `run_evolution`'s resume path to reject a
-        `--resume` invocation whose `population`/`model` don't match the original run (silently
-        proceeding would shift archive-sampling and per-generation LLM-call semantics mid-run while
-        this row keeps reporting the ORIGINAL config, since resume never re-calls `insert_run`),
-        and to detect a prompting-config/property-check-config change mid-run (both hash columns
-        are NULL for any run started before the respective column existed -- callers must treat
-        NULL as 'unknown, allow', not a mismatch). Returns `None` if `run_id` doesn't exist."""
+    def get_run_config(
+        self, run_id: str
+    ) -> tuple[int, str, str | None, str | None, str | None] | None:
+        """(population, model, prompting_config_hash, property_check_config_hash,
+        selection_config_hash) as recorded for `run_id` at `insert_run` time -- used by
+        `run_evolution`'s resume path to reject a `--resume` invocation whose `population`/`model`
+        don't match the original run (silently proceeding would shift archive-sampling and
+        per-generation LLM-call semantics mid-run while this row keeps reporting the ORIGINAL
+        config, since resume never re-calls `insert_run`), and to detect a prompting-config/
+        property-check-config/selection-config change mid-run (all three hash columns are NULL for
+        any run started before the respective column existed -- callers must treat NULL as
+        'unknown, allow', not a mismatch). Returns `None` if `run_id` doesn't exist.
+
+        `selection_config_hash` was added to this tuple by Phase 5.5-B (docs/ROADMAP.md): it was
+        previously computed and stored on `runs.selection_config_hash` at `insert_run` time but
+        never actually read back or compared here -- `SelectionConfig`'s own
+        `reliability_check_enabled` docstring claimed it was "naturally covered ... for the
+        --resume mismatch guard, same as every other field in this class", which was false (see
+        `tests/test_evolution_loop.py`'s regression test, now updated to assert the fixed
+        behavior). Closed here rather than left flagged because `promotion_reliability_gate_enabled`
+        -- a new, specifically promotion-blocking field on the same config class -- makes silently
+        flipping this config mid-run via `--resume` a real safety gap, not just a stale docstring."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT population, model, prompting_config_hash, property_check_config_hash "
-                "FROM runs WHERE run_id = ?",
+                "SELECT population, model, prompting_config_hash, property_check_config_hash, "
+                "selection_config_hash FROM runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
             return (
@@ -2144,6 +2194,7 @@ class EvolutionStore:
                     row["model"],
                     row["prompting_config_hash"],
                     row["property_check_config_hash"],
+                    row["selection_config_hash"],
                 )
                 if row
                 else None

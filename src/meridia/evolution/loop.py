@@ -26,6 +26,7 @@ from meridia.evaluation.controls import (
     real_far_realization_seeds,
     scramble_control_flux,
 )
+from meridia.evaluation.promotion_gate import PromotionGateResult, check_promotion_candidate
 from meridia.evaluation.reliability_check import (
     format_reliability_report,
     persist_reliability_check,
@@ -1717,6 +1718,7 @@ def run_evolution(
                 original_model,
                 original_prompting_hash,
                 original_property_check_hash,
+                original_selection_hash,
             ) = original_config
             if original_population != population or original_model != llm_provider.model:
                 raise ResumeConfigMismatchError(
@@ -1766,6 +1768,30 @@ def run_evolution(
                     on_progress(
                         f"Resuming run {run_id}: original property_check_config_hash is unknown "
                         "(started before Phase 3 PR-3b) -- proceeding without a mismatch check."
+                    )
+            # Same "NULL = unknown, allow" rule as the two hashes above. Phase 5.5-B (docs/
+            # ROADMAP.md): this comparison did not previously exist -- selection_config_hash was
+            # computed and stored at insert_run time but never read back or compared, despite
+            # SelectionConfig's own docstring claiming it was. Closed now because
+            # promotion_reliability_gate_enabled makes silently flipping this config mid-run via
+            # --resume a real promotion-safety gap, not just a stale claim (see
+            # store.py::get_run_config's docstring).
+            if (
+                original_selection_hash is not None
+                and original_selection_hash != selection_config_hash
+            ):
+                raise ResumeConfigMismatchError(
+                    f"--resume: run {run_id} was started with a different --selection-config "
+                    "(selection_config_hash mismatch) -- resuming with a different selection "
+                    "config (q, far_cap, promotion_reliability_gate_enabled, ...) would silently "
+                    "change promotion-gating semantics mid-run. Re-run with the original "
+                    "--selection-config, or start fresh."
+                )
+            elif original_selection_hash is None and on_progress:
+                with contextlib.suppress(Exception):
+                    on_progress(
+                        f"Resuming run {run_id}: original selection_config_hash is unknown "
+                        "(started before Phase 5.5-B) -- proceeding without a mismatch check."
                     )
         if on_progress:
             try:
@@ -2458,41 +2484,17 @@ def _run_evolution_locked(
                 default=None,
             )
 
-            for r, f, b, p, adj_rejected, pauc, pauc_gated in promotable:
-                is_winner = winner is not None and r.candidate_id == winner[0].candidate_id
-                store.insert_promotion_attempt(
-                    run_id,
-                    gen,
-                    r.candidate_id,
-                    champion_candidate_id,
-                    f,
-                    champion_fitness_before,
-                    f - champion_fitness_before,
-                    None,
-                    True,
-                    adj_rejected,
-                    p,
-                    b.n_discordant if b is not None else None,
-                    is_winner,
-                    p_value_adjusted=p * len(p_values) if p is not None else None,
-                    test_kind="paired_bootstrap_holm",
-                    pauc=pauc,
-                    champion_pauc_before=champion_pauc_before,
-                    pauc_regression_flagged=pauc_gated,
-                )
-                if not adj_rejected:
-                    _log(
-                        f"  candidate {r.candidate_id}: F +{f - champion_fitness_before:.4f} over champion "
-                        f"but not significant under Holm (p={p:.3f}, family={len(p_values)}) -- not promoting"
-                    )
-                elif pauc_gated:
-                    # pauc_gated=True only when both values were non-None (see the flip condition
-                    # above), so the unconditional format is safe.
-                    _log(
-                        f"  candidate {r.candidate_id}: significant (p={p:.3f}) but pAUC(q) fell "
-                        f"{champion_pauc_before:.1%} -> {pauc:.1%} beyond "
-                        f"tolerance ({selection.pauc_regression_tolerance:.1%}) -- gated, not promoting"
-                    )
+            # Phase 5.5-B (docs/ROADMAP.md): `promotion_attempts` is now inserted AFTER both the
+            # racing veto below and the new pre-promotion reliability gate further below have had
+            # their say, not before -- fixes a pre-existing bug for free (previously, `promoted`
+            # was bound to the pre-racing decision, so a candidate racing later vetoed kept a
+            # stale `promoted=1` row with no correction path; the new gate would have had the
+            # identical problem if inserted the old way). `pre_veto_winner` remembers which
+            # challenger (if any) Holm accepted, so the eventual insert loop can attach the
+            # racing/gate outcome to that specific candidate's row regardless of whether `winner`
+            # itself ends up reset to None by either veto stage.
+            pre_veto_winner = winner
+            gate_result: PromotionGateResult | None = None
 
             # Phase 2.4 (B4c): racing/Hoeffding extra-seed spend, opt-in (default off -- see
             # SelectionConfig.racing_near_tie_enabled). Applied only to the winning candidate
@@ -2551,6 +2553,113 @@ def _run_evolution_locked(
                         winner = None
                 except Exception as exc:  # noqa: BLE001 -- must not crash the run over a refinement step
                     _log(f"  racing near-tie resolution failed (non-fatal): {exc}")
+
+            # Phase 5.5-B (docs/ROADMAP.md): pre-promotion real-data sanity gate, opt-in (default
+            # off -- see SelectionConfig.promotion_reliability_gate_enabled). Runs only on
+            # whatever survived Holm + the racing veto above -- can only VETO an already-accepted
+            # promotion, never promote something Holm/racing rejected. FAIL-OPEN on an
+            # infra/inconclusive result (never veto on it -- see
+            # evaluation/promotion_gate.py's module docstring); FAIL-CLOSED only on a real,
+            # scoreable over-cap result.
+            if winner is not None and selection.promotion_reliability_gate_enabled:
+                r, f, b, p, _adj, _pauc, _gated = winner
+                try:
+                    gate_result = check_promotion_candidate(
+                        store,
+                        scope_key,
+                        selection,
+                        manifest,
+                        cache_dir,
+                        seed,
+                        selection.q,
+                        funnel_config.per_star_timeout_seconds,
+                        budgets.promotion_reliability_gate_max_seconds,
+                        funnel_config.real_far_cap,
+                        r.candidate_id,
+                        r.source_code or "",
+                        star_cache,
+                        budgets.promotion_reliability_gate_n_stars,
+                        workers=budgets.max_concurrent_evaluations_per_candidate,
+                    )
+                except Exception as exc:  # noqa: BLE001 -- fail-open: a gate crash must not veto or crash the run
+                    gate_result = None
+                    _log(
+                        f"  candidate {r.candidate_id}: pre-promotion reliability gate crashed "
+                        f"(non-fatal, allowing promotion): {exc}"
+                    )
+                if gate_result is not None:
+                    if not gate_result.ran:
+                        _log(
+                            f"  candidate {r.candidate_id}: pre-promotion reliability gate "
+                            f"inconclusive ({gate_result.infra_error}) -- allowing promotion "
+                            "(Phase 5.5-F's DEV-side far_cap penalty remains the backstop)"
+                        )
+                    elif not gate_result.passed:
+                        _log(
+                            f"  candidate {r.candidate_id}: pre-promotion reliability gate FAILED "
+                            f"(inverted_far={gate_result.inverted_far:.3f}, "
+                            f"inverted_scrambled_far={gate_result.inverted_scrambled_far:.3f}, "
+                            f"cap={funnel_config.real_far_cap}) -- rejecting, not promoting"
+                        )
+                        winner = None
+
+            for r, f, b, p, adj_rejected, pauc, pauc_gated in promotable:
+                is_winner = winner is not None and r.candidate_id == winner[0].candidate_id
+                is_gate_target = (
+                    gate_result is not None
+                    and pre_veto_winner is not None
+                    and r.candidate_id == pre_veto_winner[0].candidate_id
+                )
+                # A single dict built once, rather than six separate `X if is_gate_target else
+                # None` expressions inline below -- keeps "all six gate_* fields, or none of
+                # them" a structural guarantee (add a 7th field here and it's covered
+                # automatically) rather than something a future edit could partially miss.
+                gate_kwargs = (
+                    {
+                        "gate_ran": gate_result.ran,
+                        "gate_passed": gate_result.passed,
+                        "gate_inverted_far": gate_result.inverted_far,
+                        "gate_inverted_scrambled_far": gate_result.inverted_scrambled_far,
+                        "gate_wall_clock_seconds": gate_result.wall_clock_seconds,
+                        "gate_infra_error": gate_result.infra_error,
+                    }
+                    if is_gate_target
+                    else {}
+                )
+                store.insert_promotion_attempt(
+                    run_id,
+                    gen,
+                    r.candidate_id,
+                    champion_candidate_id,
+                    f,
+                    champion_fitness_before,
+                    f - champion_fitness_before,
+                    None,
+                    True,
+                    adj_rejected,
+                    p,
+                    b.n_discordant if b is not None else None,
+                    is_winner,
+                    p_value_adjusted=p * len(p_values) if p is not None else None,
+                    test_kind="paired_bootstrap_holm",
+                    pauc=pauc,
+                    champion_pauc_before=champion_pauc_before,
+                    pauc_regression_flagged=pauc_gated,
+                    **gate_kwargs,
+                )
+                if not adj_rejected:
+                    _log(
+                        f"  candidate {r.candidate_id}: F +{f - champion_fitness_before:.4f} over champion "
+                        f"but not significant under Holm (p={p:.3f}, family={len(p_values)}) -- not promoting"
+                    )
+                elif pauc_gated:
+                    # pauc_gated=True only when both values were non-None (see the flip condition
+                    # above), so the unconditional format is safe.
+                    _log(
+                        f"  candidate {r.candidate_id}: significant (p={p:.3f}) but pAUC(q) fell "
+                        f"{champion_pauc_before:.1%} -> {pauc:.1%} beyond "
+                        f"tolerance ({selection.pauc_regression_tolerance:.1%}) -- gated, not promoting"
+                    )
 
             if winner is not None:
                 r, f, b, p, _adj, _pauc, _gated = winner
