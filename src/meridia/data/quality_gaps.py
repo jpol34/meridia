@@ -35,15 +35,19 @@ import statistics
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from meridia.evaluation.benchmark import DEFAULT_CASES
+from meridia.evaluation.benchmark import DEFAULT_CASES, CaseKind
 from meridia.injection.sampling import (
     _transit_duration_days,
     impact_parameter_from_inclination,
     sample_base_params,
 )
+
+if TYPE_CHECKING:
+    from meridia.data.cache import CacheManifest
 
 logger = logging.getLogger(__name__)
 
@@ -63,20 +67,44 @@ PIPELINE_EFFECTIVE_BITMASK = 65535
 DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS = 2.0
 # LEO-Vetter's own aggregate "affected" cutoff -- reused the same way, as a starting parameter.
 DEFAULT_AGGREGATE_FLAG_FRACTION = 0.5
+# The injection-parameter sampling seed `meridia quality-gap-check`/`scripts/quality_gap_check.py`
+# default to (must match the campaign's own `--seed`, conventionally 42 -- see
+# `cli/main.py::quality_gap_check_command`/`evolve`'s own `--seed` default). `run_health.py`'s
+# DB-wide aggregate summary pins to this seed (and to `DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS`)
+# so an exploratory sweep run with a different `--seed`/`--overlap-threshold` can't silently mix
+# into that summary's count.
+DEFAULT_SWEEP_SEED = 42
 
 
-def load_raw_quality_lightcurve(local_path: str):
-    """Re-parses the cached FITS file with quality_bitmask=0 (lightkurve's 'none' sentinel --
-    excludes nothing), recovering every raw cadence's quality flag and timestamp. No network I/O:
-    `local_path` (`CacheManifestEntry.local_path`) is the raw, unmasked FITS file already on disk
-    from prewarm/evolve -- nothing in this codebase ever rewrites it.
+def load_raw_quality_lightcurve(local_path: str) -> tuple[np.ndarray, np.ndarray]:
+    """Reads the raw FITS file's TIME and QUALITY columns DIRECTLY off the first binary-table HDU
+    via astropy, bypassing lightkurve's own row-dropping entirely -- deliberately NOT
+    `lightkurve.read(local_path, quality_bitmask=0)`, even though that bitmask value looks like
+    "keep everything" (0 is lightkurve's "none" sentinel). It isn't: lightkurve unconditionally
+    drops any row with a NaN TIME value before any bitmask is even applied, REGARDLESS of the
+    bitmask passed. On real TESS files those NaN-TIME rows are exactly the quality-flagged ones
+    (verified on cached FITS for TIC 25155310 sector 1: raw FITS has 20076 rows, 815 with NaN
+    TIME, all 815 also `quality != 0`) -- so `lk.read(..., quality_bitmask=0)` silently returned
+    only 19261 of the true 20076 raw rows, undercounting `n_cadences_total`/`n_cadences_excluded`
+    by exactly the NaN-TIME rows it dropped before we ever got a chance to count them.
+
+    No network I/O: `local_path` (`CacheManifestEntry.local_path`) is the raw, unmasked FITS file
+    already on disk from prewarm/evolve -- nothing in this codebase ever rewrites it.
 
     Distinct from `clean_light_curve`'s input, which has already had masking applied at
     FITS-parse time by whatever bitmask `download_light_curve` used (lightkurve's own "default",
-    17087) and so cannot recover cadences that parse already dropped."""
-    import lightkurve as lk
+    17087) and so cannot recover cadences that parse already dropped.
 
-    return lk.read(local_path, quality_bitmask=0)
+    Returns `(time_raw, quality_raw)` -- ALL raw rows, including any with NaN TIME.
+    `compute_quality_gap_intervals` is responsible for folding NaN-TIME rows into its exclusion
+    accounting (see that function's docstring)."""
+    from astropy.io import fits
+
+    with fits.open(local_path) as hdul:
+        data = hdul[1].data
+        time_raw = np.asarray(data["TIME"], dtype=float)
+        quality_raw = np.asarray(data["QUALITY"], dtype=np.int64)
+    return time_raw, quality_raw
 
 
 @dataclass
@@ -100,10 +128,27 @@ def compute_quality_gap_intervals(
     interval -- a single quality event (e.g. one momentum dump) spans several consecutive
     cadences and should read as one gap, not one-per-cadence.
 
-    NaN-flux cadences are a SEPARATE exclusion mechanism (`remove_nans()`, applied independently
-    of the quality column) -- this function only excludes on the quality bitmask, never on flux
-    value, so it must not be read as reproducing `clean_light_curve`'s full exclusion set (NaN
-    removal is not modeled here at all)."""
+    NaN TIME cadences: `time_raw` (from `load_raw_quality_lightcurve`) can contain NaN, and on
+    real TESS files a NaN-TIME cadence is always quality-flagged too -- but this function ORs a
+    NaN-TIME mask into `excluded` explicitly rather than relying on that correlation, so a
+    NaN-TIME cadence is counted as excluded even in the hypothetical case its quality happens to
+    read 0. `n_cadences_total`/`n_cadences_excluded` therefore reflect every raw row, NaN-TIME
+    ones included -- this is the fix for the undercount `lightkurve.read(..., quality_bitmask=0)`
+    used to produce by silently dropping NaN-TIME rows before they could be counted at all.
+
+    Gap interval start/end times fall back to the nearest non-NaN TIME within a run when the
+    run's own first/last cadence has NaN TIME. A gap's `total_gap_days` contribution is normally
+    `time_raw[end] - time_raw[start]`, which reads 0.0 for a single isolated excluded cadence (or
+    NaN when an entire run has no valid TIME at all) -- both cases fall back to an estimate of
+    `median_inter_cadence_spacing_days * n_cadences_in_run`, using the median spacing between
+    consecutive valid-TIME cadences elsewhere in the light curve as a proxy for one cadence's own
+    time width, so `total_gap_days` can never silently read near-zero (or NaN) while
+    `n_cadences_excluded` is large.
+
+    NaN-FLUX cadences are a SEPARATE exclusion mechanism (`remove_nans()`, applied independently
+    of the quality column, on the flux array not modeled here at all) -- this function only
+    excludes on the quality bitmask and NaN TIME, never on flux value, so it must not be read as
+    reproducing `clean_light_curve`'s full exclusion set."""
     time_raw = np.asarray(time_raw, dtype=float)
     quality_raw = np.asarray(quality_raw, dtype=np.int64)
     n_total = len(time_raw)
@@ -112,6 +157,16 @@ def compute_quality_gap_intervals(
         excluded = np.zeros(n_total, dtype=bool)
     else:
         excluded = (quality_raw & bitmask) != 0
+    nan_time = np.isnan(time_raw)
+    excluded = excluded | nan_time
+    valid_time = ~nan_time
+
+    if valid_time.sum() >= 2:
+        diffs = np.diff(np.sort(time_raw[valid_time]))
+        diffs = diffs[diffs > 0]
+        median_cadence_days = float(np.median(diffs)) if len(diffs) else 0.0
+    else:
+        median_cadence_days = 0.0
 
     gap_starts: list[float] = []
     gap_ends: list[float] = []
@@ -125,9 +180,24 @@ def compute_quality_gap_intervals(
         j = i
         while j + 1 < n_total and excluded[j + 1]:
             j += 1
-        gap_starts.append(float(time_raw[i]))
-        gap_ends.append(float(time_raw[j]))
-        total_gap_days += float(time_raw[j]) - float(time_raw[i])
+        run_valid_idx = [k for k in range(i, j + 1) if valid_time[k]]
+        n_run = j - i + 1
+        if run_valid_idx:
+            start_t = float(time_raw[run_valid_idx[0]])
+            end_t = float(time_raw[run_valid_idx[-1]])
+            duration = end_t - start_t
+            if duration <= 0.0:
+                duration = median_cadence_days * n_run
+        else:
+            # Entire run has no valid TIME -- no start/end timestamp to anchor an interval on;
+            # still contribute a non-zero duration estimate so total_gap_days doesn't silently
+            # ignore this run.
+            start_t = float("nan")
+            end_t = float("nan")
+            duration = median_cadence_days * n_run
+        gap_starts.append(start_t)
+        gap_ends.append(end_t)
+        total_gap_days += duration
         i = j + 1
 
     return QualityGapIntervals(
@@ -268,9 +338,7 @@ def run_quality_gap_check_for_star(
             "time_clean/preprocessing_version were given but seed is None -- pass seed to use them"
         )
 
-    lc_raw = load_raw_quality_lightcurve(local_path)
-    time_raw = np.asarray(lc_raw.time.value, dtype=float)
-    quality_raw = np.asarray(lc_raw["quality"], dtype=np.int64)
+    time_raw, quality_raw = load_raw_quality_lightcurve(local_path)
 
     gaps = compute_quality_gap_intervals(time_raw, quality_raw, bitmask)
 
@@ -280,10 +348,17 @@ def run_quality_gap_check_for_star(
         b = impact_parameter_from_inclination(
             base_params.a_rs, base_params.inclination_deg, base_params.ecc, base_params.w_deg
         )
-        observation_start = float(time_raw[0])
-        observation_end = float(time_raw[-1])
+        # Anchored to the CLEANED time array's own start/end -- matching what `sample_base_params`
+        # anchored `t0_btjd` to (`time_clean[0]`) and what the real detector pipeline actually
+        # observes -- NOT `time_raw`'s wider, unmasked baseline. If a star's leading/trailing
+        # cadences are quality-flagged, `time_raw` is wider than `time_clean`, and using it here
+        # would count an epoch in that widened margin as "observed" even though it falls outside
+        # the real observation window, inflating `n_transits_observed` and biasing
+        # `fraction_transits_affected` downward.
+        observation_start = float(time_clean[0])
+        observation_end = float(time_clean[-1])
         for case in DEFAULT_CASES:
-            if case.rp_rs is None:  # control case -- no injected transit to check
+            if case.kind is not CaseKind.INJECTED:  # e.g. control -- no injected transit to check
                 continue
             duration_days = _transit_duration_days(
                 base_params.period_days,
@@ -335,19 +410,36 @@ class StarQualityGapCheck:
 def _check_one_star(
     tic_id: str,
     resolved_sector: int | None,
-    cache_dir: Path,
+    manifest: CacheManifest,
     seed: int,
     overlap_threshold_transit_durations: float,
     log: Callable[[str], None],
 ) -> StarQualityGapCheck | None:
     """Returns None (logged via `log`) on any per-star failure -- missing cache entry, deleted
     file, unreadable FITS, etc. -- mirroring `funnel.py`'s per-star `except Exception: return
-    None` resilience precedent. Never raises: a single star's failure must not abort the sweep."""
-    from meridia.data.cache import CacheManifest
+    None` resilience precedent. Never raises: a single star's failure must not abort the sweep.
+
+    Takes an already-constructed `manifest` (one per sweep, built by `run_quality_gap_sweep`)
+    rather than a `cache_dir` to build its own from -- this sweep never writes to the cache, so
+    the manifest never changes mid-sweep, and constructing a fresh `CacheManifest` per star would
+    mean hundreds of redundant cross-process advisory-lock acquisitions and `manifest.json`
+    re-parses over a sweep of hundreds of stars, contending with any concurrent
+    `evolve`/prewarm process's real use of that lock."""
     from meridia.preprocessing.clean import clean_light_curve
 
-    manifest = CacheManifest(cache_dir)
-    entry = manifest.find(tic_id, resolved_sector) if resolved_sector is not None else None
+    if resolved_sector is None:
+        # A real, distinct condition from "cache entry missing": `DatasetStarEntry.resolved_sector`
+        # is legitimately `int | None` (e.g. resolution never ran or found nothing), and
+        # `CacheManifest.find` requires a concrete sector -- there is no cache lookup to even
+        # attempt here, so don't blame a missing prewarm run for it.
+        log(
+            f"SKIP TIC {tic_id}: resolved_sector is None -- this diagnostic needs a resolved "
+            "sector to look up a cache entry (no sector was resolved for this star, independent "
+            "of whether prewarm has run)"
+        )
+        return None
+
+    entry = manifest.find(tic_id, resolved_sector)
     if entry is None:
         log(
             f"SKIP TIC {tic_id} sector {resolved_sector}: no cache entry found (has "
@@ -383,7 +475,7 @@ def _check_one_star(
     return StarQualityGapCheck(
         tic_id=tic_id,
         resolved_sector=resolved_sector,
-        cache_dir=str(cache_dir),
+        cache_dir=str(manifest.cache_dir),
         local_path=entry.local_path,
         result=result,
     )
@@ -441,21 +533,38 @@ def run_quality_gap_sweep(
 ) -> list[StarQualityGapCheck]:
     """For every `entries` item (a `DatasetStarEntry`-shaped object with `.tic_id`/
     `.resolved_sector`), runs `_check_one_star` and persists every result via `store`
-    (`EvolutionStore`). Assumes prewarm has already run -- never downloads. A per-star failure is
-    skipped (logged via `log`), not raised -- the whole sweep completing is the point."""
+    (`EvolutionStore`). Assumes prewarm has already run -- never downloads. A per-star failure --
+    in COMPUTATION (`_check_one_star`'s own try/except) or in PERSISTENCE (the DB insert below,
+    e.g. a `sqlite3.OperationalError` from a concurrent `evolve` run holding the write lock) --
+    is skipped (logged via `log`), not raised: the whole sweep completing, with as many stars
+    persisted as possible, is the point. A single star's persist failure must not abort the sweep
+    and silently discard every star after it.
+
+    Builds ONE `CacheManifest` for the whole sweep (not one per star): this sweep never writes to
+    the cache, so the manifest never changes mid-sweep, and reconstructing it per star would mean
+    hundreds of redundant cross-process advisory-lock acquisitions and `manifest.json` re-parses
+    over a sweep of hundreds of stars."""
+    from meridia.data.cache import CacheManifest
+
+    manifest = CacheManifest(cache_dir)
+
     checks: list[StarQualityGapCheck] = []
     for entry in entries:
         star_check = _check_one_star(
             entry.tic_id,
             entry.resolved_sector,
-            cache_dir,
+            manifest,
             seed,
             overlap_threshold_transit_durations,
             log,
         )
         if star_check is None:
             continue
-        _persist_star_check(store, star_check)
+        try:
+            _persist_star_check(store, star_check)
+        except Exception as exc:  # noqa: BLE001 -- a persist failure is a skip, not an abort
+            log(f"SKIP-PERSIST TIC {entry.tic_id} sector {entry.resolved_sector}: {exc!r}")
+            continue
         checks.append(star_check)
         log(f"{len(checks)}/{len(entries)} ok: TIC {entry.tic_id}")
     return checks

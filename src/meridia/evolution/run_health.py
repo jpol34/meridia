@@ -412,6 +412,12 @@ class RunHealthReport:
     quality_gap_n_stars_checked: int | None = None
     quality_gap_n_stars_over_aggregate_threshold: int | None = None
     quality_gap_last_checked_at: str | None = None
+    # The exact overlap-threshold/seed `quality_gap_n_stars_over_aggregate_threshold` was filtered
+    # to (see `_quality_gap_summary`'s docstring) -- surfaced explicitly so `format_report`'s
+    # printed line states what was actually measured, rather than leaving a reader to assume it
+    # covers every sweep ever run against this DB.
+    quality_gap_over_threshold_overlap_threshold: float | None = None
+    quality_gap_over_threshold_seed: int | None = None
 
 
 def _total_cost_usd(conn: sqlite3.Connection, run_id: str) -> float:
@@ -505,8 +511,23 @@ def _quality_gap_summary(conn: sqlite3.Connection) -> dict | None:
     schema comment in `store.py`: it's a pure function of the cached raw FITS + injection seed +
     case, independent of `funnel_config_hash` or any `evolve` run). None if the diagnostic has
     never been run against this DB at all. Purely informational -- see `format_report`'s printed
-    line -- never contributes to `flags`."""
-    from meridia.data.quality_gaps import DEFAULT_AGGREGATE_FLAG_FRACTION
+    line -- never contributes to `flags`.
+
+    `n_stars_over_threshold` is filtered to rows matching the DEFAULT `overlap_threshold_transit_
+    durations` and `seed` (`DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS`/`DEFAULT_SWEEP_SEED`,
+    `data/quality_gaps.py`), NOT a bare DB-wide count across every invocation. `insert_quality_gap_
+    check` has no dedup guard and every sweep's rows persist forever, so an exploratory sweep run
+    with a non-default `--overlap-threshold` (a wider window flags more transits as "overlapping")
+    or a different `--seed` (a different injection-parameter realization) would otherwise mix
+    indistinguishably into this count, permanently inflating it with no way to retract short of
+    manual DB deletion -- and a reader would have no way to tell an inflated exploratory number
+    from a real one. `n_stars` (the total-checked count) is intentionally left unfiltered, since it
+    is just "has this diagnostic ever run", not a threshold-sensitive aggregate."""
+    from meridia.data.quality_gaps import (
+        DEFAULT_AGGREGATE_FLAG_FRACTION,
+        DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
+        DEFAULT_SWEEP_SEED,
+    )
 
     try:
         row = conn.execute(
@@ -520,13 +541,20 @@ def _quality_gap_summary(conn: sqlite3.Connection) -> dict | None:
         return None
     over_threshold_row = conn.execute(
         "SELECT COUNT(DISTINCT tic_id) AS n FROM quality_gap_checks "
-        "WHERE case_label IS NOT NULL AND fraction_transits_affected >= ?",
-        (DEFAULT_AGGREGATE_FLAG_FRACTION,),
+        "WHERE case_label IS NOT NULL AND fraction_transits_affected >= ? "
+        "AND overlap_threshold_transit_durations = ? AND seed = ?",
+        (
+            DEFAULT_AGGREGATE_FLAG_FRACTION,
+            DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
+            DEFAULT_SWEEP_SEED,
+        ),
     ).fetchone()
     return {
         "n_stars": row["n_stars"],
         "last_checked_at": row["last_checked_at"],
         "n_stars_over_threshold": over_threshold_row["n"] if over_threshold_row is not None else 0,
+        "over_threshold_overlap_threshold": DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
+        "over_threshold_seed": DEFAULT_SWEEP_SEED,
     }
 
 
@@ -709,6 +737,14 @@ def build_run_health_report(
         quality_gap_last_checked_at=(
             quality_gap_summary["last_checked_at"] if quality_gap_summary is not None else None
         ),
+        quality_gap_over_threshold_overlap_threshold=(
+            quality_gap_summary["over_threshold_overlap_threshold"]
+            if quality_gap_summary is not None
+            else None
+        ),
+        quality_gap_over_threshold_seed=(
+            quality_gap_summary["over_threshold_seed"] if quality_gap_summary is not None else None
+        ),
     )
 
 
@@ -779,7 +815,10 @@ def format_report(report: RunHealthReport) -> str:
             f"{report.quality_gap_n_stars_checked} star(s) checked across this DB (not "
             f"scope-keyed), {report.quality_gap_n_stars_over_aggregate_threshold} at/above the "
             f"{DEFAULT_AGGREGATE_FLAG_FRACTION:.0%} aggregate transit-overlap threshold on some "
-            f"case, last checked {report.quality_gap_last_checked_at}"
+            f"case (measured at overlap_threshold="
+            f"{report.quality_gap_over_threshold_overlap_threshold}, seed="
+            f"{report.quality_gap_over_threshold_seed} -- other --overlap-threshold/--seed sweeps "
+            f"are excluded from this count), last checked {report.quality_gap_last_checked_at}"
         )
     if report.runtime_percentiles:
         p = report.runtime_percentiles

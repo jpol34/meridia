@@ -255,19 +255,15 @@ def test_run_quality_gap_check_for_star_hand_worked_example_grazing_case_sensiti
     duration differs meaningfully across DEFAULT_CASES' actual rp_rs values -- proving the
     per-case computation isn't just going through the motions (a single representative rp_rs would
     collapse these to near-identical numbers)."""
-    import lightkurve as lk
-
     time = np.arange(0.0, 20.0, 0.02)  # 0.02-day cadence, 1000 points, 20-day baseline
     quality = np.zeros(len(time), dtype=int)
     # A quality gap surrounding the transit at epoch t0 + period (around t=15.0).
     gap_mask = (time >= 14.95) & (time <= 15.05)
     quality[gap_mask] = 1
-    flux = np.ones(len(time))
-
-    lc_raw = lk.LightCurve(time=time, flux=flux, quality=quality)
 
     monkeypatch.setattr(
-        "meridia.data.quality_gaps.load_raw_quality_lightcurve", lambda local_path: lc_raw
+        "meridia.data.quality_gaps.load_raw_quality_lightcurve",
+        lambda local_path: (time, quality),
     )
 
     # a_rs, inclination chosen so impact parameter b ~= 0.95 (grazing: sampling.py allows b up to
@@ -319,13 +315,11 @@ def test_run_quality_gap_check_for_star_hand_worked_example_grazing_case_sensiti
 
 
 def test_run_quality_gap_check_for_star_seed_none_skips_injection_entirely(monkeypatch):
-    import lightkurve as lk
-
     time = np.arange(0.0, 5.0, 0.1)
     quality = np.zeros(len(time), dtype=int)
-    lc_raw = lk.LightCurve(time=time, flux=np.ones(len(time)), quality=quality)
     monkeypatch.setattr(
-        "meridia.data.quality_gaps.load_raw_quality_lightcurve", lambda local_path: lc_raw
+        "meridia.data.quality_gaps.load_raw_quality_lightcurve",
+        lambda local_path: (time, quality),
     )
 
     result = run_quality_gap_check_for_star("123456", 7, "unused-local-path")
@@ -338,3 +332,314 @@ def test_run_quality_gap_check_for_star_requires_time_clean_and_preprocessing_ve
         run_quality_gap_check_for_star("123456", 7, "unused-local-path", seed=42)
     with pytest.raises(ValueError):
         run_quality_gap_check_for_star("123456", 7, "unused-local-path", time_clean=np.arange(5.0))
+
+
+# --- Regression tests: /code-review medium findings on PR #110 ----------------------------------
+
+
+def test_compute_quality_gap_intervals_counts_nan_time_rows_as_excluded():
+    """[Finding 1, HIGH] Regression for the undercount bug: `lightkurve.read(local_path,
+    quality_bitmask=0)` used to silently drop NaN-TIME rows before this function ever saw them,
+    even though on real TESS files those rows are also quality-flagged. Simulates the OLD buggy
+    behavior (NaN-TIME rows pre-filtered out, as lightkurve used to do) against the FIXED
+    behavior (full raw array, NaN-TIME rows included) -- the two must disagree."""
+    n = 20
+    time = np.arange(n, dtype=float)
+    quality = np.zeros(n, dtype=int)
+    nan_idx = np.array([5, 6, 7, 15])
+    time[nan_idx] = np.nan
+    quality[nan_idx] = 1  # on real TESS files, NaN-TIME rows are also quality-flagged
+    quality[[2, 3]] = 1  # a couple more excluded rows unrelated to NaN TIME
+
+    gaps_fixed = compute_quality_gap_intervals(time, quality)
+    assert gaps_fixed.n_cadences_total == n
+    assert gaps_fixed.n_cadences_excluded == len(nan_idx) + 2
+
+    # OLD buggy behavior: NaN-TIME rows silently dropped before this function ever runs.
+    valid = ~np.isnan(time)
+    gaps_buggy_simulation = compute_quality_gap_intervals(time[valid], quality[valid])
+    assert gaps_buggy_simulation.n_cadences_total == n - len(nan_idx)
+    assert gaps_buggy_simulation.n_cadences_excluded == 2
+
+    assert gaps_fixed.n_cadences_total != gaps_buggy_simulation.n_cadences_total
+    assert gaps_fixed.n_cadences_excluded != gaps_buggy_simulation.n_cadences_excluded
+
+
+def test_load_raw_quality_lightcurve_reads_full_raw_rows_including_nan_time(tmp_path):
+    """[Finding 1, HIGH] `load_raw_quality_lightcurve` must recover ALL raw rows directly off the
+    FITS HDU (via astropy, bypassing lightkurve's own row-dropping), including rows with NaN
+    TIME -- exactly what `lightkurve.read(..., quality_bitmask=0)` used to silently drop."""
+    from astropy.io import fits
+
+    from meridia.data.quality_gaps import load_raw_quality_lightcurve
+
+    n = 20
+    time_expected = np.arange(n, dtype=float)
+    quality = np.zeros(n, dtype=np.int32)
+    nan_idx = [5, 6, 7, 15]
+    for idx in nan_idx:
+        time_expected[idx] = np.nan
+        quality[idx] = 1
+
+    col_time = fits.Column(name="TIME", format="D", array=time_expected)
+    col_quality = fits.Column(name="QUALITY", format="J", array=quality)
+    hdu = fits.BinTableHDU.from_columns([col_time, col_quality])
+    hdul = fits.HDUList([fits.PrimaryHDU(), hdu])
+    path = tmp_path / "raw.fits"
+    hdul.writeto(str(path))
+
+    time_raw, quality_raw = load_raw_quality_lightcurve(str(path))
+    assert len(time_raw) == n
+    assert len(quality_raw) == n
+    assert np.isnan(time_raw[nan_idx]).all()
+    non_nan_mask = np.ones(n, dtype=bool)
+    non_nan_mask[nan_idx] = False
+    assert np.allclose(time_raw[non_nan_mask], time_expected[non_nan_mask])
+    assert np.array_equal(quality_raw, quality)
+
+
+def test_run_quality_gap_sweep_continues_after_persist_failure(tmp_path):
+    """[Finding 2, HIGH] A single star's DB persist failure (e.g. a concurrent `evolve` run
+    holding the write lock) must not abort the whole sweep -- contradicts the PR's own stated
+    guarantee otherwise. Star "TIC2"'s persist raises; "TIC1" and "TIC3" must still be
+    checked/persisted/returned, proving the sweep survives past the failing star."""
+    import sqlite3
+
+    from meridia.data import quality_gaps as qg
+
+    fake_gaps = qg.QualityGapIntervals(
+        bitmask=qg.PIPELINE_EFFECTIVE_BITMASK,
+        n_cadences_total=10,
+        n_cadences_excluded=0,
+        gap_start_times=np.array([]),
+        gap_end_times=np.array([]),
+        total_gap_days=0.0,
+    )
+
+    def fake_check_one_star(tic_id, resolved_sector, manifest, seed, overlap_threshold, log):
+        return qg.StarQualityGapCheck(
+            tic_id=tic_id,
+            resolved_sector=resolved_sector,
+            cache_dir="fake",
+            local_path="fake.fits",
+            result=qg.QualityGapCheckResult(
+                tic_id=tic_id,
+                resolved_sector=resolved_sector,
+                gaps=fake_gaps,
+                per_case=[],
+                seed=seed,
+                preprocessing_version="1.0.0",
+            ),
+        )
+
+    class FakeEntry:
+        def __init__(self, tic_id):
+            self.tic_id = tic_id
+            self.resolved_sector = 1
+
+    class FakeStore:
+        def insert_quality_gap_check(self, **kwargs):
+            if kwargs["tic_id"] == "TIC2":
+                raise sqlite3.OperationalError("database is locked")
+
+    original = qg.__dict__["_check_one_star"]
+    try:
+        qg.__dict__["_check_one_star"] = fake_check_one_star
+        entries = [FakeEntry("TIC1"), FakeEntry("TIC2"), FakeEntry("TIC3")]
+        logs: list[str] = []
+        checks = qg.run_quality_gap_sweep(
+            entries,
+            tmp_path,
+            seed=42,
+            overlap_threshold_transit_durations=2.0,
+            store=FakeStore(),
+            log=logs.append,
+        )
+    finally:
+        qg.__dict__["_check_one_star"] = original
+
+    assert [c.tic_id for c in checks] == ["TIC1", "TIC3"]
+    assert any("SKIP-PERSIST" in msg and "TIC2" in msg for msg in logs)
+
+
+def test_compute_quality_gap_intervals_single_cadence_gap_nonzero_duration():
+    """[Finding 3, MEDIUM-HIGH] Regression: a single isolated excluded cadence used to contribute
+    exactly 0.0 to `total_gap_days` (`time_raw[j] - time_raw[i]` with i == j), so a star with many
+    such single-cadence gaps read a near-zero `total_gap_days` even with `n_cadences_excluded` in
+    the hundreds. Must now fall back to a non-zero estimate."""
+    n = 50
+    time = np.arange(n, dtype=float) * 0.5  # 0.5-day cadence spacing
+    quality = np.zeros(n, dtype=int)
+    single_idx = [3, 10, 20, 30, 40]  # isolated, non-adjacent excluded cadences
+    quality[single_idx] = 1
+
+    gaps = compute_quality_gap_intervals(time, quality)
+    assert gaps.n_cadences_excluded == len(single_idx)
+    assert len(gaps.gap_start_times) == len(single_idx)  # each stays its own interval
+
+    # OLD buggy behavior: total_gap_days == 0.0 (every interval's own start == end). FIXED: must
+    # be meaningfully non-zero, roughly n_single_cadence_gaps * cadence_spacing.
+    assert gaps.total_gap_days > 0.0
+    assert gaps.total_gap_days == pytest.approx(len(single_idx) * 0.5, rel=0.2)
+
+
+def test_run_quality_gap_check_for_star_uses_cleaned_time_window_not_raw(monkeypatch):
+    """[Finding 4, MEDIUM-HIGH] Regression: the epoch-enumeration observation window must use
+    `time_clean`'s bounds (what `sample_base_params`/the real detector actually observe), not
+    `time_raw`'s wider bounds. A transit epoch placed inside `time_raw`'s margin but OUTSIDE
+    `time_clean`'s range must NOT be counted as observed -- the old buggy `time_raw`-based window
+    would have counted it."""
+    time_raw = np.arange(0.0, 50.0, 0.02)
+    quality_raw = np.zeros(len(time_raw), dtype=int)
+    time_clean = time_raw[(time_raw >= 10.0) & (time_raw <= 40.0)]
+
+    monkeypatch.setattr(
+        "meridia.data.quality_gaps.load_raw_quality_lightcurve",
+        lambda local_path: (time_raw, quality_raw),
+    )
+
+    fixed_params = InjectionParams(
+        period_days=1000.0,  # large enough that only t0 itself falls in any plausible window
+        rp_rs=0.1,
+        t0_btjd=2.0,  # inside time_raw's [0, 50) range but OUTSIDE time_clean's [10, 40]
+        inclination_deg=89.0,
+        a_rs=10.0,
+        ecc=0.0,
+        w_deg=90.0,
+        seed=42,
+    )
+    monkeypatch.setattr(
+        "meridia.data.quality_gaps.sample_base_params",
+        lambda tic_id, time_clean_arg, seed: fixed_params,
+    )
+
+    result = run_quality_gap_check_for_star(
+        "123456",
+        7,
+        "unused-local-path",
+        seed=42,
+        time_clean=time_clean,
+        preprocessing_version="1.0.0",
+    )
+
+    # FIXED: t0=2.0 is outside time_clean's real observation window -- must not be observed.
+    for case_result in result.per_case:
+        assert case_result.n_transits_observed == 0
+        assert case_result.fraction_transits_affected is None
+
+
+def test_check_one_star_resolved_sector_none_gives_distinct_message(tmp_path):
+    """[Finding 6, LOW-MEDIUM] `resolved_sector=None` is a real, different condition from "cache
+    entry genuinely missing" (`DatasetStarEntry.resolved_sector` is legitimately `int | None`) --
+    must produce a message that says so, not one blaming a missing prewarm run."""
+    from meridia.data import quality_gaps as qg
+    from meridia.data.cache import CacheManifest
+
+    manifest = CacheManifest(tmp_path)
+    logs: list[str] = []
+    result = qg._check_one_star("TIC1", None, manifest, 42, 2.0, logs.append)
+
+    assert result is None
+    assert len(logs) == 1
+    assert "resolved_sector is None" in logs[0]
+    assert "no cache entry found" not in logs[0]  # must not use the missing-cache-entry wording
+
+
+def test_check_one_star_missing_cache_entry_gives_different_message_than_none_sector(tmp_path):
+    """[Finding 6, LOW-MEDIUM] Companion to the above: a resolved sector with a genuinely missing
+    manifest entry must still get the original "no cache entry found" / prewarm-pointing message,
+    distinct from the resolved_sector=None message."""
+    from meridia.data import quality_gaps as qg
+    from meridia.data.cache import CacheManifest
+
+    manifest = CacheManifest(tmp_path)  # empty manifest -- no entries at all
+    logs: list[str] = []
+    result = qg._check_one_star("TIC1", 5, manifest, 42, 2.0, logs.append)
+
+    assert result is None
+    assert len(logs) == 1
+    assert "no cache entry found" in logs[0]
+    assert "resolved_sector is None" not in logs[0]
+
+
+def test_run_quality_gap_check_for_star_dispatches_on_casekind_not_rp_rs_none(monkeypatch):
+    """[Finding 7, LOW-MEDIUM] Regression for the anti-pattern `benchmark.py`'s `CaseKind` enum
+    was introduced to eliminate: dispatch must check `case.kind is CaseKind.INJECTED`, not
+    `case.rp_rs is None`. A case with `kind=CONTROL` but a non-None `rp_rs` (the exact shape the
+    old bug depended on) must be skipped by the fixed kind-based dispatch -- the OLD
+    `rp_rs is None` check would have treated it as injected (rp_rs is not None) and produced a
+    per_case entry for it."""
+    from meridia.evaluation.benchmark import BenchmarkCase, CaseKind
+
+    time = np.arange(0.0, 5.0, 0.1)
+    quality = np.zeros(len(time), dtype=int)
+    monkeypatch.setattr(
+        "meridia.data.quality_gaps.load_raw_quality_lightcurve",
+        lambda local_path: (time, quality),
+    )
+    bogus_control_with_rp_rs = BenchmarkCase(
+        label="bogus_control", rp_rs=0.05, kind=CaseKind.CONTROL
+    )
+    monkeypatch.setattr("meridia.data.quality_gaps.DEFAULT_CASES", (bogus_control_with_rp_rs,))
+
+    fixed_params = InjectionParams(
+        period_days=1.0,
+        rp_rs=0.1,
+        t0_btjd=0.1,
+        inclination_deg=89.0,
+        a_rs=10.0,
+        ecc=0.0,
+        w_deg=90.0,
+        seed=42,
+    )
+    monkeypatch.setattr(
+        "meridia.data.quality_gaps.sample_base_params",
+        lambda tic_id, time_clean, seed: fixed_params,
+    )
+
+    result = run_quality_gap_check_for_star(
+        "123456", 7, "unused-local-path", seed=42, time_clean=time, preprocessing_version="1.0.0"
+    )
+
+    # FIXED (kind-based): must never process a non-INJECTED case, regardless of its rp_rs value.
+    assert result.per_case == []
+
+
+def test_run_quality_gap_sweep_constructs_cache_manifest_once(tmp_path):
+    """[Finding 8, LOW/perf] `CacheManifest` used to be constructed once PER STAR inside
+    `_check_one_star`, each construction acquiring a cross-process advisory file lock and
+    re-parsing `manifest.json`. Over a sweep of many stars this was hundreds of redundant
+    lock/parse cycles. Must now be constructed exactly once for the whole sweep."""
+    from meridia.data import quality_gaps as qg
+    from meridia.data.cache import CacheManifest
+
+    construction_count = {"n": 0}
+    real_init = CacheManifest.__init__
+
+    def counting_init(self, cache_dir):
+        construction_count["n"] += 1
+        real_init(self, cache_dir)
+
+    original_init = CacheManifest.__init__
+    CacheManifest.__init__ = counting_init
+    try:
+
+        class FakeEntry:
+            def __init__(self, tic_id):
+                self.tic_id = tic_id
+                self.resolved_sector = None  # short-circuits before any manifest.find lookup
+
+        entries = [FakeEntry("TIC1"), FakeEntry("TIC2"), FakeEntry("TIC3")]
+        logs: list[str] = []
+        qg.run_quality_gap_sweep(
+            entries,
+            tmp_path,
+            seed=42,
+            overlap_threshold_transit_durations=2.0,
+            store=None,
+            log=logs.append,
+        )
+    finally:
+        CacheManifest.__init__ = original_init
+
+    assert construction_count["n"] == 1
