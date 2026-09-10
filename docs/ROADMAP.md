@@ -613,6 +613,17 @@ preventing recurrence).
   extrapolated from `reliability_check_max_seconds`'s single 636s/46-star data point — retune from
   the live verification run's actual wall-clock time before flipping the flag, same convention
   `reliability_check_max_seconds` itself followed.
+
+  **NEXT UP: live MAST verification (manual, human-triggered — not run by an agent unprompted).**
+  Before flipping `promotion_reliability_gate_enabled: true`: (1) force a failure — temporarily set
+  an unreachable `far_cap` for one small `evolve` invocation — and confirm the veto fires
+  end-to-end, the champion doesn't change, and the run completes normally; (2) revert to the
+  calibrated cap and confirm a real promotion passes with sane `inverted_far`/
+  `inverted_scrambled_far` numbers; (3) only after both succeed, retune
+  `promotion_reliability_gate_max_seconds`/`promotion_reliability_gate_n_stars`'s placeholder
+  defaults (budgets.py) from that run's actual measured wall-clock time, flip the flag in
+  `configs/selection.yaml` with a changelog-style comment citing this run's numbers (matching
+  `reliability_check_enabled`'s own Phase 5.0-A precedent), and close out this entry.
 - **5.5-C: reset, don't surgically fix, the existing archive.** No real search has run under
   production stakes yet — this is a pre-production system finding a real gap in itself, which is
   the point of Phase 5. Once 5.5-A/B's guardrails land, wipe the archive DB (`evolve.db` and its
