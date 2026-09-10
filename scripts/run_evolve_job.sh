@@ -37,15 +37,20 @@ EVOLVE_SEED="${EVOLVE_SEED:-42}"
 EVOLVE_FRESH_START="${EVOLVE_FRESH_START:-0}"
 # Process-pool size for the one-time BLS baseline pass (`evolve --workers`), NOT the funnel's own
 # concurrency -- that stays under ${BUDGETS_CONFIG}'s max_concurrent_candidates /
-# max_concurrent_evaluations_per_candidate and is untouched here. This is passed explicitly
-# because `evolve`'s own default is `os.cpu_count()`, and inside a container that reports the
-# HOST's core count rather than the plan's vCPU limit -- so leaving it implicit means the baseline
-# pass sizes its pool for a machine this job does not actually have. Safe to vary: the baseline
-# pass collects results in submission order and carries no wall-clock timeout, so its output is
+# max_concurrent_evaluations_per_candidate and is untouched here. Safe to vary: the baseline pass
+# collects results in submission order and carries no wall-clock timeout, so its output is
 # invariant to worker count (see baseline_benchmark.run_baseline_benchmark and
-# loop._baseline_control_rows). Default matches the 32-vCPU plan; the startup "CPU inventory" log
-# line prints os.cpu_count() alongside this value so a mismatch is visible in the deploy log.
-EVOLVE_WORKERS="${EVOLVE_WORKERS:-32}"
+# loop._baseline_control_rows).
+#
+# DEFAULTS TO EMPTY, i.e. the --workers flag is OMITTED entirely below. It used to hardcode 32,
+# which meant this script always overrode `evolve`'s own sizing -- the very thing that made the
+# auto-detection path unreachable. `evolve --workers` now defaults to None and derives the value
+# from the container's real CPU budget (cgroup quota / CPU affinity / MERIDIA_CPU_BUDGET, see
+# src/meridia/utils/cpu.py), which is strictly better informed than a number hardcoded here
+# against a plan that can be resized without anyone editing this file. Set it to pin an explicit
+# value; the startup "CPU inventory" log line prints os.cpu_count() alongside both the detected
+# budget and the resolved widths, so any mismatch is visible in the deploy log either way.
+EVOLVE_WORKERS="${EVOLVE_WORKERS:-}"
 EVOLVE_EXTRA_ARGS="${EVOLVE_EXTRA_ARGS:-}"
 STATE_REPO="${STATE_REPO:?STATE_REPO env var is required (owner/repo)}"
 STATE_RELEASE_TAG="${STATE_RELEASE_TAG:-evolve-state}"
@@ -71,7 +76,13 @@ RUN_MODE="${RUN_MODE:-noop}"
 # shellcheck source=scripts/lib_read_only_assets.sh
 . "$(dirname "$0")/lib_read_only_assets.sh"
 
-echo "[run_evolve_job] starting: generations=${EVOLVE_GENERATIONS} population=${EVOLVE_POPULATION} model=${EVOLVE_MODEL} workers=${EVOLVE_WORKERS} run_mode=${RUN_MODE}"
+# MERIDIA_CPU_BUDGET / MERIDIA_CPU_SCALING are read straight from os.environ by the process (see
+# src/meridia/utils/cpu.py and src/meridia/evolution/concurrency.py), so they need no plumbing
+# here beyond NOT being clobbered -- this script scrubs nothing and `exec bash` above passes the
+# whole environment through to the other RUN_MODE scripts. Echoed so a stray Railway service
+# variable is visible in the deploy log before the run rather than only in evolve's own startup
+# line; "unset" is the normal, intended state for both.
+echo "[run_evolve_job] starting: generations=${EVOLVE_GENERATIONS} population=${EVOLVE_POPULATION} model=${EVOLVE_MODEL} workers=${EVOLVE_WORKERS:-auto-detect} run_mode=${RUN_MODE} MERIDIA_CPU_BUDGET=${MERIDIA_CPU_BUDGET:-unset} MERIDIA_CPU_SCALING=${MERIDIA_CPU_SCALING:-unset}"
 
 # --- 0. Run gate: a deployment only runs evolve (or a replay) when explicitly armed -------------
 # Every deployment of this job service runs this entrypoint, so without this gate, deploying a
@@ -245,6 +256,14 @@ if [ "${EVOLVE_FRESH_START}" = "1" ]; then
     FRESH_START_FLAG="--fresh-start"
 fi
 
+# Omitted entirely when EVOLVE_WORKERS is unset/empty, so `evolve --workers` keeps its own None
+# default and auto-detects. Passing `--workers ""` instead would be a parse error, and passing a
+# hardcoded number would defeat the detection this exists to enable.
+WORKERS_FLAG=""
+if [ -n "${EVOLVE_WORKERS}" ]; then
+    WORKERS_FLAG="--workers ${EVOLVE_WORKERS}"
+fi
+
 meridia evolve \
     --generations "${EVOLVE_GENERATIONS}" \
     --population "${EVOLVE_POPULATION}" \
@@ -256,7 +275,7 @@ meridia evolve \
     --pricing-config "${PRICING_CONFIG}" \
     --selection-config "${SELECTION_CONFIG}" \
     --seed "${EVOLVE_SEED}" \
-    --workers "${EVOLVE_WORKERS}" \
+    ${WORKERS_FLAG} \
     ${FRESH_START_FLAG} \
     ${EVOLVE_EXTRA_ARGS} &
 EVOLVE_PID=$!

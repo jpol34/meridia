@@ -56,6 +56,30 @@ def test_railway_replay_budgets_config_parses_and_is_distinct_from_railway_evolv
     )
 
 
+def test_every_shipped_config_ships_cpu_scaling_fixed():
+    """`cpu_scaling.mode: auto` re-derives every pool width from the container's detected CPU
+    budget at startup. Flipping any shipped config to it is gated on a real deploy plus the
+    RUN_MODE=benchmark sweep described in configs/budgets.railway.yaml -- not on a config edit --
+    so a careless flip must fail here rather than silently change a live run's concurrency (and,
+    through contention against funnel.yaml's flat per_star_timeout_seconds, its promotion
+    statistics)."""
+    for name in ("budgets.yaml", "budgets.railway.yaml", "budgets.railway_replay.yaml"):
+        budgets = load_budgets(_REPO_ROOT / "configs" / name)
+        assert budgets.cpu_scaling.mode == "fixed", f"{name} ships mode={budgets.cpu_scaling.mode}"
+
+
+def test_concurrency_dials_reject_zero_at_parse_time():
+    """Every construction site wraps these in a defensive `max(1, ...)`, but the model itself had
+    no floor -- so a `0` in YAML was representable and silently meant "1" at some sites while
+    being a hard ValueError at others. Rejected where the error can name the mistake."""
+    import pytest
+    from pydantic import ValidationError
+
+    for field in ("max_concurrent_candidates", "max_concurrent_evaluations_per_candidate"):
+        with pytest.raises(ValidationError):
+            Budgets(**{field: 0})
+
+
 def test_tracker_allows_call_under_budget(tmp_path):
     store = _store(tmp_path)
     budgets = Budgets(max_external_spend_usd=10.0, max_llm_calls_per_generation=5)

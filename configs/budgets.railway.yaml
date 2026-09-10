@@ -76,3 +76,30 @@ reliability_check_max_seconds: 2000.0
 # no-baseline) code path.
 promotion_reliability_gate_max_seconds: 1200.0
 promotion_reliability_gate_n_stars: 15
+# Whether the concurrency dials above are re-derived at startup from the container's REAL CPU
+# budget (cgroup quota / CPU affinity / MERIDIA_CPU_BUDGET -- see src/meridia/utils/cpu.py)
+# rather than used verbatim. This is the file where that actually matters: os.cpu_count() inside
+# a Railway container reports the HOST's cores, not the plan's 32 vCPU, so every number above is
+# hand-maintained against a limit nothing in the process can currently see.
+#
+# Shipped `fixed` on purpose -- this lands as a behavior no-op. Under `fixed`, utils/cpu.py is
+# never even consulted and the scalars above are used exactly as written.
+#
+# INTENDED PHASE 2 FOLLOW-UP, NOT ENABLED HERE:
+#
+#   cpu_scaling:
+#     mode: auto
+#     reserved_cpus: 2                             # orchestrator + `serve` sidecar + snapshot loop
+#     utilization: 1.0
+#     benchmark_validated_evals_per_candidate: 4   # today's value; a CEILING, never a target
+#     max_total_workers: 48
+#
+# That flip is gated on a real deploy plus the RUN_MODE=benchmark sweep described in the
+# max_concurrent_evaluations_per_candidate comment above -- it is not a config edit anyone should
+# make on reasoning alone. Note what `auto` would and would not do even then: it may raise the
+# output-NEUTRAL dials (candidate-level concurrency, the baseline and bootstrap pool widths)
+# freely, but it can only ever hold or LOWER max_concurrent_evaluations_per_candidate, and never
+# above benchmark_validated_evals_per_candidate -- which a human raises after that sweep, never
+# detection. Rollback is a service variable (MERIDIA_CPU_SCALING=fixed), not a redeploy.
+cpu_scaling:
+  mode: fixed

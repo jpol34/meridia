@@ -44,6 +44,7 @@ from meridia.evolution.archive import (
 from meridia.evolution.budgets import Budgets, BudgetTracker
 from meridia.evolution.carry_over import carry_over_archive
 from meridia.evolution.champion_reeval import reevaluate_champion
+from meridia.evolution.concurrency import CPU_SCALING_ENV_VAR, resolve_concurrency
 from meridia.evolution.context import (
     format_recall_delta,
     monotonicity_warning,
@@ -89,6 +90,7 @@ from meridia.llm.prompts import (
 from meridia.llm.provider import LLMProvider, estimate_cost_usd
 from meridia.sandbox.pool import CandidateWorkerPool
 from meridia.sandbox.validate import validate_candidate_source
+from meridia.utils.cpu import CPU_BUDGET_ENV_VAR, detect_cpu_budget
 from meridia.utils.filelock import lock_is_stale
 
 BASELINE_SOURCE_DESCRIPTION = (
@@ -605,6 +607,11 @@ def _evaluate_one_candidate(
     run_id: str,
     star_cache: _PreparedStarCache,
     property_check_config: PropertyCheckConfig | None = None,
+    *,
+    # Keyword-only and placed last so the long positional call from `_run_evolution_locked`'s
+    # executor.submit is untouched. `None` = fall back to the raw budget, preserving every
+    # existing caller (tests included) that doesn't pass it.
+    max_concurrent_evaluations: int | None = None,
 ) -> _CandidateEvalResult:
     """One full candidate lifecycle: build prompt from the slot's sampled (parent, inspiration)
     archive representatives, call the LLM (with bounded repair retries), run the staged funnel,
@@ -895,7 +902,9 @@ def _evaluate_one_candidate(
     sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
     with CandidateWorkerPool(
         source_code,
-        budgets.max_concurrent_evaluations_per_candidate,
+        max_concurrent_evaluations
+        if max_concurrent_evaluations is not None
+        else budgets.max_concurrent_evaluations_per_candidate,
         tmp_dir_root=sandbox_tmp_root,
     ) as pool:
         funnel_result = run_funnel(
@@ -1041,6 +1050,8 @@ def _resume_one_candidate(
     run_id: str,
     star_cache: _PreparedStarCache,
     property_check_config: PropertyCheckConfig | None = None,
+    *,
+    max_concurrent_evaluations: int | None = None,  # see _evaluate_one_candidate's own comment
 ) -> _CandidateEvalResult:
     """Resumes an orphaned `status='pending'` candidate left behind by a crashed prior attempt at
     this exact generation: reuses its existing `candidate_id`/`source_code`/`hypothesis` (no new
@@ -1094,7 +1105,9 @@ def _resume_one_candidate(
     sandbox_tmp_root = Path(cache_dir) / "sandbox_tmp" if cache_dir is not None else None
     with CandidateWorkerPool(
         source_code,
-        budgets.max_concurrent_evaluations_per_candidate,
+        max_concurrent_evaluations
+        if max_concurrent_evaluations is not None
+        else budgets.max_concurrent_evaluations_per_candidate,
         tmp_dir_root=sandbox_tmp_root,
     ) as pool:
         funnel_result = run_funnel(
@@ -1671,7 +1684,7 @@ def run_evolution(
     fresh_start: bool = False,
     resume: bool = False,
     no_carry_over: bool = False,
-    baseline_workers: int = 1,
+    baseline_workers_override: int | None = None,
 ) -> EvolutionSummary:
     """Thin wrapper around `_run_evolution_locked`: resolves the `run_id` (a fresh `uuid4()`, or
     -- under `resume=True` -- the most recent UNFINISHED prior run whose (manifest_hash, seed,
@@ -1684,14 +1697,20 @@ def run_evolution(
     silently fall through to a fresh run on a scope mismatch. Raises `RunAlreadyInProgressError`
     if another invocation already holds the target `run_id`'s lock.
 
-    `baseline_workers`: process-pool size for the one-time BLS baseline benchmark
+    `baseline_workers_override`: process-pool size for the one-time BLS baseline benchmark
     (`ensure_baseline_rows`) ONLY -- unrelated to candidate funnel evaluation's own concurrency
-    (`Budgets.max_concurrent_candidates`/`max_concurrent_evaluations_per_candidate`). Defaults to
-    1 (fully serial) to match `ensure_baseline_rows`'s own default and avoid changing behavior for
-    any caller that doesn't pass this explicitly; `cli/main.py`'s `evolve` command passes its own
-    `--workers` (default `os.cpu_count()`) here -- see that flag's docstring for why this
-    parameter exists (found 2026-09-08: this command never exposed a `--workers` flag, so every
-    `evolve` run's baseline pass silently ran fully serial across the whole manifest)."""
+    (`Budgets.max_concurrent_candidates`/`max_concurrent_evaluations_per_candidate`). `None` (the
+    default) means "let `concurrency.py::resolve_concurrency` decide": 1 under `cpu_scaling.mode:
+    fixed`, matching `ensure_baseline_rows`'s own default so no existing caller's behavior
+    changes, or the detected CPU budget under `mode: auto`. `cli/main.py`'s `evolve --workers`
+    passes an explicit value here to override that. `0` is treated as unset, not as a literal
+    zero-worker request.
+
+    Named `..._override` rather than `baseline_workers` on purpose: it used to default to
+    `os.cpu_count() or 4` at the CLI layer and was therefore ALWAYS set, which is exactly what
+    made the auto-detection path unreachable for the baseline pass (found 2026-09-08: `evolve`
+    had no `--workers` flag at all before that, so the pass ran fully serial across the whole
+    manifest regardless of available cores)."""
     if resume and fresh_start:
         raise ValueError("resume and fresh_start are mutually exclusive")
 
@@ -1844,7 +1863,7 @@ def run_evolution(
             start_generation=start_generation,
             manifest_hash=manifest_hash,
             funnel_config_hash=funnel_config_hash,
-            baseline_workers=baseline_workers,
+            baseline_workers_override=baseline_workers_override,
         )
 
 
@@ -1869,7 +1888,7 @@ def _run_evolution_locked(
     manifest_hash: str,
     funnel_config_hash: str,
     no_carry_over: bool = False,
-    baseline_workers: int = 1,
+    baseline_workers_override: int | None = None,
     property_check_config: PropertyCheckConfig | None = None,
 ) -> EvolutionSummary:
     """Archive-driven selection (see evolution/archive.py): every stage3-passing candidate joins
@@ -1919,13 +1938,31 @@ def _run_evolution_locked(
                 except Exception:
                     pass
 
-    # Startup CPU inventory. `evolve`'s --workers default falls back to os.cpu_count(), and inside
-    # a container that call reports the HOST's core count, not the plan's vCPU limit -- so a
-    # Railway job can silently size its process pools for a machine it does not actually have.
-    # Nothing here reads or acts on the number (it is a log line, not a decision); it exists so
-    # that whether this is really happening on the 32-vCPU plan is answerable from a deploy log
-    # instead of by guessing, before anything is changed on the strength of the guess.
-    _log(f"CPU inventory: os.cpu_count()={os.cpu_count()} baseline_workers={baseline_workers}")
+    # Resolve every pool width for this run, ONCE, before anything is sized. Under the shipped
+    # configs (all `cpu_scaling.mode: fixed`) this returns the config scalars verbatim without
+    # reading `cpu` at all, so it is a behavior no-op until someone deliberately flips a config
+    # or sets MERIDIA_CPU_SCALING=auto. See evolution/concurrency.py for why the result is
+    # threaded through explicit locals instead of being folded back into `budgets`.
+    cpu_budget = detect_cpu_budget()
+    resolved = resolve_concurrency(
+        budgets,
+        population,
+        cpu_budget,
+        baseline_workers_override=baseline_workers_override,
+    )
+
+    # Startup CPU inventory. `os.cpu_count()` inside a container reports the HOST's core count,
+    # not the plan's vCPU limit -- so a Railway job can silently size its process pools for a
+    # machine it does not actually have. The `usable=` half is the answer to that (see
+    # utils/cpu.py); the os.cpu_count() half is kept so the two can be compared directly in a
+    # deploy log, which is the whole point of the line.
+    _log(
+        f"CPU inventory: os.cpu_count()={os.cpu_count()} "
+        f"baseline_workers={resolved.baseline_workers} "
+        f"detected[{cpu_budget.describe()}] resolved[{resolved.describe()}]"
+    )
+    for note in resolved.notes:
+        _log(f"  concurrency: {note}")
 
     # Startup echo of the two performance dials that are read straight from the environment
     # rather than from a config file (MERIDIA_BOOTSTRAP_EXECUTOR here, MERIDIA_SHARED_NPZ in
@@ -1944,7 +1981,13 @@ def _run_evolution_locked(
         f"{os.environ.get(_BOOTSTRAP_EXECUTOR_ENV_VAR, 'thread (default)')} "
         f"{_SHARED_NPZ_ENV_VAR}="
         f"{os.environ.get(_SHARED_NPZ_ENV_VAR, '0 (default)')} "
-        f"(shared_npz_enabled={shared_npz_enabled()})"
+        f"(shared_npz_enabled={shared_npz_enabled()}) "
+        # Same arm-parity reasoning, extended to the two CPU-scaling variables: both can change
+        # every pool width in this run and neither appears in any config diff, so a stray value
+        # left on one A/B arm would otherwise be invisible to the per-arm comparison.
+        f"{CPU_BUDGET_ENV_VAR}={os.environ.get(CPU_BUDGET_ENV_VAR, 'unset')} "
+        f"{CPU_SCALING_ENV_VAR}={os.environ.get(CPU_SCALING_ENV_VAR, 'unset')} "
+        f"(resolved mode={resolved.mode})"
     )
 
     tracker = BudgetTracker(budgets, store, pricing, run_id)
@@ -1966,7 +2009,7 @@ def _run_evolution_locked(
         star_cache,
         log=_log,
         fresh_start=fresh_start,
-        max_workers=baseline_workers,
+        max_workers=resolved.baseline_workers,
     )
 
     # Kept separately from champion state (which gets reassigned on promotion) so every
@@ -2039,7 +2082,7 @@ def _run_evolution_locked(
                     baseline_dev_score,
                     star_cache,
                     budgets.max_candidate_runtime_seconds,
-                    budgets.max_concurrent_evaluations_per_candidate,
+                    resolved.max_concurrent_evaluations_per_candidate,
                     log=_log,
                 )
                 for line in carry_report.summary_lines():
@@ -2116,9 +2159,7 @@ def _run_evolution_locked(
     def _shared_bootstrap_executor():
         if not bootstrap_executor_cell:
             bootstrap_executor_cell.append(
-                bootstrap_stack.enter_context(
-                    _bootstrap_executor(max(1, budgets.max_concurrent_candidates))
-                )
+                bootstrap_stack.enter_context(_bootstrap_executor(resolved.bootstrap_workers))
             )
         return bootstrap_executor_cell[0]
 
@@ -2270,7 +2311,7 @@ def _run_evolution_locked(
             direction_by_slot=direction_by_slot,
         )
 
-        with ThreadPoolExecutor(max_workers=max(1, budgets.max_concurrent_candidates)) as executor:
+        with ThreadPoolExecutor(max_workers=resolved.max_concurrent_candidates) as executor:
             # Orphans first (by id, i.e. oldest crashed attempt first -- see
             # get_orphaned_pending_candidates), then fresh slots by slot index -- a fixed,
             # reproducible submission order independent of what `population` happened to be in the
@@ -2292,6 +2333,7 @@ def _run_evolution_locked(
                     run_id,
                     star_cache,
                     property_check,
+                    max_concurrent_evaluations=resolved.max_concurrent_evaluations_per_candidate,
                 )
                 for orphan in orphans
             ] + [
@@ -2321,6 +2363,7 @@ def _run_evolution_locked(
                     run_id,
                     star_cache,
                     property_check,
+                    max_concurrent_evaluations=resolved.max_concurrent_evaluations_per_candidate,
                 )
                 for slot, parent, inspiration, diverge in slot_draws
             ]
@@ -2517,6 +2560,14 @@ def _run_evolution_locked(
                         q=selection.q,
                         star_cache=star_cache,
                         max_candidate_runtime_seconds=budgets.max_candidate_runtime_seconds,
+                        # Deliberately RAW `budgets.*`, not `resolved.*` (see
+                        # evolution/concurrency.py): this path runs after the candidate executor
+                        # has already closed, on an otherwise-idle box, and is not exercised by
+                        # the RUN_MODE=benchmark harness that gates the evals-per-candidate knob.
+                        # It also calls run_funnel with no `pool=`, so it falls through to
+                        # _InlineSandboxPool under the same flat per_star_timeout_seconds --
+                        # changing its concurrency would be an ungated change to a
+                        # promotion-relevant output.
                         max_concurrent_evaluations=max(1, budgets.max_concurrent_candidates),
                         baseline_dev_score=baseline_dev_score,
                         standard_eval_seed_count=funnel_config.stage3_injection_seeds,
@@ -2703,6 +2754,9 @@ def _run_evolution_locked(
                                 gen,
                                 star_cache,
                                 budgets.max_candidate_runtime_seconds,
+                                # Deliberately RAW `budgets.*`, not `resolved.*` -- same reasoning
+                                # as the resolve_near_tie call above: post-executor, benchmark-
+                                # ungated, and pool-less run_funnel under the same flat timeout.
                                 max(1, budgets.max_concurrent_candidates),
                                 baseline_dev_score,
                             )
@@ -2790,7 +2844,7 @@ def _run_evolution_locked(
                 funnel_config.per_star_timeout_seconds,
                 budgets.reliability_check_max_seconds,
                 star_cache=star_cache,
-                workers=budgets.max_concurrent_evaluations_per_candidate,
+                workers=resolved.max_concurrent_evaluations_per_candidate,
             )
             if reliability_report is not None:
                 persist_reliability_check(store, run_id, reliability_report)

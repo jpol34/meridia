@@ -123,6 +123,15 @@ skip_duplicate_candidates: true
 # for the real OS-process ceiling (default 4 x 2 = 8) -- kept modest since budget/crash-rate
 # accounting gets coarser under concurrency (see evolution/funnel.py's _run_stage docstring).
 max_concurrent_evaluations_per_candidate: 2
+# Whether the three concurrency dials above are re-derived at startup from the container's real
+# CPU budget (cgroup quota / CPU affinity / MERIDIA_CPU_BUDGET -- see src/meridia/utils/cpu.py)
+# instead of used verbatim. `fixed` means used verbatim: this block is inert and nothing about a
+# run changes. Local dev is not a container and os.cpu_count() is already correct here, so there
+# is nothing for `auto` to discover on this box -- it stays fixed. See
+# src/meridia/evolution/concurrency.py for why max_concurrent_evaluations_per_candidate can only
+# ever be LOWERED by auto mode and never raised (it is the one dial that is not output-neutral).
+cpu_scaling:
+  mode: fixed
 # Phase 5.0 (docs/ROADMAP.md): dedicated overall wall-clock budget for
 # evaluation/reliability_check.py's whole VALIDATION-split battery pass (loop.py's end-of-run
 # hook and `meridia reliability-check`'s manual CLI call both use this). Previously this reused

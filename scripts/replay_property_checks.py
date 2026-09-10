@@ -59,6 +59,8 @@ _PER_STAR_TIMEOUT_SECONDS = 20.0
 # out-of-process sandbox subprocess calls per candidate; each item is independent (its own
 # subprocess), so within-candidate concurrency is safe and is the main lever on total replay
 # wall time (each subprocess pays ~5s of interpreter/numpy/scipy/astropy import overhead).
+# Left as-is by the dynamic CPU-scaling change: an offline replay script, not part of an
+# `evolve` run's fan-out.
 _CONCURRENCY = min(8, os.cpu_count() or 4)
 
 # Import-compat shim: this repo was renamed `transitforge` -> `meridia` mid-archive (see

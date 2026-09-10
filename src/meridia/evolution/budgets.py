@@ -3,14 +3,51 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from meridia.evolution.store import EvolutionStore
 from meridia.llm.provider import estimate_cost_usd
 
 _CHARS_PER_TOKEN_ESTIMATE = 4  # conservative floor for English/Python text
+
+
+class CpuScaling(BaseModel):
+    """How (and whether) the concurrency dials below are re-derived from the container's ACTUAL
+    CPU budget at startup -- see `evolution/concurrency.py::resolve_concurrency`, the only
+    consumer.
+
+    `mode="fixed"` (the default, and what all three shipped configs use today) means the dials are
+    used verbatim: this block is inert and `utils/cpu.py` is never even consulted. `mode="auto"`
+    re-derives them from `detect_cpu_budget()`.
+
+    The asymmetry between the knobs matters and is deliberate. `max_concurrent_candidates` and the
+    baseline/bootstrap pool widths are output-INVARIANT -- they change wall clock only -- so auto
+    mode may raise them freely. `max_concurrent_evaluations_per_candidate` is NOT: raising it
+    raises CPU contention, which inflates the in-worker `elapsed_seconds` that
+    `configs/funnel.yaml::per_star_timeout_seconds` compares against a flat 20s, which turns real
+    evaluations into `crashed` rows feeding recall -> F(q) -> pAUC -> the promotion bootstrap.
+    Auto mode may therefore only ever LOWER that knob, and never past
+    `benchmark_validated_evals_per_candidate` -- which is raised by a human editing config after
+    the RUN_MODE=benchmark sweep described in `configs/budgets.railway.yaml`, never by detection.
+    """
+
+    mode: Literal["fixed", "auto"] = "fixed"
+    # Cores held back from the derived budget for everything that is not a sandbox worker: the
+    # orchestrator process itself, the `meridia serve` sidecar, and the state-snapshot loop.
+    reserved_cpus: int = Field(default=2, ge=0)
+    # Fraction of what remains after `reserved_cpus` to actually claim. 1.0 = claim it all.
+    utilization: float = Field(default=1.0, gt=0.0, le=1.0)
+    # Ceiling on `max_concurrent_evaluations_per_candidate` that a real in-container benchmark
+    # sweep has shown does NOT raise the at-or-above-timeout evaluation count. None = trust the
+    # configured value as its own ceiling. Auto mode never raises this on its own.
+    benchmark_validated_evals_per_candidate: int | None = Field(default=None, ge=1)
+    # Hard cap on `candidates * evals_per_candidate` -- the real OS-process ceiling, checked after
+    # both are derived so a large CPU budget can't multiply out past what memory allows
+    # (sandbox/pool.py's 512MB-per-worker default RSS).
+    max_total_workers: int | None = Field(default=None, ge=1)
 
 
 class Budgets(BaseModel):
@@ -56,7 +93,11 @@ class Budgets(BaseModel):
     # bounded to leave headroom for the OS/MAST network calls rather than firing all of
     # `population` at once. Not tied to generations, which stay strictly sequential (each
     # depends on the previous generation's actual promotion decision).
-    max_concurrent_candidates: int = 4
+    # `ge=1`: every construction site already wraps this in a defensive `max(1, ...)` before
+    # handing it to a ThreadPoolExecutor/pool, but the model itself had no floor, so a `0` in YAML
+    # was representable and silently meant "1" at some sites and would have crashed others.
+    # Rejected at parse time instead, where the error names the actual mistake.
+    max_concurrent_candidates: int = Field(default=4, ge=1)
     # Nothing stops the LLM from proposing a candidate whose source is identical (or
     # near-identical after whitespace normalization) to one already tried earlier in the run --
     # the recent-candidates prompt content only shows a handful of recent attempts, so a repeat
@@ -77,7 +118,10 @@ class Budgets(BaseModel):
     # targets) -- kept modest, not maxed to cpu_count(), since this is the riskiest of the
     # wall-clock-reduction dials (budget/crash-rate accounting gets coarser under concurrency, see
     # evolution/funnel.py's _run_stage docstring).
-    max_concurrent_evaluations_per_candidate: int = 2
+    max_concurrent_evaluations_per_candidate: int = Field(default=2, ge=1)  # ge=1: see above
+    # How the three concurrency dials above are (or, by default, are not) re-derived from the
+    # container's real CPU budget at startup. Ships `mode="fixed"` everywhere, i.e. inert.
+    cpu_scaling: CpuScaling = CpuScaling()
 
 
 def load_budgets(path: Path) -> Budgets:
