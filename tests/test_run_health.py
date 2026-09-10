@@ -180,6 +180,10 @@ def test_champion_reeval_clean_gap_surfaced_not_flagged_when_nonnegative(store, 
         "mh:fh:42", "sig-champ", 5, 0.60, 0.1, None, None, None, 100, "active", 1, "run1"
     )
     store.update_archive_reeval(archive_id, reeval_fitness=0.61, reeval_candidate_id=5)
+    # Phase 5.5-A3: champion resolution is now promotion-gate-verified (get_resumable_champion),
+    # not Archive.best()'s fitness-argmax -- a `generations` row recording candidate 5 as the
+    # actual promoted champion is required for it to resolve here.
+    store.insert_generation("run1", 1, 5, 0.60, 0.60, True, 1, None)
 
     report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
     assert report.champion_reeval.state == "ok"
@@ -204,6 +208,7 @@ def test_champion_reeval_negative_gap_flagged(store, db_path):
         "mh:fh:42", "sig-champ", 5, 0.60, 0.1, None, None, None, 100, "active", 1, "run1"
     )
     store.update_archive_reeval(archive_id, reeval_fitness=0.40, reeval_candidate_id=5)
+    store.insert_generation("run1", 1, 5, 0.60, 0.60, True, 1, None)
 
     report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
     assert report.champion_reeval.state == "ok"
@@ -233,6 +238,9 @@ def test_champion_reeval_stale_after_representative_swap_flagged(store, db_path)
     store.update_archive_reeval(archive_id, reeval_fitness=0.55, reeval_candidate_id=5)
     # Grid-mode representative swap: a new (higher-fitness) candidate becomes the representative.
     store.update_archive_representative(archive_id, candidate_id=9, source_len=50, fitness=0.71)
+    # The promotion-gate-verified champion is now candidate 9 (the swapped-in representative) --
+    # its `generations` row is what champion resolution follows, per Phase 5.5-A3.
+    store.insert_generation("run1", 1, 9, 0.71, 0.71, True, 1, None)
 
     report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
     assert report.champion_reeval.state == "stale"
@@ -257,12 +265,74 @@ def test_champion_reeval_persisted_failure_flagged(store, db_path):
         "mh:fh:42", "sig-champ", 5, 0.60, 0.1, None, None, None, 100, "active", 1, "run1"
     )
     store.update_archive_reeval_status(archive_id, "error")
+    store.insert_generation("run1", 1, 5, 0.60, 0.60, True, 1, None)
 
     report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
     assert report.champion_reeval.state == "failed"
     assert report.champion_reeval.detail == "error"
     assert any("REEVAL FAILED" in f for f in report.flags)
     assert "REEVAL FAILED" in format_report(report)
+
+
+def test_champion_reeval_rejected_high_fitness_candidate_is_not_champion(store, db_path):
+    """Phase 5.5-A3 (docs/ROADMAP.md): a candidate whose promotion attempt was explicitly
+    REJECTED but still has the highest archive fitness (exactly what `archive.py::Archive.best()`
+    would return as "the champion") must not be what `analyze-run`'s champion-reeval status is
+    computed against -- it has no reeval at all, so this must report 'never_attempted', not
+    surface the rejected candidate's (nonexistent) reeval state as if it were the champion's."""
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "smoke",
+        42,
+        manifest_hash="mh",
+        funnel_config_hash="fh",
+    )
+    rejected_id = store.insert_candidate(1, None, "hyp", "code", "stage3")
+    store.insert_archive_entry(
+        "mh:fh:42",
+        "sig-rejected",
+        rejected_id,
+        0.99,
+        0.1,
+        0.9,
+        None,
+        None,
+        100,
+        "active",
+        1,
+        "run1",
+    )
+    store.insert_promotion_attempt(
+        "run1",
+        1,
+        rejected_id,
+        None,
+        0.99,
+        0.5,
+        0.49,
+        0.05,
+        True,
+        True,
+        0.01,
+        50,
+        promoted=False,
+        pauc_regression_flagged=True,
+    )
+    # Rejected -> never became champion, so no `generations` row ever points at it.
+    store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, None)
+    store.insert_generation("run1", 1, None, 0.5, 0.1, False, 1, None)
+    # A reeval was in fact recorded against the REJECTED candidate's archive row -- if champion
+    # resolution wrongly fell back to Archive.best(), this would surface as a bogus "ok" gap.
+    archive_id = store.get_active_archive("mh:fh:42")[0]["archive_id"]
+    store.update_archive_reeval(archive_id, reeval_fitness=0.98, reeval_candidate_id=rejected_id)
+
+    report = build_run_health_report(db_path, "run1", llm_max_output_tokens=8000)
+    assert report.champion_reeval.state == "never_attempted"
+    assert not any("REEVAL" in f for f in report.flags)
 
 
 def test_champion_reeval_never_attempted_not_flagged(store, db_path):

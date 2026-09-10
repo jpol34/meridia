@@ -5,7 +5,11 @@ import threading
 
 import pytest
 
-from meridia.evolution.store import EvolutionStore
+from meridia.evolution.store import (
+    EvolutionStore,
+    resolve_champion_candidate_id_readonly,
+    resolve_verified_champion,
+)
 
 
 @pytest.fixture
@@ -597,6 +601,83 @@ def test_get_resumable_champion_scoped_by_funnel_config_hash(store):
 
     assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-b") is None
     assert store.get_resumable_champion("manifest-hash-a", 42, "funnel-hash-a") is not None
+
+
+# --------------------------------------------------------------------- Phase 5.5-A3: a
+# promotion-gate-REJECTED candidate must never resolve as "the champion" (reproduces the
+# candidate_id=245 incident, docs/ROADMAP.md Phase 5.5: a rejected promotion_attempts row
+# (promoted=0, fpr_regression_flagged=1) was still treated as "the champion" everywhere real-data
+# validation resolved it via Archive.best() -- fitness-argmax over the archive, which ignores
+# promotion_attempts entirely).
+
+
+def test_rejected_candidate_with_highest_archive_fitness_is_not_the_resumable_champion(store):
+    """The archive row (status='active', high fitness) is exactly what `Archive.best()` would
+    return as "the champion" -- the bug this phase fixes. `get_resumable_champion` must ignore
+    it entirely: no `generations` row ever recorded this candidate as champion (because it was
+    never promoted), which is the actual promotion-gate-verified signal."""
+    store.insert_run(
+        "run1",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "fake-model",
+        "smoke",
+        42,
+        "manifest-hash-245",
+        "funnel-hash-245",
+    )
+    rejected_candidate = store.insert_candidate(1, None, "hyp-rejected", "code-rejected", "stage3")
+    # High-fitness archive entry -- Archive.best() (plain fitness-argmax) would return this.
+    store.insert_archive_entry(
+        "manifest-hash-245:funnel-hash-245:42",
+        "sig-rejected",
+        rejected_candidate,
+        0.99,  # highest fitness in the archive
+        0.1,
+        0.9,
+        0.8,
+        None,
+        100,
+        "active",
+        1,
+        "run1",
+    )
+    # The promotion gate rejected it -- exactly candidate 245's real shape.
+    store.insert_promotion_attempt(
+        "run1",
+        1,
+        rejected_candidate,
+        None,
+        0.99,
+        0.5,
+        0.49,
+        0.05,
+        True,
+        True,
+        0.01,
+        50,
+        promoted=False,
+        pauc_regression_flagged=True,
+    )
+    # Because it was rejected, `run_evolution`'s promotion block never reassigns
+    # champion_candidate_id -- gen 0/1's `generations` rows both keep it at None (still baseline).
+    store.insert_generation("run1", 0, None, 0.5, 0.1, False, 0, None, champion_dev_score=0.3)
+    store.insert_generation("run1", 1, None, 0.5, 0.1, False, 1, None, champion_dev_score=0.3)
+
+    assert store.get_resumable_champion("manifest-hash-245", 42, "funnel-hash-245") is None
+
+    champion = resolve_verified_champion(store, "manifest-hash-245:funnel-hash-245:42", seed=42)
+    assert champion.is_baseline is True
+    assert champion.candidate_id is None
+    assert champion.candidate_id != rejected_candidate
+
+    assert (
+        resolve_champion_candidate_id_readonly(
+            store._conn, "manifest-hash-245", 42, "funnel-hash-245"
+        )
+        is None
+    )
 
 
 def test_archive_scope_key_seed_migration_backfills_and_evicts(tmp_path):

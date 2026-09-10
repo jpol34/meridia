@@ -9,6 +9,7 @@ import numpy as np
 from meridia.dashboard.queries import _connect, load_promotion_attempts
 from meridia.evolution.archive import ACTIVE_STATUS, BASELINE_STATUS
 from meridia.evolution.champion_reeval import ReevalGapStatus, classify_reeval_gap
+from meridia.evolution.store import resolve_champion_candidate_id_readonly
 from meridia.llm.provider import estimate_cost_usd
 
 # Read-only queries computing deterministic run-health signals from the evolution DB, shared by
@@ -415,24 +416,41 @@ def _scope_key(conn: sqlite3.Connection, run_id: str) -> str | None:
     return f"{row['manifest_hash']}:{row['funnel_config_hash']}:{row['seed']}"
 
 
-def _champion_reeval_status(conn: sqlite3.Connection, scope_key: str | None) -> ReevalGapStatus:
+def _champion_reeval_status(conn: sqlite3.Connection, run_id: str) -> ReevalGapStatus:
     """Phase 5.0 (docs/ROADMAP.md): the champion re-evaluation gap/status for `analyze-run`.
-    Resolves "the champion" the same way `archive.py::Archive.best()` does -- the sampleable
-    (active or baseline, never reference/evicted) entry with the highest fitness, ties broken by
-    signature -- via a direct read-only SQL query rather than opening a write-capable
+
+    Phase 5.5-A3 (docs/ROADMAP.md): resolves "the champion" via the SAME promotion-gate-verified
+    rule `evolution/store.py::get_resumable_champion` uses (the most recent
+    `generations.champion_candidate_id` ever recorded for this exact scope identity) -- NOT
+    `archive.py::Archive.best()`'s fitness-argmax (the sampleable entry with the highest
+    fitness), which ignores `promotion_attempts` entirely and can surface a candidate the
+    promotion gate explicitly rejected. Reimplemented against this read-only connection via
+    `resolve_champion_candidate_id_readonly` rather than opening a write-capable
     EvolutionStore/Archive against a potentially-live evolve.db (same reasoning as
-    `_total_cost_usd`'s docstring). Returns `ReevalGapStatus(state='never_attempted')` if there is
-    no scope_key (legacy pre-hash-migration run) or no sampleable archive row at all (nothing
-    seeded into this scope yet) -- distinct from a real archive row that has simply never been
-    re-evaluated, but reported identically since there is nothing more to say in either case."""
-    if scope_key is None:
+    `_total_cost_usd`'s docstring). Returns `ReevalGapStatus(state='never_attempted')` if the run
+    predates the hash migration (no manifest_hash/funnel_config_hash to scope by) or there is no
+    archive row for the resolved champion (baseline champion with no seeded baseline row, or a
+    resolved candidate_id whose archive row was since evicted) -- distinct from a real archive
+    row that has simply never been re-evaluated, but reported identically since there is nothing
+    more to say in either case."""
+    run_row = conn.execute(
+        "SELECT manifest_hash, funnel_config_hash, seed FROM runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if run_row is None or run_row["manifest_hash"] is None or run_row["funnel_config_hash"] is None:
         return ReevalGapStatus(state="never_attempted")
+    manifest_hash = run_row["manifest_hash"]
+    funnel_config_hash = run_row["funnel_config_hash"]
+    seed = run_row["seed"]
+    scope_key = f"{manifest_hash}:{funnel_config_hash}:{seed}"
+    champion_candidate_id = resolve_champion_candidate_id_readonly(
+        conn, manifest_hash, seed, funnel_config_hash
+    )
     row = conn.execute(
         "SELECT candidate_id, fitness, reeval_fitness, reeval_pauc, reeval_candidate_id, "
         "       reeval_status "
-        "FROM archive WHERE scope_key = ? AND status IN (?, ?) "
+        "FROM archive WHERE scope_key = ? AND status IN (?, ?) AND candidate_id IS ? "
         "ORDER BY fitness DESC, cluster_signature ASC LIMIT 1",
-        (scope_key, ACTIVE_STATUS, BASELINE_STATUS),
+        (scope_key, ACTIVE_STATUS, BASELINE_STATUS, champion_candidate_id),
     ).fetchone()
     if row is None:
         return ReevalGapStatus(state="never_attempted")
@@ -458,7 +476,7 @@ def build_run_health_report(
         duplicate_evaluation_events = count_duplicate_evaluation_events(conn, run_id)
         top2_parent_share = _top2_parent_share(conn, run_id)
         runtime_percentiles = _runtime_percentiles(conn, run_id)
-        champion_reeval = _champion_reeval_status(conn, scope_key)
+        champion_reeval = _champion_reeval_status(conn, run_id)
     finally:
         conn.close()
 

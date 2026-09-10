@@ -254,6 +254,79 @@ def test_run_real_planet_recall_sealed_stars_excluded_without_allow_sealed(store
     assert {row.tic_id for row in report_sealed.stars} == {"100", "200"}
 
 
+def test_run_real_planet_recall_rejected_high_fitness_candidate_is_not_champion(store):
+    """Phase 5.5-A3 (docs/ROADMAP.md): reproduces the candidate_id=245 incident -- a candidate
+    whose promotion attempt was explicitly REJECTED but still has the highest archive fitness
+    (exactly what `Archive.best()` would have returned). `run_real_planet_recall` must treat the
+    champion as still the baseline, never score the rejected candidate's source against the real-
+    planet set."""
+    scope_key = "mh:fh:rejected245"
+    manifest_hash, funnel_config_hash, _ = scope_key.split(":", 2)
+    rejected_source = "def detect(): return 0.01  # degenerate fallback"
+    rejected_id = store.insert_candidate(
+        generation=1,
+        parent_id=None,
+        hypothesis="h",
+        source_code=rejected_source,
+        status="stage3",
+        run_id="run-245",
+    )
+    store.insert_archive_entry(
+        scope_key,
+        "sig-rejected",
+        rejected_id,
+        0.99,
+        0.1,
+        0.9,
+        None,
+        None,
+        len(rejected_source),
+        "active",
+        1,
+        "run-245",
+    )
+    store.insert_promotion_attempt(
+        "run-245",
+        1,
+        rejected_id,
+        None,
+        0.99,
+        0.5,
+        0.49,
+        0.05,
+        True,
+        True,
+        0.01,
+        50,
+        promoted=False,
+        pauc_regression_flagged=True,
+    )
+    store.insert_run(
+        "run-245",
+        "2026-01-01T00:00:00",
+        1,
+        1,
+        "claude-sonnet-5",
+        "test",
+        42,
+        manifest_hash=manifest_hash,
+        funnel_config_hash=funnel_config_hash,
+    )
+    store.insert_generation("run-245", 0, None, 0.5, 0.1, False, 0, None)
+    store.insert_generation("run-245", 1, None, 0.5, 0.1, False, 1, None)
+
+    real_planet_set = RealPlanetSet(name="test-set", open=[_real_planet_star("100", 2)], sealed=[])
+
+    report = run_real_planet_recall(
+        store, scope_key, SelectionConfig(), 42, real_planet_set, _light_curve_for, 5.0
+    )
+
+    assert report is not None
+    assert report.champion_is_baseline is True
+    assert report.champion_candidate_id is None
+    assert report.champion_candidate_id != rejected_id
+
+
 def test_run_real_planet_recall_per_star_failure_is_non_fatal(store):
     scope_key = "mh:fh:3"
     store.insert_archive_entry(

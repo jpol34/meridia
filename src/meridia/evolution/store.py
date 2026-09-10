@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -625,6 +626,82 @@ _ARCHIVE_SCOPE_KEY_SEED_MIGRATIONS = [
     "AND status NOT IN ('baseline', 'reference')",
     "CREATE INDEX IF NOT EXISTS idx_archive_scope_key ON archive (scope_key)",
 ]
+
+
+# Phase 5.5 (docs/ROADMAP.md): the promotion-gate-verified champion, as distinct from
+# `archive.py::Archive.best()` (plain fitness-argmax over sampleable archive rows, which ignores
+# `promotion_attempts` entirely -- correct and intentional for PARENT SAMPLING, where exploring
+# from the fittest-known cluster regardless of promotion outcome is a reasonable choice, but wrong
+# for any real-data validation/reporting entry point that means to check "the champion" in the
+# sense a human or a downstream report would mean it). Found live: a candidate whose promotion
+# attempt was explicitly rejected (`promotion_attempts.promoted=0`,
+# `fpr_regression_flagged=1`) still had the highest archive fitness, so every real-data
+# validation entry point that resolved "the champion" via `Archive.best()` was silently
+# validating a candidate the promotion gate had rejected, not the actual champion.
+#
+# `evaluation/holdout.py::select_entrant` is a DELIBERATE, DOCUMENTED EXCEPTION -- do not
+# "fix" it to use this resolution. `docs/ENDPOINT.md`'s preregistered entrant-selection rule is
+# explicitly "the highest-F(q) active archive representative ... whether or not it was ever
+# Tier-2 promoted" -- that IS `Archive(...).best()`, by design, for the sealed holdout
+# comparison, and changing it after the fact would violate the preregistration itself.
+def resolve_champion_candidate_id_readonly(
+    conn: sqlite3.Connection, manifest_hash: str, seed: int, funnel_config_hash: str
+) -> int | None:
+    """Read-only core of `EvolutionStore.get_resumable_champion`, usable against ANY sqlite3
+    connection -- not just this store's own locked write connection -- for callers that
+    deliberately avoid opening a write-capable `EvolutionStore` against a possibly-live
+    `evolve.db` (see `evolution/run_health.py`'s `_total_cost_usd` docstring for why). Returns
+    the most recent non-null `generations.champion_candidate_id` recorded under this exact
+    (manifest_hash, seed, funnel_config_hash) identity, or `None` if no candidate has ever been
+    promoted under it (the champion is still the baseline) -- same convention as
+    `get_resumable_champion`."""
+    rows = conn.execute(
+        "SELECT g.champion_candidate_id "
+        "FROM generations g "
+        "JOIN runs r ON g.run_id = r.run_id "
+        "WHERE r.manifest_hash = ? AND r.seed = ? AND r.funnel_config_hash = ? "
+        "ORDER BY g.id ASC",
+        (manifest_hash, seed, funnel_config_hash),
+    ).fetchall()
+    last_candidate_id: int | None = None
+    for row in rows:
+        if row["champion_candidate_id"] is not None:
+            last_candidate_id = row["champion_candidate_id"]
+    return last_candidate_id
+
+
+@dataclass
+class VerifiedChampion:
+    """The promotion-gate-verified champion for one archive scope, in the (candidate_id,
+    source_code, is_baseline) shape a real-data validation entry point needs to either sandbox
+    the champion's own source or degrade to the trusted baseline. `is_baseline=True` means no
+    candidate has EVER been promoted under this exact scope identity -- the promotion-gate
+    analogue of `ArchiveEntry.is_baseline`, NOT "the fittest archive cluster happens to be the
+    baseline" (which is what `Archive.best().is_baseline` means, and why that method must not be
+    reused for this -- see the module-level note above `resolve_champion_candidate_id_readonly`)."""
+
+    candidate_id: int | None
+    source_code: str | None
+    is_baseline: bool
+
+
+def resolve_verified_champion(store: EvolutionStore, scope_key: str, seed: int) -> VerifiedChampion:
+    """Shared resolve-and-handle-None helper for the real-data validation entry points that need
+    the promotion-gate-verified champion (evaluation/real_planet_recall.py,
+    evaluation/reliability_check.py) -- never `Archive.best()`. `manifest_hash`/
+    `funnel_config_hash` are parsed off `scope_key`'s own leading two segments; `seed` is taken
+    from the caller's own parameter, not `scope_key`'s trailing segment, matching the existing
+    `cli/main.py::to_scope_key.split(":", 2)` convention (a caller-synthesized scope_key's
+    trailing segment is not guaranteed to be the literal seed)."""
+    manifest_hash, funnel_config_hash, _ = scope_key.split(":", 2)
+    resumed = store.get_resumable_champion(manifest_hash, seed, funnel_config_hash)
+    if resumed is None:
+        return VerifiedChampion(candidate_id=None, source_code=None, is_baseline=True)
+    return VerifiedChampion(
+        candidate_id=resumed["candidate_id"],
+        source_code=resumed["source_code"],
+        is_baseline=False,
+    )
 
 
 class EvolutionStore:
