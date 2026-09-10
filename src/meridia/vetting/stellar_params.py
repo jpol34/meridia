@@ -20,8 +20,16 @@ import math
 from dataclasses import dataclass
 from typing import Literal
 
+import numpy as np
+from scipy.special import i0e
+
 # TESS pixel scale. 21 arcsec/pixel is the standard TESS camera plate scale (Ricker et al. 2015).
 TESS_PIXEL_ARCSEC = 21.0
+
+# Effective radius of the photometric aperture, in pixels. SPOC optimal apertures for typical
+# TESS targets run ~4-16 px in area; 1.7 px radius (~9 px area, a 3x3-equivalent) is the round
+# middle. `fpp.py` derives its aperture AREA from this same constant so the two cannot drift.
+TESS_APERTURE_RADIUS_PIXELS = 1.7
 
 # Gaussian approximation to the TESS PSF/PRF core width, in pixels. The real TESS PRF is
 # camera/position dependent and has broad wings; sigma ~ 0.75 px reproduces the commonly quoted
@@ -86,33 +94,135 @@ def solar_default_params(tic_id: str, crowdsap: float | None = None) -> StellarP
 
 
 def psf_flux_weight(separation_pixels: float, sigma_pixels: float = TESS_PSF_SIGMA_PIXELS) -> float:
-    """Fraction of a star's flux that lands on the target's position, as a circular Gaussian PSF
-    evaluated at the star's offset: exp(-sep^2 / (2 sigma^2)).
+    """The Gaussian PSF evaluated AT A POINT `separation_pixels` from the star's centroid:
+    exp(-sep^2 / (2 sigma^2)).
 
-    This is a *relative* weight, not an aperture-integrated fraction: the normalization cancels
-    in `compute_flux_fractions`, which only ever uses ratios of these weights.
+    NOT a flux fraction, and deliberately not used as one -- see `aperture_flux_fraction`, which
+    is what `compute_flux_fractions` calls. Kept public because it is the underlying PSF profile
+    and is useful for reasoning about the core width, but a point evaluation understates a
+    neighbour's aperture contribution catastrophically at a few pixels (it falls off as the PSF
+    peak does, not as the integral over a finite aperture does).
     """
     if sigma_pixels <= 0.0:
         raise ValueError("sigma_pixels must be positive")
     return math.exp(-(float(separation_pixels) ** 2) / (2.0 * float(sigma_pixels) ** 2))
 
 
+def aperture_flux_fraction(
+    separation_pixels: float,
+    sigma_pixels: float = TESS_PSF_SIGMA_PIXELS,
+    aperture_radius_pixels: float = TESS_APERTURE_RADIUS_PIXELS,
+) -> float:
+    """Fraction of one star's TOTAL flux that falls INSIDE the target's circular aperture, for a
+    circular Gaussian PSF whose centroid sits `separation_pixels` from the aperture centre.
+
+    This is the aperture INTEGRAL, not the PSF's value at the aperture centre. The distinction
+    matters enormously: a point evaluation gives an equal-brightness neighbour at 4 px a weight
+    of ~1e-6, which drives its required blend depth above 1.0 and silently zeroes its NTP/NEB
+    scenario -- i.e. it would make NFPP, the module's headline neighbour-contamination gate,
+    structurally unable to fire for most of the searched cone.
+
+    Closed form is the Rice-distribution CDF; evaluated here by quadrature over the radial
+    integral, rewritten with the exponentially scaled Bessel function `i0e` so the integrand
+    stays finite at large offsets:
+
+        f = int_0^R (r / s^2) * exp(-(r - d)^2 / (2 s^2)) * i0e(r d / s^2) dr
+
+    At d = 0 this reduces to 1 - exp(-R^2 / (2 s^2)), the familiar encircled-energy fraction.
+
+    CAVEAT, and it is the load-bearing one for NFPP: a Gaussian has far thinner wings than the
+    real TESS PRF, which is why TRICERATOPS uses a measured PRF. Distant-neighbour flux fractions
+    from this model are therefore LOWER BOUNDS, and NFPP computed from them is optimistic (biased
+    toward declaring a candidate clean) for neighbours beyond a few pixels.
+    """
+    if sigma_pixels <= 0.0:
+        raise ValueError("sigma_pixels must be positive")
+    if aperture_radius_pixels <= 0.0:
+        raise ValueError("aperture_radius_pixels must be positive")
+
+    d = abs(float(separation_pixels))
+    s = float(sigma_pixels)
+    r = np.linspace(0.0, float(aperture_radius_pixels), 512)
+    integrand = (r / s**2) * np.exp(-((r - d) ** 2) / (2.0 * s**2)) * i0e(r * d / s**2)
+    return float(np.clip(np.trapezoid(integrand, r), 0.0, 1.0))
+
+
 def compute_flux_fractions(
     neighbours: list[tuple[float, float]],
     sigma_pixels: float = TESS_PSF_SIGMA_PIXELS,
+    aperture_radius_pixels: float = TESS_APERTURE_RADIUS_PIXELS,
 ) -> list[float]:
-    """X_s for each `(separation_pixels, delta_tmag)` neighbour.
+    """X_s for each `(separation_pixels, delta_tmag)` neighbour: its share of the TOTAL flux in
+    the target's aperture.
 
-    Relative flux of a neighbour vs. the target: 10^(-0.4 * delta_Tmag) * psf_flux_weight(sep).
-    The target sits at zero separation and so contributes weight 1.0. X_s is that neighbour's
-    relative flux divided by the total (target + all neighbours), i.e. sum(X_s) + X_target = 1.
+    Flux a star puts in the aperture, relative to the target's own total flux:
+    10^(-0.4 * delta_Tmag) * aperture_flux_fraction(sep). The target is at zero separation, so it
+    contributes `aperture_flux_fraction(0)` -- NOT 1.0: some of the target's own light falls
+    outside the aperture too, and treating it as fully enclosed would understate every
+    neighbour's share. X_s is a neighbour's contribution divided by the total over target +
+    neighbours, so sum(X_s) + X_target = 1 by construction.
     """
-    relative = [
-        (10.0 ** (-0.4 * float(dtmag))) * psf_flux_weight(sep, sigma_pixels)
+    contributions = [
+        (10.0 ** (-0.4 * float(dtmag)))
+        * aperture_flux_fraction(sep, sigma_pixels, aperture_radius_pixels)
         for sep, dtmag in neighbours
     ]
-    total = 1.0 + sum(relative)
-    return [r / total for r in relative]
+    target = aperture_flux_fraction(0.0, sigma_pixels, aperture_radius_pixels)
+    total = target + sum(contributions)
+    if total <= 0.0:
+        return [0.0 for _ in contributions]
+    return [c / total for c in contributions]
+
+
+def normalize_tic_id(tic_id: str | int) -> str:
+    """Bare numeric TIC id, accepting the forms callers actually have in hand: `12345`,
+    `"12345"`, `"TIC 12345"`, `"tic12345"`.
+
+    Without this, a perfectly reasonable `vet_candidate(candidate, "TIC 12345")` makes the
+    catalog lookup raise (int() on the prefixed string) and fall back to solar defaults, and
+    makes the cone search's target-row match fail and return [] -- which then surfaces as
+    "no nearby stars", i.e. a malformed input masquerading as a survey result.
+    """
+    text = str(tic_id).strip()
+    if text.lower().startswith("tic"):
+        text = text[3:].strip()
+    return text
+
+
+class _AstroqueryTimeout:
+    """Set `Catalogs.TIMEOUT` for the duration of one query and put it back afterwards.
+
+    `Catalogs` is a module-level singleton, so assigning TIMEOUT without restoring it leaks this
+    module's timeout into every later, unrelated astroquery call in the process.
+    """
+
+    def __init__(self, catalogs, timeout_seconds: float) -> None:
+        self._catalogs = catalogs
+        self._timeout = timeout_seconds
+        self._previous = None
+        self._applied = False
+
+    def __enter__(self):
+        try:
+            self._previous = getattr(self._catalogs, "TIMEOUT", None)
+            self._catalogs.TIMEOUT = self._timeout
+            self._applied = True
+        except Exception:  # noqa: BLE001 -- astroquery version without a settable TIMEOUT
+            self._applied = False
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        if not self._applied:
+            return
+        try:
+            if self._previous is None:
+                # Nothing to restore to; drop the instance attribute if we created one.
+                if "TIMEOUT" in vars(self._catalogs):
+                    del self._catalogs.TIMEOUT
+            else:
+                self._catalogs.TIMEOUT = self._previous
+        except Exception:  # noqa: BLE001 -- restoring a timeout must never mask a real result
+            pass
 
 
 def lookup_stellar_params(
@@ -132,12 +242,8 @@ def lookup_stellar_params(
     try:
         from astroquery.mast import Catalogs
 
-        try:
-            Catalogs.TIMEOUT = timeout_seconds
-        except Exception:  # noqa: BLE001 -- astroquery version without a settable TIMEOUT
-            pass
-
-        table = Catalogs.query_criteria(catalog="TIC", ID=int(tic_id))
+        with _AstroqueryTimeout(Catalogs, timeout_seconds):
+            table = Catalogs.query_criteria(catalog="TIC", ID=int(normalize_tic_id(tic_id)))
         if table is None or len(table) == 0:
             return solar_default_params(tic_id, crowdsap)
 
@@ -180,21 +286,18 @@ def lookup_nearby_stars(
     try:
         from astroquery.mast import Catalogs
 
-        try:
-            Catalogs.TIMEOUT = timeout_seconds
-        except Exception:  # noqa: BLE001
-            pass
-
+        target_id = normalize_tic_id(tic_id)
         radius_deg = float(radius_pixels) * TESS_PIXEL_ARCSEC / 3600.0
-        table = Catalogs.query_object(f"TIC {tic_id}", radius=radius_deg, catalog="TIC")
+        with _AstroqueryTimeout(Catalogs, timeout_seconds):
+            table = Catalogs.query_object(f"TIC {target_id}", radius=radius_deg, catalog="TIC")
         if table is None or len(table) == 0:
             return []
 
         target = None
         others = []
         for row in table:
-            row_id = str(_get(row, "ID"))
-            if target is None and row_id == str(tic_id):
+            row_id = normalize_tic_id(_get(row, "ID"))
+            if target is None and row_id == target_id:
                 target = row
             else:
                 others.append(row)
@@ -238,8 +341,14 @@ def lookup_nearby_stars(
 def _separation_pixels(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
     """Small-angle separation in TESS pixels. Cone-search radii here are ~arcminutes, far inside
     the regime where the flat-sky approximation (with the cos(dec) RA compression) is exact to
-    well under the PSF width."""
-    d_ra = (ra2 - ra1) * math.cos(math.radians((dec1 + dec2) / 2.0))
+    well under the PSF width.
+
+    The RA difference is wrapped into [-180, 180] first. Without that, a target at RA 359.999
+    and a neighbour at RA 0.001 -- 0.34 px apart on the sky -- differ by ~360 degrees in raw RA
+    and come out ~60,000 px apart, so EVERY neighbour of a target near the RA = 0 meridian is
+    dropped by the cone filter and NFPP silently reports 0.0 as though the star were isolated.
+    """
+    d_ra = (((ra2 - ra1 + 180.0) % 360.0) - 180.0) * math.cos(math.radians((dec1 + dec2) / 2.0))
     d_dec = dec2 - dec1
     sep_arcsec = math.hypot(d_ra, d_dec) * 3600.0
     return sep_arcsec / TESS_PIXEL_ARCSEC

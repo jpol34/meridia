@@ -20,6 +20,12 @@ unresolved faint population is an order-of-magnitude stand-in for a line-of-sigh
 integral. It is systematically worst exactly where BEBs matter most (crowded galactic-plane
 fields), and it carries no colour/magnitude information at all. FPP values from this module are a
 TRIAGE RANKING, not a publishable validation statistic.
+
+SECOND-BIGGEST: the blend flux fractions (X_s) come from a Gaussian PSF, integrated over the
+aperture (see `stellar_params.aperture_flux_fraction`), where TRICERATOPS uses the measured TESS
+PRF. A Gaussian's wings are far thinner than the real PRF's, so a distant neighbour's X_s is a
+LOWER BOUND -- which makes NFPP OPTIMISTIC (biased toward "clean") for neighbours beyond a few
+pixels. Do not read a low NFPP as clearing a neighbour at 5+ px.
 ===============================================================================================
 
 Scenario set (4 families, 5 enum members -- NTP and NEB are per-nearby-star):
@@ -78,6 +84,7 @@ from meridia.detectors.base import Candidate
 from meridia.vetting.stellar_params import (
     SOLAR_MASS_MSUN,
     SOLAR_RADIUS_RSUN,
+    TESS_APERTURE_RADIUS_PIXELS,
     NearbyStar,
     StellarParams,
     lookup_nearby_stars,
@@ -122,15 +129,18 @@ PLANET_OCCURRENCE_PRIOR = 0.25
 # absorbed scenario: halving it would bias FPP low by exactly the mass EBx2P is meant to carry.
 EB_OCCURRENCE_PRIOR = 0.01
 
-# Number of TESS pixels the photometric aperture spans. SPOC optimal apertures for typical TESS
-# targets run ~4-16 px; 9 (a 3x3-equivalent) is the round middle.
-APERTURE_AREA_PIXELS = 9.0
+# Area of the photometric aperture, in square pixels. Derived from the SAME radius constant the
+# blend flux-fraction model integrates over, so the two cannot drift apart.
+APERTURE_AREA_PIXELS = math.pi * TESS_APERTURE_RADIUS_PIXELS**2
 
 # The TIC is badly incomplete for the faint stars that make good BEBs (a Tmag ~ 18 background EB
 # at 100% eclipse depth still produces a ~1000 ppm signal blended into a Tmag ~ 10 target). This
-# multiplier extrapolates the catalogued-neighbour surface density to the unresolved population.
-# Pure order-of-magnitude judgement -- the TRILEGAL model this replaces exists precisely because
-# a single scalar cannot capture this. See the module docstring's boxed caveat.
+# multiplier extrapolates the catalogued-neighbour surface density to the TOTAL population; the
+# UNRESOLVED excess is (multiplier - 1), which is what the BEB prior uses -- the catalogued
+# neighbours themselves already get their own explicit NTP/NEB scenarios, so counting them in the
+# BEB prior too would double-count them. Pure order-of-magnitude judgement -- the TRILEGAL model
+# this replaces exists precisely because a single scalar cannot capture this. See the module
+# docstring's boxed caveat.
 UNRESOLVED_BACKGROUND_MULTIPLIER = 3.0
 
 # Floor on the background surface density (stars per square pixel), so that a target with zero
@@ -234,11 +244,23 @@ def implied_a_rs(period_days: float, mass_msun: float, radius_rsun: float) -> fl
     return a_au * _AU_IN_SOLAR_RADII / radius_rsun
 
 
-def _log_normal_density(value: float, median: float, sigma_ln: float) -> float:
+def _log_normal_density_in_log_radius(value: float, median: float, sigma_ln: float) -> float:
+    """Log-normal density evaluated as a density in LOG radius, i.e. the Gaussian factor without
+    the 1/value Jacobian that would make it a density per unit radius.
+
+    This measure choice is load-bearing and was a review finding. The planet-class prior is
+    naturally quoted in Earth radii and the EB-class prior in solar radii; a density *per unit
+    radius* therefore carries a units factor of 109.2 between the two classes, which silently
+    suppressed every planet scenario by ~2 orders of magnitude and made the module's own default
+    0.5% credibility bar effectively unreachable. Working in log radius removes that: the
+    remaining Jacobian from log-radius to depth, d(ln r)/d(depth) = 1/(2 * depth), is IDENTICAL
+    across every scenario (all of them map depth -> k = sqrt(depth) -> r = k * R_host) and so
+    cancels exactly in the posterior normalization.
+    """
     if value <= 0.0:
         return 0.0
     z = math.log(value / median) / sigma_ln
-    return math.exp(-0.5 * z * z) / (value * sigma_ln * math.sqrt(2.0 * math.pi))
+    return math.exp(-0.5 * z * z) / (sigma_ln * math.sqrt(2.0 * math.pi))
 
 
 @dataclass(frozen=True)
@@ -323,13 +345,13 @@ def _scenario_likelihood(
 
     if scenario in _PLANET_CLASS:
         radius_rearth = k * host_radius_rsun * _RSUN_IN_REARTH
-        radius_term = _log_normal_density(
+        radius_term = _log_normal_density_in_log_radius(
             radius_rearth, _PLANET_RADIUS_MEDIAN_REARTH, _PLANET_RADIUS_SIGMA_LN
         )
         shape_term = math.exp(-0.5 * (geometry.ingress_fraction / _PLANET_TAU_SCALE) ** 2)
     else:
         companion_radius_rsun = k * host_radius_rsun
-        radius_term = _log_normal_density(
+        radius_term = _log_normal_density_in_log_radius(
             companion_radius_rsun,
             _EB_COMPANION_RADIUS_MEDIAN_RSUN,
             _EB_COMPANION_RADIUS_SIGMA_LN,
@@ -383,8 +405,11 @@ def compute_fpp(
     PDCSAP is for. When `crowdsap is None` no re-inflation is possible; CROWDSAP = 1 is assumed
     and an explicit warning is attached, because the blend depths are then approximate.
 
-    `is_credible_candidate` is FORCED FALSE whenever `stellar_params.source == "solar_default"`,
-    regardless of how low FPP/NFPP come out. See `stellar_params.lookup_stellar_params`.
+    `is_credible_candidate` is FORCED FALSE whenever the host's radius/mass were GUESSED rather
+    than measured -- either `stellar_params.source == "solar_default"`, or a record labelled
+    `tic_catalog` whose radius/mass are missing or non-positive and therefore get solar values
+    substituted here -- regardless of how low FPP/NFPP come out. See
+    `stellar_params.lookup_stellar_params`.
     """
     if candidate.depth_ppm is None:
         raise ValueError("compute_fpp requires candidate.depth_ppm (the FPP model is depth-driven)")
@@ -399,7 +424,12 @@ def compute_fpp(
 
     radius_rsun = stellar_params.radius_rsun
     mass_msun = stellar_params.mass_msun
+    stellar_params_guessed = stellar_params.source == "solar_default"
     if radius_rsun is None or mass_msun is None or radius_rsun <= 0.0 or mass_msun <= 0.0:
+        # Guessed just as much as a solar_default record is, so it gates credibility identically
+        # -- a `tic_catalog` label on a record with no usable radius must not buy a credible
+        # verdict the solar-default path is denied.
+        stellar_params_guessed = True
         # A `tic_catalog`-sourced record should never land here (the lookup already falls back
         # when radius/mass are missing), but a hand-built record can -- and silently substituting
         # the Sun without saying so is exactly the failure mode the solar-default gate exists to
@@ -411,17 +441,22 @@ def compute_fpp(
         )
         radius_rsun = SOLAR_RADIUS_RSUN
         mass_msun = SOLAR_MASS_MSUN
-    if stellar_params.source == "solar_default":
+    if stellar_params_guessed:
         warnings.append(
-            "stellar parameters are SOLAR DEFAULTS (TIC lookup failed or was incomplete); "
-            "is_credible_candidate is forced False -- a validation claim built on a guessed "
+            "stellar parameters are SOLAR DEFAULTS (TIC lookup failed, was incomplete, or the "
+            "supplied radius/mass were unusable); is_credible_candidate is forced False -- a "
+            "validation claim built on a guessed "
             "stellar radius is not defensible, especially for M-dwarf TESS hosts."
         )
 
     crowdsap = stellar_params.crowdsap
-    if crowdsap is None or not (0.0 < crowdsap <= 1.0):
-        if crowdsap is not None:
-            warnings.append(f"ignoring out-of-range CROWDSAP value {crowdsap!r}; assuming 1.0.")
+    if crowdsap is not None and not (0.0 < crowdsap <= 1.0):
+        warnings.append(
+            f"ignoring out-of-range CROWDSAP value {crowdsap!r} (must be in (0, 1]); treating it "
+            "as unavailable."
+        )
+        crowdsap = None
+    if crowdsap is None:
         crowdsap = 1.0
         warnings.append(
             "CROWDSAP unavailable: cannot undo the SPOC pipeline's crowding correction, so the "
@@ -429,6 +464,24 @@ def compute_fpp(
             "depth. Their required depths are therefore approximate (biased high, i.e. those "
             "scenarios are somewhat under-weighted). See compute_fpp's docstring."
         )
+    else:
+        # CROWDSAP IS itself a statement about aperture contamination: 1 - CROWDSAP is the
+        # fraction of aperture flux that is NOT the target, which is the same quantity the
+        # Gaussian-PSF model estimates as sum(X_s) over catalogued neighbours. The two come from
+        # independent models and can disagree badly. A large shortfall means real contaminating
+        # flux exists that no catalogued neighbour accounts for -- unresolved blends the NFPP
+        # scenarios cannot see -- so it is surfaced rather than reconciled by fiat: renormalizing
+        # X_s up to match would attribute that flux to the WRONG (catalogued) stars.
+        catalogued_contamination = sum(star.flux_fraction for star in nearby_stars)
+        implied_contamination = 1.0 - crowdsap
+        if implied_contamination > 10.0 * max(catalogued_contamination, 1e-12):
+            warnings.append(
+                f"CROWDSAP implies {implied_contamination:.3g} of the aperture flux is "
+                f"contamination, but catalogued neighbours account for only "
+                f"{catalogued_contamination:.3g} of it. Most of the contaminating flux is "
+                "unresolved, so NFPP (which only covers resolved neighbours) understates the "
+                "blend risk here; the BEB scenario is the only thing carrying it."
+            )
     depth_aperture = depth_pdcsap * crowdsap
 
     if not nearby_stars:
@@ -526,9 +579,7 @@ def compute_fpp(
             / total
         )
 
-    is_credible = (
-        fpp < fpp_threshold and nfpp < nfpp_threshold and stellar_params.source != "solar_default"
-    )
+    is_credible = fpp < fpp_threshold and nfpp < nfpp_threshold and not stellar_params_guessed
 
     return FppResult(
         fpp=fpp,
@@ -580,7 +631,11 @@ def _expected_background_stars(n_neighbours: int, search_radius_pixels: float) -
         raise ValueError("search_radius_pixels must be positive")
     cone_area = math.pi * search_radius_pixels**2
     density = max(n_neighbours / cone_area, MIN_BACKGROUND_DENSITY_PER_PIXEL2)
-    return density * UNRESOLVED_BACKGROUND_MULTIPLIER * APERTURE_AREA_PIXELS
+    # (multiplier - 1): the UNRESOLVED excess only. The catalogued neighbours this density is
+    # measured from already get their own NTP/NEB scenarios, so including them here too would
+    # count them twice -- worst in exactly the crowded fields the boxed caveat calls weakest.
+    unresolved_excess = max(UNRESOLVED_BACKGROUND_MULTIPLIER - 1.0, 0.0)
+    return density * unresolved_excess * APERTURE_AREA_PIXELS
 
 
 def _beb_marginal_likelihood(depth_aperture: float, candidate: Candidate) -> float:
@@ -591,23 +646,31 @@ def _beb_marginal_likelihood(depth_aperture: float, candidate: Candidate) -> flo
     weighting -- uniform in log X_b -- stands in for a background-star luminosity function, and
     is the crudest part of the crudest scenario in this module.
     """
-    if depth_aperture >= 1.0:
+    if depth_aperture > 1.0:
+        # Matches `_scenario_likelihood`'s exclusion boundary exactly: a depth of exactly 1.0 is
+        # admissible (a total eclipse of an equal-size star), > 1.0 is not.
         return 0.0
     lo = max(depth_aperture, 1e-6)
     log_lo, log_hi = math.log(lo), math.log(1.0)
-    total = 0.0
+    values = []
     for i in range(_BEB_GRID_POINTS):
         frac = i / (_BEB_GRID_POINTS - 1)
         x_b = math.exp(log_lo + frac * (log_hi - log_lo))
-        total += _scenario_likelihood(
-            FppScenario.BEB,
-            depth_required=min(depth_aperture / x_b, 1.0),
-            host_radius_rsun=SOLAR_RADIUS_RSUN,
-            host_mass_msun=SOLAR_MASS_MSUN,
-            period_days=candidate.period_days,
-            duration_days=candidate.duration_days,
+        values.append(
+            _scenario_likelihood(
+                FppScenario.BEB,
+                depth_required=min(depth_aperture / x_b, 1.0),
+                host_radius_rsun=SOLAR_RADIUS_RSUN,
+                host_mass_msun=SOLAR_MASS_MSUN,
+                period_days=candidate.period_days,
+                duration_days=candidate.duration_days,
+            )
         )
-    return total / _BEB_GRID_POINTS
+    # Trapezoid rule over the log-spaced grid (half-weighted endpoints), which is the consistent
+    # quadrature for a grid that includes both endpoints -- a plain mean over N points spaced by
+    # 1/(N-1) is neither a mean nor a quadrature rule.
+    interior = sum(values[1:-1])
+    return (0.5 * values[0] + interior + 0.5 * values[-1]) / (_BEB_GRID_POINTS - 1)
 
 
 def vet_candidate(

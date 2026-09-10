@@ -9,8 +9,6 @@ freeze in an arbitrary constant.
 
 from __future__ import annotations
 
-import math
-
 import pytest
 
 from meridia.detectors.base import Candidate
@@ -117,16 +115,19 @@ def test_depth_just_under_unity_still_admits_a_scenario():
 # --------------------------------------------------------------------------------------------
 
 
-def _neighbour(delta_tmag: float = 3.0, separation_pixels: float = 1.5) -> NearbyStar:
-    """Neighbour whose flux fraction is hand-computed here, independently of the implementation
-    (the same Gaussian-PSF algebra is verified against `lookup_nearby_stars` in
-    tests/vetting/test_stellar_params.py)."""
-    relative = (10.0 ** (-0.4 * delta_tmag)) * math.exp(-(separation_pixels**2) / (2 * 0.75**2))
+def _neighbour(flux_fraction: float = 0.03) -> NearbyStar:
+    """Neighbour with an explicitly stated flux fraction.
+
+    `compute_fpp` consumes X_s as a given, so these tests state it directly rather than routing
+    through the PSF model -- that keeps the dilution arithmetic under test independent of the
+    flux-fraction model, which has its own hand-computed (Monte-Carlo cross-checked) test in
+    tests/vetting/test_stellar_params.py.
+    """
     return NearbyStar(
         tic_id="999",
-        separation_pixels=separation_pixels,
-        delta_tmag=delta_tmag,
-        flux_fraction=relative / (1.0 + relative),
+        separation_pixels=1.5,
+        delta_tmag=3.0,
+        flux_fraction=flux_fraction,
     )
 
 
@@ -165,7 +166,7 @@ def test_nfpp_includes_the_ntp_scenario():
     target (matches the paper's NFPP = sum(P_NTP + P_NEB))."""
     # A bright, close neighbour: X_s is large enough that a shallow signal needs only a small
     # depth on the neighbour, i.e. a planet-sized eclipser is viable there.
-    neighbour = _neighbour(delta_tmag=0.5, separation_pixels=0.5)
+    neighbour = _neighbour(flux_fraction=0.4)
     result = compute_fpp(_candidate(400.0), _solar_like(crowdsap=1.0), [neighbour])
 
     assert _posterior(result, FppScenario.NTP) > 0.0
@@ -325,7 +326,10 @@ def test_vet_candidate_wires_the_lookups_and_degrades_on_total_outage(monkeypatc
     assert any("no nearby stars supplied" in w for w in result.warnings)
 
 
-def test_unusable_hand_built_stellar_params_warn_rather_than_silently_substituting():
+def test_unusable_stellar_params_also_gate_credibility_even_when_labelled_tic_catalog():
+    """A `tic_catalog` label on a record with no usable radius/mass must not buy a credible
+    verdict that the solar-default path is denied -- the substituted values are guessed either
+    way. Thresholds are set unreachably loose so only the gate can produce False."""
     params = StellarParams(
         tic_id="1",
         radius_rsun=None,
@@ -335,8 +339,21 @@ def test_unusable_hand_built_stellar_params_warn_rather_than_silently_substituti
         crowdsap=0.9,
         source="tic_catalog",
     )
-    result = compute_fpp(_candidate(900.0), params, [])
+    result = compute_fpp(_candidate(900.0), params, [], fpp_threshold=1.0, nfpp_threshold=1.0)
     assert any("radius/mass unusable" in w for w in result.warnings)
+    assert any("SOLAR DEFAULT" in w for w in result.warnings)
+    assert result.is_credible_candidate is False
+
+
+def test_clean_signal_can_clear_the_module_default_threshold():
+    """Scale check on the likelihood measure. The planet-class and EB-class radius priors are
+    quoted in different units (Earth vs solar radii), so evaluating them as densities per unit
+    RADIUS would suppress every planet scenario by the ~109x units factor and make the module's
+    own default 0.5% bar unreachable for any input. Working in log radius removes that; this test
+    pins the consequence, so the bug cannot come back silently."""
+    result = compute_fpp(_candidate(900.0), _solar_like(), [])
+    assert result.fpp < DEFAULT_FPP_THRESHOLD
+    assert result.is_credible_candidate is True
 
 
 def test_missing_depth_is_rejected():
