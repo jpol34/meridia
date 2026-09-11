@@ -91,38 +91,41 @@ Rules for the Python module:
   affects your score. If your change genuinely spans stages, name the one it changes most.
 """
 
-# Realistic-expectations note (docs/phase1_plan_draft.md Section 1.5, review items A.3/C; corrected
-# 2026-09 per docs/ROADMAP.md Phase 5.5-E -- the previous "0.5-15 day periods"/"down to 1-2 observed
-# transits" text here did not match `injection/sampling.py::sample_base_params`'s actual behavior,
-# which has always sampled periods in `[_PERIOD_MIN_DAYS, _PERIOD_MAX_DAYS]` and, by construction
-# (see that function's own docstring), guarantees at least 2 observed transits per star -- the
-# synthetic benchmark this prompt describes provably never produces an N=1 case): at a single TESS
-# sector the number of observed transits N ranges from roughly `_SECTOR_BASELINE_DAYS /
-# _PERIOD_MIN_DAYS` down to a guaranteed minimum of `_MIN_OBSERVED_TRANSITS`, and the literature's
-# own completeness ceiling for N=2 at typical planet sizes is only ~50-60% -- part of the hardest
-# "weak" tier is a real information-theoretic limit, not a pure algorithm gap. The block below is
-# framed accordingly (ideas to consider, not a checklist) and is deliberately kept free of the
-# excluded reference detector's own template-refit/chi-squared-landscape technique (docs/ENDPOINT.md
+# Realistic-expectations note (docs/phase1_plan_draft.md Section 1.5, review items A.3/C).
+# Phase 5.5-E (2026-09) previously "corrected" this text to say periods run [2,10] days and
+# transits are "guaranteed >= 2", on the theory that the prompt had drifted out of sync with
+# `injection/sampling.py`. That was backwards: `injection/sampling.py::_PERIOD_MIN_DAYS`/
+# `_PERIOD_MAX_DAYS` were themselves wrong (hardcoded to [2,10] since the project's first commit,
+# never matching the documented/intended [0.5,15] day range or BLSDetector's actual search grid).
+# The sampler has since been fixed (v3, see sampling.py's version-history comment) to sample the
+# full [0.5,15] day range with deterministic stratified sampling; this reverts the 5.5-E
+# "correction" back to describing that real range, which does now produce genuine N=1 cases (no
+# longer "guaranteed >= 2" -- see `_MIN_OBSERVED_TRANSITS` below). The block below is framed
+# accordingly (ideas to consider, not a checklist) and is deliberately kept free of the excluded
+# reference detector's own template-refit/chi-squared-landscape technique (docs/ENDPOINT.md
 # quarantine) -- see the closing paragraph and `test_prompt_scaffolding_never_names_tls` in
 # tests/test_llm_prompts.py.
 #
 # Sourced from `injection/sampling.py`'s actual constants (not restated as disconnected magic
 # numbers) so this prompt text can't silently drift out of sync with the sampler again --
-# `_SECTOR_BASELINE_DAYS`/`_MIN_OBSERVED_TRANSITS` are this module's own illustrative constants
-# (sampling.py has no equivalent named minimum-transit constant; the floor falls out of
-# `_PERIOD_MAX_DAYS` vs. the ~27-day single-sector baseline by construction, per sample_base_params's
-# docstring), not values sampling.py itself exposes.
+# `_SECTOR_BASELINE_DAYS`/`_MIN_OBSERVED_TRANSITS`/`_CEILING_CITED_N` are this module's own
+# illustrative constants (sampling.py has no equivalent named minimum-transit constant), not
+# values sampling.py itself exposes. `_CEILING_CITED_N` is deliberately a separate constant from
+# `_MIN_OBSERVED_TRANSITS`: the 50-60% completeness-ceiling figure below is an N=2 literature
+# result (independently pinned by `completeness_regimes.py`'s `FEW_EVENT_MAX_N=2`), not an N=1
+# one, so it must not move if `_MIN_OBSERVED_TRANSITS` ever changes again.
 _SECTOR_BASELINE_DAYS = 27
-_MIN_OBSERVED_TRANSITS = 2
+_MIN_OBSERVED_TRANSITS = 1
+_CEILING_CITED_N = 2
 _MAX_OBSERVED_TRANSITS_APPROX = round(_SECTOR_BASELINE_DAYS / _PERIOD_MIN_DAYS)
 
 _REGIME_FACTS_PARAGRAPH = (
     f"Regime facts. Each star has a single TESS sector (~{_SECTOR_BASELINE_DAYS} days) at "
     f"2-minute cadence; injected periods run {_PERIOD_MIN_DAYS:g}-{_PERIOD_MAX_DAYS:g} days, so "
     f"the number of observed transits N ranges from roughly {_MAX_OBSERVED_TRANSITS_APPROX} down "
-    f'to a guaranteed minimum of {_MIN_OBSERVED_TRANSITS}. The hard "weak" tier concentrates at '
+    f'to as few as {_MIN_OBSERVED_TRANSITS}. The hard "weak" tier concentrates at '
     f"the few-transit, shallow-depth end of that range. Realistically, the literature's own "
-    f"completeness ceiling for N={_MIN_OBSERVED_TRANSITS} observed transits at typical planet "
+    f"completeness ceiling for N={_CEILING_CITED_N} observed transits at typical planet "
     f"sizes is only about 50-60% -- some fraction of the weak cases may be genuinely undetectable "
     f"at single-sector SNR no matter the algorithm. Don't over-fit chasing every last one of "
     f"those; a detector that is honest about its own uncertainty on them is doing the right thing."

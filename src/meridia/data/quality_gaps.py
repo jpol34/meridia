@@ -1,7 +1,7 @@
 """Diagnostic (NOT a gate): computes this pipeline's REAL cadence-exclusion behavior --
 seed-independent quality-gap INTERVALS only, since the redesign described below. Transit-overlap
 (how much those gaps overlap an injected transit's window, for stars in this project's
-"few-transit regime" -- ~2 observed transits per validation star, per `injection/sampling.py`'s
+"few-transit regime" -- ~1-54 observed transits per validation star, per `injection/sampling.py`'s
 period bounds) is no longer computed or persisted here.
 
 FOUNDATIONAL REDESIGN (2026-09, PR #110/#112 follow-up): this module used to also compute

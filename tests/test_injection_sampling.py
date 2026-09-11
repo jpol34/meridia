@@ -8,8 +8,11 @@ from meridia.injection.sampling import (
     _DURATION_MAX_DAYS,
     _DURATION_MIN_DAYS,
     _IMPACT_PARAM_MAX,
+    _PERIOD_BIN_EDGES,
     _PERIOD_MAX_DAYS,
     _PERIOD_MIN_DAYS,
+    _PERIOD_STRATA,
+    _period_bin_bounds,
     _transit_duration_days,
     impact_parameter_from_inclination,
     sample_base_params,
@@ -18,6 +21,102 @@ from meridia.injection.sampling import (
 
 def _time_array():
     return np.arange(0.0, 27.0, 2.0 / 60.0 / 24.0)
+
+
+def test_period_bounds_match_documented_intended_range():
+    """Regression pin: these constants were hardcoded to a wrong [2,10] range since the
+    project's first commit, contradicting this module's own docstring/comments and
+    BLSDetector's actual [0.5,15] day search grid. Guard against silently reintroducing that
+    bug."""
+    assert _PERIOD_MIN_DAYS == 0.5
+    assert _PERIOD_MAX_DAYS == 15.0
+
+
+def test_period_bin_edges_span_full_range_log_spaced():
+    assert len(_PERIOD_BIN_EDGES) == _PERIOD_STRATA + 1
+    assert _PERIOD_BIN_EDGES[0] == _PERIOD_MIN_DAYS
+    assert _PERIOD_BIN_EDGES[-1] == _PERIOD_MAX_DAYS
+    assert all(a < b for a, b in zip(_PERIOD_BIN_EDGES, _PERIOD_BIN_EDGES[1:], strict=False))
+
+
+def test_period_bin_assignment_is_deterministic_and_covers_all_bins():
+    tic_ids = [str(i) for i in range(500)]
+    bins_seen = set()
+    for tic_id in tic_ids:
+        lo, hi = _period_bin_bounds(tic_id, seed=7)
+        again_lo, again_hi = _period_bin_bounds(tic_id, seed=7)
+        assert (lo, hi) == (again_lo, again_hi)
+        bins_seen.add((lo, hi))
+
+    # With 500 stars across 8 bins, every bin should get proportional (not zero) representation --
+    # a plain uniform draw over the full range could, by chance, leave a bin empty at small
+    # manifest sizes, which is exactly the gap stratification exists to close.
+    assert len(bins_seen) == _PERIOD_STRATA
+
+
+def test_stratified_period_sampling_gives_each_bin_proportional_representation():
+    time = _time_array()
+    bin_counts = {i: 0 for i in range(_PERIOD_STRATA)}
+    n_stars = 800
+    for i in range(n_stars):
+        tic_id = f"TIC{i}"
+        params = sample_base_params(tic_id, time, seed=99)
+        lo, hi = _period_bin_bounds(tic_id, seed=99)
+        assert lo <= params.period_days <= hi
+        bin_index = list(_PERIOD_BIN_EDGES).index(lo)
+        bin_counts[bin_index] += 1
+
+    expected_per_bin = n_stars / _PERIOD_STRATA
+    for count in bin_counts.values():
+        assert count > 0
+        # Loose tolerance -- this is a proportional-representation smoke check (each bin gets a
+        # real, non-trivial share), not a precise uniformity test on the hash distribution.
+        assert abs(count - expected_per_bin) < 0.5 * expected_per_bin
+
+
+def test_worst_bin_raw_acceptance_rate_matches_simulated_figure():
+    """Direct assertion on the RAW (single-draw, no retry) acceptance fraction for the shortest-
+    period bin (P in [0.5, ~0.76)), the worst case since short periods give the smallest a_rs and
+    thus the tightest duration-bound margin. Asserting only 'sample_base_params still succeeds
+    within _MAX_SAMPLE_ATTEMPTS' is a worthless regression guard at 84% raw acceptance vs. 200
+    retries (a real regression could nearly halve the raw rate and the retry loop would still
+    always eventually succeed, masking the regression). This bypasses the retry loop and measures
+    the underlying per-draw accept/reject rate directly against the adversarially-reviewed
+    200k-draw simulation figure (84.0%)."""
+    from meridia.injection.sampling import (
+        _a_rs_from_period,
+        _inclination_from_impact_parameter,
+        _sample_eccentricity,
+        _sample_limb_dark_coeffs,
+    )
+
+    worst_bin_lo, worst_bin_hi = float(_PERIOD_BIN_EDGES[0]), float(_PERIOD_BIN_EDGES[1])
+    rng = np.random.default_rng(12345)
+
+    n_draws = 20000
+    accepted = 0
+    for _ in range(n_draws):
+        period_days = float(rng.uniform(worst_bin_lo, worst_bin_hi))
+        a_rs = _a_rs_from_period(period_days)
+        b = float(rng.uniform(0.0, _IMPACT_PARAM_MAX))
+        ecc, w_deg = _sample_eccentricity(rng)
+        _sample_limb_dark_coeffs(rng)
+
+        inclination_deg = _inclination_from_impact_parameter(b, a_rs, ecc, w_deg)
+        if inclination_deg is None:
+            continue
+
+        duration_lo = _transit_duration_days(
+            period_days, a_rs, b, _DURATION_CHECK_RP_RS_MIN, ecc, w_deg
+        )
+        duration_hi = _transit_duration_days(
+            period_days, a_rs, b, _DURATION_CHECK_RP_RS_MAX, ecc, w_deg
+        )
+        if _DURATION_MIN_DAYS <= duration_lo and duration_hi <= _DURATION_MAX_DAYS:
+            accepted += 1
+
+    acceptance_rate = accepted / n_draws
+    assert abs(acceptance_rate - 0.84) < 0.05
 
 
 def test_sample_base_params_is_deterministic():

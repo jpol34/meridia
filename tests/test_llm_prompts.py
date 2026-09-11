@@ -5,6 +5,9 @@ import re
 from meridia.evolution.failure_artifacts import FailureArtifact
 from meridia.evolution.fitness import ConcreteMiss
 from meridia.llm.prompts import (
+    _CEILING_CITED_N,
+    _MIN_OBSERVED_TRANSITS,
+    _REGIME_FACTS_PARAGRAPH,
     _REPAIR_SUFFIX,
     DOMAIN_SCIENCE_BLOCK,
     PIPELINE_SKELETON_BLOCK,
@@ -22,6 +25,21 @@ from meridia.sandbox.validate import (
     THIRD_PARTY_ALLOWED,
     validate_candidate_source,
 )
+
+
+def test_regime_facts_paragraph_pins_transit_count_and_ceiling_constants():
+    """Regression pin: Phase 5.5-E previously rewrote this paragraph to match a buggy sampler
+    (periods [2,10] days, transits 'guaranteed >= 2'), which was backwards -- the sampler was
+    wrong, not the prompt. Guard the reverted facts so this can't drift a third time."""
+    assert _MIN_OBSERVED_TRANSITS == 1
+    assert _CEILING_CITED_N == 2
+    # The two constants must stay independent: the 50-60% ceiling is an N=2 literature figure and
+    # must not silently track _MIN_OBSERVED_TRANSITS if that constant changes again.
+    assert _MIN_OBSERVED_TRANSITS != _CEILING_CITED_N
+
+    assert "as few as 1" in _REGIME_FACTS_PARAGRAPH
+    assert "guaranteed minimum" not in _REGIME_FACTS_PARAGRAPH
+    assert "completeness ceiling for N=2" in _REGIME_FACTS_PARAGRAPH
 
 
 def test_build_program_block_includes_pauc_gate_note_when_provided():

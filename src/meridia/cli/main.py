@@ -948,10 +948,15 @@ def benchmark_n_mix_command(
     `data/quality_gaps.py`'s module docstring for why the fix is continuous coverage, not a
     narrower bracket.
 
-    PROVISIONAL/UNCALIBRATED: validated against synthetic fixtures plus one production run
-    (seed=42, PR #122); not validated against a second independent seed or dataset. This is a
-    precision change (one number instead of a bracket), not an accuracy/calibration change -- no
-    calibrated absolute few-transit share is claimed.
+    INVALIDATED, not merely provisional: the PR #122 production run (seed=42) that produced the
+    5.7%-62.3% figure above was computed under `injection/sampling.py`'s pre-fix `[2,10]` day
+    period distribution, which structurally excluded N=1 and under-represented N=2 relative to
+    the documented/intended `[0.5,15]` day range that sampler now actually draws from (v3, see
+    that module's version-history comment). That figure is not a looser bound on the real
+    picture -- it was computed against a distribution that no longer exists. A re-run against the
+    corrected `[0.5,15]` day stratified sampler is the next (human-triggered) validation step;
+    until then, no calibrated absolute few-transit share should be inferred from the PR #122
+    number.
 
     OFFLINE ANALYSIS. Reads only already-cached `baseline_cache`/`reference_cache` rows; never
     triggers a fresh funnel/benchmark pass, never downloads anything new. It does pay one FITS
