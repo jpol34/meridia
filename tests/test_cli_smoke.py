@@ -62,8 +62,9 @@ def test_benchmark_n_mix_is_registered_alongside_gap_recall_impact():
 def test_benchmark_n_mix_json_out_writes_a_valid_report(tmp_path, monkeypatch):
     """CLI-level smoke test for the `--json-out` flag added alongside RUN_MODE=benchmark-n-mix's
     Railway wiring: a cache hit should both print the text report (unchanged) AND write a JSON
-    file whose shape matches `dataclasses.asdict(BenchmarkNMixReport)`. `build_gap_lookup_for_rows`
-    is monkeypatched to avoid needing a real FITS/star cache -- this test is about the CLI plumbing
+    file whose shape matches `dataclasses.asdict(BenchmarkNMixReport)`.
+    `build_coverage_lookup_for_rows` is monkeypatched to avoid needing a real FITS/star cache --
+    this test is about the CLI plumbing
     (cache lookup -> report -> JSON serialization), not the gap-overlap computation itself (already
     covered by test_benchmark_n_mix.py against hand-built lookups)."""
     import json as json_module
@@ -131,7 +132,9 @@ def test_benchmark_n_mix_json_out_writes_a_valid_report(tmp_path, monkeypatch):
     )
     store.close()
 
-    monkeypatch.setattr(gri_module, "build_gap_lookup_for_rows", lambda rows, cache_dir, **kw: {})
+    monkeypatch.setattr(
+        gri_module, "build_coverage_lookup_for_rows", lambda rows, cache_dir, **kw: {}
+    )
 
     json_out_path = tmp_path / "report.json"
     result = runner.invoke(
@@ -159,7 +162,8 @@ def test_benchmark_n_mix_json_out_writes_a_valid_report(tmp_path, monkeypatch):
     report = json_module.loads(json_out_path.read_text())
     assert report["detector_name"] == "baseline"
     assert report["seed"] == 42
-    assert "nominal" in report and "gap_corrected" in report
-    assert (
-        report["nominal"]["overall"]["n_rows_total"] == 1
-    )  # only the "weak" row is in DISPLAY_CASES
+    # Roadmap 6.0.8: single-basis report shape -- one "overall" key at the top level, not one per
+    # basis (the old "nominal"/"gap_corrected" two-basis JSON shape is gone).
+    assert "overall" in report
+    assert "nominal" not in report and "gap_corrected" not in report
+    assert report["overall"]["n_rows_total"] == 1  # only the "weak" row is in DISPLAY_CASES

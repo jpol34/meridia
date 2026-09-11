@@ -73,7 +73,7 @@ fi
 
 # --- 3. Star cache: optional prebuilt FITS asset, then prewarm (dev+validation only -- same -------
 # convention run_tls_correlation_job.sh/run_quality_gap_check_job.sh established). Required now:
-# `build_gap_lookup_for_rows` reads real light-curve data (raw FITS + cleaned arrays) per star to
+# `build_coverage_lookup_for_rows` reads real light-curve data (raw FITS + cleaned arrays) per star to
 # compute transit-gap overlap fresh -- see header for why this changed. ------------------------
 download_star_cache_asset || true
 echo "[run_gap_recall_impact_job] pre-warming star cache (dev+validation splits only)"

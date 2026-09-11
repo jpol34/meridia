@@ -740,6 +740,23 @@ _MIGRATIONS = [
     "ALTER TABLE gap_recall_impact_checks ADD COLUMN rate_difference_ci_low REAL",
     "ALTER TABLE gap_recall_impact_checks ADD COLUMN rate_difference_ci_high REAL",
     "ALTER TABLE gap_recall_impact_checks ADD COLUMN significant INTEGER",
+    # Roadmap 6.0.8 (duty-cycle/fractional transit-coverage model): `recall_downweighted_ci_low/
+    # high` -- the star-resampled bootstrap CI for `recall_downweighted`
+    # (`gap_recall_impact.py::bootstrap_weighted_recall_ci`), which previously had no CI at all.
+    # `mean_coverage_fraction`/`n_rows_coverage_measured` -- the NEW fine-grained coverage measure
+    # (`quality_gaps.py::compute_transit_coverage`'s `mean_coverage_fraction`, averaged over rows
+    # with a measurable entry), a DIFFERENT, more granular quantity from `min_fraction_to_exclude`'s
+    # retained gap-touching fraction above -- see `gap_recall_impact.py`'s module docstring for why
+    # the two must never be conflated. No column is renamed or dropped: `min_fraction_to_exclude`
+    # keeps its name and (under 6.0.8's retained-gap-touching-fraction definition) its meaning
+    # unchanged; SQLite can't cleanly drop a NOT NULL column and live Railway `evolve.db` has real
+    # rows. Pre-6.0.8 rows simply read NULL for these three new columns -- not comparable to a
+    # 6.0.8-or-later row (different weight basis for `recall_downweighted_ci_low/high`, no coverage
+    # measure computed at all for the older rows), no backfill attempted.
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN recall_downweighted_ci_low REAL",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN recall_downweighted_ci_high REAL",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN mean_coverage_fraction REAL",
+    "ALTER TABLE gap_recall_impact_checks ADD COLUMN n_rows_coverage_measured INTEGER",
 ]
 
 # evaluation_events' natural identity is (candidate_id, stage, tic_id, case_label, seed) -- one row
@@ -2094,6 +2111,10 @@ class EvolutionStore:
         rate_difference_ci_low: float | None = None,
         rate_difference_ci_high: float | None = None,
         significant: bool | None = None,
+        recall_downweighted_ci_low: float | None = None,
+        recall_downweighted_ci_high: float | None = None,
+        mean_coverage_fraction: float | None = None,
+        n_rows_coverage_measured: int | None = None,
     ) -> int:
         """Insert one gap-recall-impact diagnostic row (`evolution/gap_recall_impact.py`,
         `meridia gap-recall-impact`), one row per `DISPLAY_CASES` tier per invocation. No dedup
@@ -2107,7 +2128,14 @@ class EvolutionStore:
         significance test (`gap_recall_impact.py::bootstrap_recovery_rate_difference`) -- see that
         module's `CaseTierImpact` fields of the same names. Defaulting to None keeps any existing
         caller that predates these fields working unchanged. `significant` is stored as SQLite
-        0/1/NULL (`int(significant)` when not None) -- None round-trips as NULL, not as 0/False."""
+        0/1/NULL (`int(significant)` when not None) -- None round-trips as NULL, not as 0/False.
+
+        `recall_downweighted_ci_low/high`/`mean_coverage_fraction`/`n_rows_coverage_measured`
+        (roadmap 6.0.8, also defaulting to None): the star-resampled bootstrap CI for
+        `recall_downweighted` (`bootstrap_weighted_recall_ci`) and the NEW fine-grained coverage
+        measure -- a DIFFERENT, more granular quantity from `min_fraction_to_exclude`'s retained
+        gap-touching fraction, never conflated with it (see `gap_recall_impact.py`'s module
+        docstring)."""
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO gap_recall_impact_checks (detector_name, seed, "
@@ -2118,9 +2146,10 @@ class EvolutionStore:
                 " bootstrap_ci_high, verdict, n_affected, n_unaffected, n_recovered_affected, "
                 " n_recovered_unaffected, recovery_rate_affected, recovery_rate_unaffected, "
                 " rate_difference, rate_difference_ci_low, rate_difference_ci_high, significant, "
-                " created_at) "
+                " recall_downweighted_ci_low, recall_downweighted_ci_high, mean_coverage_fraction, "
+                " n_rows_coverage_measured, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, ?, ?, ?, ?, ?)",
+                "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     detector_name,
                     seed,
@@ -2152,6 +2181,10 @@ class EvolutionStore:
                     rate_difference_ci_low,
                     rate_difference_ci_high,
                     None if significant is None else int(significant),
+                    recall_downweighted_ci_low,
+                    recall_downweighted_ci_high,
+                    mean_coverage_fraction,
+                    n_rows_coverage_measured,
                     datetime.now().isoformat(),
                 ),
             )

@@ -955,3 +955,48 @@ def test_score_rows_carries_the_three_factors():
     # "unmeasured" None must stay distinguishable in the archive.
     plain = score_rows(_recall_rows(True), 0.1, universe=[])
     assert plain.far_real is None and plain.far_penalty is None
+
+
+def test_fitness_module_has_no_coverage_or_duty_cycle_import():
+    """Roadmap 6.0.8 (duty-cycle/fractional transit-coverage model) boundary test, mirroring
+    `test_llm_prompts.py`'s AST import-check pattern: `fitness.py` (and, transitively, everything
+    it feeds -- `promotion_gate.py`, `evolution/loop.py`, `funnel.py`) must never import the
+    reporting-only coverage/duty-cycle machinery this phase built
+    (`data/quality_gaps.py`, `evolution/gap_recall_impact.py`,
+    `evaluation/completeness_regimes.py`). Per roadmap 6.0.8's explicit non-goal: no coverage/
+    `N_eff` field may reach `archive`/`candidate_metrics`, and the read-only direction
+    (`gap_recall_impact.py` reads from `fitness.py`, never the reverse) must be preserved.
+
+    Two checks: (1) a structural AST import check, same as `test_llm_prompts.py`'s tripwires; (2)
+    a source-text identifier scan for `coverage`/`duty_cycle`/`n_effective`, since a bare numeric
+    leak (a coverage-derived float threaded in without an import) would not be caught by (1) alone
+    -- this is the KNOWN RESIDUAL GAP those tripwires' own docstrings already document, applied
+    here too."""
+    import ast
+    import inspect
+
+    from meridia.evolution import fitness as fitness_module
+
+    source = inspect.getsource(fitness_module)
+    tree = ast.parse(source)
+    imported_modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.append(node.module)
+
+    forbidden_modules = ("quality_gaps", "gap_recall_impact", "completeness_regimes")
+    for forbidden in forbidden_modules:
+        assert not any(forbidden in name for name in imported_modules), (
+            f"fitness.py must never import a module matching {forbidden!r} -- found: "
+            f"{[n for n in imported_modules if forbidden in n]}"
+        )
+
+    lowered_source = source.lower()
+    for identifier in ("coverage", "duty_cycle", "n_effective"):
+        assert identifier not in lowered_source, (
+            f"fitness.py must never contain the identifier {identifier!r} -- roadmap 6.0.8's "
+            "coverage/duty-cycle reporting machinery must stay out of the fitness/promotion-gate "
+            "boundary entirely"
+        )

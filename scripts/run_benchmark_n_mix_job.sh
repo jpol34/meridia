@@ -15,7 +15,7 @@
 #     reference_cache rows (fails fast with the CLI's own "run tls-correlation-check first"
 #     message on a cache miss -- never triggers a fresh funnel/benchmark pass), then pays one
 #     FITS-read + one `clean_light_curve` pass per UNIQUE star in scope (via
-#     `build_gap_lookup_for_rows`) to compute each row's transit-gap overlap fresh. Same per-star
+#     `build_coverage_lookup_for_rows`) to compute each row's transit-gap overlap fresh. Same per-star
 #     cost, same reason -- see that function's docstring. Read in full for this change: it is pure
 #     read/compute against the FITS/star cache (CacheManifest lookups only) and touches evolve.db
 #     only via `EvolutionStore.init_schema()` (idempotent schema DDL, not a data write) -- it never
@@ -32,7 +32,7 @@
 #     numbers, via `--json-out`, not just the printed text) plus the raw per-detector logs to
 #     NMIX_RESULTS_TAG -- same shape as BENCHMARK_RESULTS_TAG.
 #
-# Detector cost note: `build_gap_lookup_for_rows`'s output (the population MIX) is a function of
+# Detector cost note: `build_coverage_lookup_for_rows`'s output (the population MIX) is a function of
 # (tic_id, sector, seed, case, injected_rp_rs) only -- it does NOT depend on which detector's rows
 # you feed it. So running multiple NMIX_DETECTORS re-pays the full per-star FITS/clean_light_curve
 # cost for an IDENTICAL population-mix result each time; only `recovery_rate`/`tau` differ across
@@ -113,7 +113,7 @@ if [ ! -f "${CACHE_DIR}/${DATASET_MANIFEST}" ]; then
 fi
 
 # --- 4. Star cache: optional prebuilt FITS asset, then prewarm (validation split only) -----------
-# `build_gap_lookup_for_rows` reads real light-curve data per star. The cached val_raw_rows this
+# `build_coverage_lookup_for_rows` reads real light-curve data per star. The cached val_raw_rows this
 # command reads are validation-split only (stage3_rows_for_trusted_detector/
 # _baseline_control_rows both default to SplitName.VALIDATION), so validation-only prewarm is
 # correct and cheaper than dev+validation -- unlike gap-recall-impact/benchmark's own prewarm,
@@ -154,7 +154,9 @@ for DETECTOR in ${NMIX_DETECTORS}; do
     # Acceptance-criterion warning (non-fatal, NOT a gate -- the CLI itself exits 0 either way):
     # a large n_rows_no_n_data relative to n_rows_total is the signature of a broken star-cache/
     # sector join, and would otherwise upload a silently-degenerate report. Checked on the
-    # nominal-basis overall scope only, as a smoke signal for a human reading the log.
+    # overall scope, as a smoke signal for a human reading the log. Roadmap 6.0.8 replaced the old
+    # two-basis ("nominal"/"gap-corrected") report shape with a single-basis N_eff report -- there
+    # is now one "overall" key at the report's top level, not one per basis.
     python - "${PART_JSON}" "${DETECTOR}" <<'PYEOF' || true
 import json
 import sys
@@ -162,7 +164,7 @@ import sys
 path, detector = sys.argv[1:3]
 with open(path) as f:
     report = json.load(f)
-overall = report["nominal"]["overall"]
+overall = report["overall"]
 total = overall["n_rows_total"]
 no_n_data = overall["n_rows_no_n_data"]
 if total == 0:

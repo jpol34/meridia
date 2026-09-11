@@ -7,8 +7,10 @@ from meridia.data.quality_gaps import (
     PIPELINE_EFFECTIVE_BITMASK,
     QualityGapIntervals,
     compute_quality_gap_intervals,
-    compute_transit_gap_overlap,
+    compute_transit_coverage,
     run_quality_gap_check_for_star,
+    window_coverage_fraction,
+    window_gap_overlap_duration,
 )
 
 # --- compute_quality_gap_intervals --------------------------------------------------------------
@@ -102,7 +104,7 @@ def test_compute_quality_gap_intervals_bitmask_selectivity():
     assert len(gaps_narrow.gap_start_times) == 0
 
 
-# --- compute_transit_gap_overlap ----------------------------------------------------------------
+# --- window_gap_overlap_duration / window_coverage_fraction -------------------------------------
 
 
 def _gaps_with_one_interval(start: float, end: float) -> QualityGapIntervals:
@@ -116,9 +118,48 @@ def _gaps_with_one_interval(start: float, end: float) -> QualityGapIntervals:
     )
 
 
-def test_compute_transit_gap_overlap_transit_far_from_gap_not_overlapping():
+def test_window_gap_overlap_duration_no_overlap_is_zero():
     gaps = _gaps_with_one_interval(50.0, 51.0)
-    result = compute_transit_gap_overlap(
+    assert window_gap_overlap_duration(gaps, 0.0, 10.0) == pytest.approx(0.0)
+
+
+def test_window_gap_overlap_duration_partial_overlap():
+    gaps = _gaps_with_one_interval(4.5, 5.5)
+    # Window [4.9, 5.1] sits entirely inside the gap -- overlap == the window's own width.
+    assert window_gap_overlap_duration(gaps, 4.9, 5.1) == pytest.approx(0.2)
+    # Window straddling only the gap's right edge: [5.2, 6.0] overlaps [5.2, 5.5] == 0.3 days.
+    assert window_gap_overlap_duration(gaps, 5.2, 6.0) == pytest.approx(0.3)
+
+
+def test_window_coverage_fraction_full_gap_is_zero_coverage():
+    gaps = _gaps_with_one_interval(4.9, 5.1)
+    assert window_coverage_fraction(gaps, 4.9, 5.1) == pytest.approx(0.0)
+
+
+def test_window_coverage_fraction_no_gap_is_full_coverage():
+    gaps = _gaps_with_one_interval(50.0, 51.0)
+    assert window_coverage_fraction(gaps, 0.0, 10.0) == pytest.approx(1.0)
+
+
+def test_window_coverage_fraction_half_covered_is_one_half():
+    gaps = _gaps_with_one_interval(5.0, 5.1)  # covers exactly half of [4.9, 5.1]
+    assert window_coverage_fraction(gaps, 4.9, 5.1) == pytest.approx(0.5)
+
+
+def test_window_coverage_fraction_degenerate_window_is_none_not_zero():
+    """[Regression discipline] A zero/negative-width window has no coverage fraction to measure --
+    must be None, never 0.0 (which would read as "fully gap-affected", a different, false claim)."""
+    gaps = _gaps_with_one_interval(50.0, 51.0)
+    assert window_coverage_fraction(gaps, 5.0, 5.0) is None
+    assert window_coverage_fraction(gaps, 5.0, 4.9) is None
+
+
+# --- compute_transit_coverage -------------------------------------------------------------------
+
+
+def test_compute_transit_coverage_transit_far_from_gap_full_coverage():
+    gaps = _gaps_with_one_interval(50.0, 51.0)
+    result = compute_transit_coverage(
         gaps,
         observation_start_btjd=0.0,
         observation_end_btjd=10.0,
@@ -128,14 +169,17 @@ def test_compute_transit_gap_overlap_transit_far_from_gap_not_overlapping():
         case_label="weak",
         rp_rs=0.025,
     )
-    assert result.n_transits_observed == 1
-    assert result.n_transits_overlapping_gap == 0
-    assert result.fraction_transits_affected == pytest.approx(0.0)
+    assert result.n_epochs == 1
+    assert result.n_epochs_touching_gap_window == 0
+    assert result.n_effective_transits == pytest.approx(1.0)
+    assert result.mean_coverage_fraction == pytest.approx(1.0)
+    assert result.n_epochs_with_any_coverage == 1
+    assert result.n_epochs_unmeasurable == 0
 
 
-def test_compute_transit_gap_overlap_transit_inside_gap_overlapping():
+def test_compute_transit_coverage_transit_inside_gap_zero_coverage():
     gaps = _gaps_with_one_interval(4.9, 5.1)
-    result = compute_transit_gap_overlap(
+    result = compute_transit_coverage(
         gaps,
         observation_start_btjd=0.0,
         observation_end_btjd=10.0,
@@ -145,21 +189,25 @@ def test_compute_transit_gap_overlap_transit_inside_gap_overlapping():
         case_label="weak",
         rp_rs=0.025,
     )
-    assert result.n_transits_observed == 1
-    assert result.n_transits_overlapping_gap == 1
-    assert result.fraction_transits_affected == pytest.approx(1.0)
+    assert result.n_epochs == 1
+    assert result.n_epochs_touching_gap_window == 1
+    assert result.n_effective_transits == pytest.approx(0.0)
+    assert result.mean_coverage_fraction == pytest.approx(0.0)
+    assert result.n_epochs_with_any_coverage == 0
 
 
-def test_compute_transit_gap_overlap_boundary_exactly_at_threshold_is_inclusive():
-    """Pin down the inclusive/exclusive convention at exactly threshold*duration from a gap edge:
-    a window edge landing EXACTLY on a gap edge counts as overlapping (inclusive)."""
+def test_compute_transit_coverage_boundary_exactly_at_threshold_is_inclusive():
+    """Pin down the inclusive/exclusive convention at exactly threshold*duration from a gap edge,
+    for the RETAINED `n_epochs_touching_gap_window` count -- unchanged from the old
+    `compute_transit_gap_overlap` behavior: a window edge landing EXACTLY on a gap edge counts as
+    overlapping (inclusive)."""
     duration = 0.1
     threshold = 2.0  # half_window = threshold * duration = 0.2
     t0 = 5.0
     # Window is [t0 - half_window, t0 + half_window] = [4.8, 5.2]. Place the gap so its start is
     # EXACTLY at the window's right edge (5.2) -- the inclusive boundary case.
     gaps = _gaps_with_one_interval(5.2, 5.3)
-    result = compute_transit_gap_overlap(
+    result = compute_transit_coverage(
         gaps,
         observation_start_btjd=0.0,
         observation_end_btjd=10.0,
@@ -170,11 +218,11 @@ def test_compute_transit_gap_overlap_boundary_exactly_at_threshold_is_inclusive(
         rp_rs=0.025,
         overlap_threshold_transit_durations=threshold,
     )
-    assert result.n_transits_overlapping_gap == 1  # inclusive: edge-touching counts as overlap
+    assert result.n_epochs_touching_gap_window == 1  # inclusive: edge-touching counts
 
-    # Move the gap just barely past the boundary -- must now NOT overlap.
+    # Move the gap just barely past the boundary -- must now NOT touch.
     gaps_just_past = _gaps_with_one_interval(5.2 + 1e-6, 5.3)
-    result_just_past = compute_transit_gap_overlap(
+    result_just_past = compute_transit_coverage(
         gaps_just_past,
         observation_start_btjd=0.0,
         observation_end_btjd=10.0,
@@ -185,12 +233,12 @@ def test_compute_transit_gap_overlap_boundary_exactly_at_threshold_is_inclusive(
         rp_rs=0.025,
         overlap_threshold_transit_durations=threshold,
     )
-    assert result_just_past.n_transits_overlapping_gap == 0
+    assert result_just_past.n_epochs_touching_gap_window == 0
 
 
-def test_compute_transit_gap_overlap_multiple_transits_mixed_fraction():
-    gaps = _gaps_with_one_interval(19.9, 20.1)  # overlaps only the transit at epoch 20
-    result = compute_transit_gap_overlap(
+def test_compute_transit_coverage_multiple_transits_mixed_coverage():
+    gaps = _gaps_with_one_interval(19.9, 20.1)  # touches only the transit at epoch 20
+    result = compute_transit_coverage(
         gaps,
         observation_start_btjd=0.0,
         observation_end_btjd=35.0,
@@ -200,16 +248,19 @@ def test_compute_transit_gap_overlap_multiple_transits_mixed_fraction():
         case_label="weak",
         rp_rs=0.025,
     )
-    assert result.n_transits_observed == 4
-    assert result.n_transits_overlapping_gap == 1
-    assert result.fraction_transits_affected == pytest.approx(0.25)
+    assert result.n_epochs == 4
+    assert result.n_epochs_touching_gap_window == 1
+    # Epoch 20's window [19.975, 20.025] is fully inside the gap [19.9, 20.1] -> c=0.0; the other
+    # three epochs are untouched -> c=1.0 each. N_eff = 0+1+1+1 = 3.0.
+    assert result.n_effective_transits == pytest.approx(3.0)
+    assert result.mean_coverage_fraction == pytest.approx(0.75)
 
 
-def test_compute_transit_gap_overlap_t0_before_observation_start_correct_epoch_enumeration():
+def test_compute_transit_coverage_t0_before_observation_start_correct_epoch_enumeration():
     """t0_btjd preceding observation_start_btjd (sample_base_params allows this) must not cause
     an off-by-one in which epochs get enumerated."""
     gaps = _gaps_with_one_interval(1000.0, 1001.0)  # far away -- no overlap expected
-    result = compute_transit_gap_overlap(
+    result = compute_transit_coverage(
         gaps,
         observation_start_btjd=100.0,
         observation_end_btjd=125.0,
@@ -220,12 +271,15 @@ def test_compute_transit_gap_overlap_t0_before_observation_start_correct_epoch_e
         rp_rs=0.025,
     )
     # Epochs from t0=-5, period=10: ..., 95, 105, 115, 125, 135, ... Within [100, 125]: 105, 115, 125.
-    assert result.n_transits_observed == 3
+    assert result.n_epochs == 3
 
 
-def test_compute_transit_gap_overlap_zero_observed_transits_fraction_is_none_not_zero():
+def test_compute_transit_coverage_zero_observed_transits_is_none_not_zero():
+    """[None-not-zero regression] No enumerated epochs at all -- `n_effective_transits`/
+    `mean_coverage_fraction` must be None, never 0.0 (0.0 would read as "observed but fully
+    gap-affected", a different, false claim from "nothing was ever observed")."""
     gaps = _gaps_with_one_interval(1000.0, 1001.0)
-    result = compute_transit_gap_overlap(
+    result = compute_transit_coverage(
         gaps,
         observation_start_btjd=0.0,
         observation_end_btjd=5.0,
@@ -235,9 +289,87 @@ def test_compute_transit_gap_overlap_zero_observed_transits_fraction_is_none_not
         case_label="weak",
         rp_rs=0.025,
     )
-    assert result.n_transits_observed == 0
-    assert result.n_transits_overlapping_gap == 0
-    assert result.fraction_transits_affected is None
+    assert result.n_epochs == 0
+    assert result.n_epochs_touching_gap_window == 0
+    assert result.n_effective_transits is None
+    assert result.mean_coverage_fraction is None
+
+
+def test_full_coverage_reproduces_the_old_gap_corrected_count():
+    """c_i == 1.0 for every epoch (no gaps at all) => N_eff == n_epochs exactly -- the model's
+    reduction to a plain epoch count in the gap-free limit."""
+    gaps = QualityGapIntervals(
+        bitmask=PIPELINE_EFFECTIVE_BITMASK,
+        n_cadences_total=100,
+        n_cadences_excluded=0,
+        gap_start_times=np.array([]),
+        gap_end_times=np.array([]),
+        total_gap_days=0.0,
+    )
+    result = compute_transit_coverage(
+        gaps,
+        observation_start_btjd=0.0,
+        observation_end_btjd=35.0,
+        t0_btjd=0.0,
+        period_days=10.0,  # epochs at 0, 10, 20, 30
+        duration_days=0.05,
+        case_label="weak",
+        rp_rs=0.025,
+    )
+    assert result.n_effective_transits == pytest.approx(float(result.n_epochs))
+    assert result.n_epochs == 4
+
+
+def test_coverage_fraction_scales_snr_as_sqrt_not_depth():
+    """Direct test for the depth-vs-SNR conflation risk (roadmap 6.0.8): half of one epoch's
+    in-transit window removed by a gap -> c_i == 0.5, and sqrt(N_eff)'s ratio against the
+    full-coverage case is sqrt(0.5) ~= 0.707 -- a pure SNR/point-count effect. No depth/`rp_rs`
+    field is altered anywhere by this computation."""
+    import math
+
+    duration = 0.1
+    t0 = 5.0
+    # Gap covers exactly the first half of the transit window [t0-0.05, t0+0.05) -> [4.95, 5.0).
+    gaps = _gaps_with_one_interval(4.95, 5.0)
+    result = compute_transit_coverage(
+        gaps,
+        observation_start_btjd=0.0,
+        observation_end_btjd=10.0,
+        t0_btjd=t0,
+        period_days=100.0,
+        duration_days=duration,
+        case_label="weak",
+        rp_rs=0.025,
+    )
+    assert result.epoch_coverage_fractions == [pytest.approx(0.5)]
+    assert result.n_effective_transits == pytest.approx(0.5)
+    assert result.rp_rs == pytest.approx(0.025)  # depth untouched by the coverage computation
+
+    full_coverage_n_eff = 1.0  # a fully-covered single epoch
+    ratio = math.sqrt(result.n_effective_transits) / math.sqrt(full_coverage_n_eff)
+    assert ratio == pytest.approx(math.sqrt(0.5))
+
+
+def test_unmeasurable_coverage_is_none_never_zero_or_one():
+    """A degenerate (zero-duration) transit window is UNMEASURABLE, not 0.0 or 1.0 coverage --
+    `n_epochs_unmeasurable` must count it and it must not contribute to
+    `epoch_coverage_fractions`/`n_effective_transits`."""
+    gaps = _gaps_with_one_interval(50.0, 51.0)
+    result = compute_transit_coverage(
+        gaps,
+        observation_start_btjd=0.0,
+        observation_end_btjd=10.0,
+        t0_btjd=5.0,
+        period_days=100.0,
+        duration_days=0.0,  # degenerate: half_duration == 0 -> a zero-width window every epoch
+        case_label="weak",
+        rp_rs=0.025,
+    )
+    assert result.n_epochs == 1
+    assert result.n_epochs_unmeasurable == 1
+    assert result.epoch_coverage_fractions == []
+    assert result.n_effective_transits is None
+    assert result.mean_coverage_fraction is None
 
 
 # --- run_quality_gap_check_for_star (gap-interval-only, post PR #110/#112 redesign) --------------

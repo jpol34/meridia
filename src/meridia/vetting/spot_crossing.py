@@ -67,6 +67,12 @@ is only ever *supporting* detail in `reason` -- `flagged_as_spot_like` requires 
 rotation-consistency evidence (usable rotation period + dip timescale, amplitude and rotational
 phase all consistent with a spot feature). Asymmetry alone never flags anything.
 
+NOTE (roadmap 6.0.8): `_side_is_gapped` below is an independent implementation of "is this side
+gapped," NOT a caller of `evolution/gap_recall_impact.py::build_coverage_lookup_for_rows` -- it
+also checks `MAX_INTERNAL_GAP_CADENCES`, which the continuous coverage-fraction model in
+`data/quality_gaps.py::window_coverage_fraction` does not. A future unification target, not done
+in this change.
+
 ROADMAP ITEM 6.0.3(a) -- PIXEL-LEVEL CENTROID / DIFFERENCE-IMAGING CHECK -- DELIBERATELY NOT BUILT
 --------------------------------------------------------------------------------------------------
 Roadmap item 6.0.3 pairs the check implemented here with a pixel-level centroid /

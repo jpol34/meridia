@@ -37,7 +37,7 @@ docstrings would assume. `PIPELINE_EFFECTIVE_BITMASK` is this module's PRIMARY, 
 pipeline runs.
 
 QUARANTINE INVARIANT (same pattern as `evolution/tls_correlation.py`'s module docstring): nothing
-this module computes -- `QualityGapIntervals`, `TransitGapOverlapResult`, any of their fields, or
+this module computes -- `QualityGapIntervals`, `TransitCoverageResult`, any of their fields, or
 any intermediate value computed here -- may ever be formatted into `diagnostic_metadata_notes` or
 any other prompt-facing string list, or otherwise reach `src/meridia/llm/prompts.py` in any form.
 This module's output is operator-facing only: `run_health.py`, the `meridia quality-gap-check`
@@ -46,6 +46,34 @@ prompt path is not. `tests/test_llm_prompts.py` enforces the import side of this
 that `prompts.py` never imports this module), same structural defense as the TLS-correlation
 quarantine, with the same documented residual gap (a pre-formatted string crossing the module
 boundary as inert data).
+
+DUTY-CYCLE / FRACTIONAL COVERAGE MODEL (2026-09, roadmap 6.0.8): replaces the old binary "does this
+transit epoch's window touch a gap at all" usable/not-usable call
+(`TransitGapOverlapResult`/`compute_transit_gap_overlap`, both now removed) with a continuous
+per-epoch coverage fraction, computed via `window_coverage_fraction`/`compute_transit_coverage`.
+Per epoch `i`, over its in-transit window `[epoch_i - D/2, epoch_i + D/2]`:
+`overlap_i` = total duration that window shares with the union of quality-mask gap intervals;
+`c_i = clamp(1 - overlap_i / D, 0, 1)`, pure interval arithmetic, no cadence counting; `N_eff =
+sum(c_i)`. `N_eff` is defined so `sqrt(N_eff)` is the relative SNR versus a fully-sampled star
+(since `MES ~ sqrt(sum of in-transit points)`, and for near-uniform per-star cadence, time-coverage
+fraction is a direct proxy for point-count fraction). The sqrt only ever appears when converting
+`N_eff` to an SNR statement -- it never appears in bucketing arithmetic, and `c_i` never multiplies
+a depth anywhere.
+
+Coverage is computed from gap INTERVALS (`QualityGapIntervals`), not by counting cadences against
+`time_clean`: NaN-flux removal and sigma-clipping (`preprocessing/clean.py`'s
+`remove_nans`/`remove_outliers`, which produce `time_clean`) are a separate exclusion mechanism from
+the quality-mask gaps this model is about, and counting against `time_clean` would silently fold
+sigma-clipping noise into the coverage number. No `cadence_days`/`median_cadence_days` plumbing is
+needed for this reason.
+
+RETAINED, UNCHANGED: the old `+/-2*duration` "touches a gap" test (`_overlaps_any_gap`) and its
+resulting per-epoch count, now named `n_epochs_touching_gap_window` on `TransitCoverageResult` --
+this is the near-gap *systematics* signal (momentum-dump ramps, scattered light), a DIFFERENT
+quantity from the fine-grained coverage fraction above, and the one
+`evolution/gap_recall_impact.py::_exclude_gap_affected`/`_downweighted_recall` already calibrate
+their `0.5` threshold and weighting against. Those two functions must keep reading this retained
+quantity, not the new coverage fraction -- see that module's docstring.
 """
 
 from __future__ import annotations
@@ -218,13 +246,20 @@ def compute_quality_gap_intervals(
 
 
 @dataclass
-class TransitGapOverlapResult:
-    case_label: str  # which DEFAULT_CASES tier this duration/overlap result is for
+class TransitCoverageResult:
+    case_label: str  # which DEFAULT_CASES tier this coverage result is for
     rp_rs: float
     duration_days: float
-    n_transits_observed: int
-    n_transits_overlapping_gap: int
-    fraction_transits_affected: float | None  # None (not 0.0) when n_transits_observed == 0
+    n_epochs: int
+    epoch_coverage_fractions: list[float]  # c_i per measurable epoch, in epoch order
+    n_effective_transits: float | None  # N_eff = sum(c_i); None (not 0.0) when no epoch measurable
+    mean_coverage_fraction: float | None  # None (not 0.0) when no epoch measurable
+    n_epochs_with_any_coverage: int  # epochs with c_i > 0
+    n_epochs_unmeasurable: int  # epochs whose window_coverage_fraction returned None (hi<=lo)
+    n_epochs_touching_gap_window: int  # RETAINED, unchanged: the old +/-2*duration "touches a gap"
+    # count (`_overlaps_any_gap`) -- a different, coarser quantity from the coverage fractions
+    # above; see the module docstring's "RETAINED, UNCHANGED" note for why this must not be
+    # repointed at the fine-grained coverage measure.
     overlap_threshold_transit_durations: float
 
 
@@ -263,7 +298,35 @@ def _overlaps_any_gap(window_start: float, window_end: float, gaps: QualityGapIn
     return False
 
 
-def compute_transit_gap_overlap(
+def window_gap_overlap_duration(gaps: QualityGapIntervals, lo: float, hi: float) -> float:
+    """Total duration (days) that `[lo, hi]` shares with the union of `gaps`' intervals -- pure
+    interval arithmetic, reusing the same interval representation `_overlaps_any_gap` already
+    walks, but returning a continuous overlap duration rather than a boolean touch/no-touch call.
+    `compute_quality_gap_intervals` merges adjacent excluded cadences into one interval per run, so
+    gap intervals never overlap each other -- summing per-interval overlap here is therefore exact
+    (no double-counting from overlapping gap intervals)."""
+    total = 0.0
+    for gap_start, gap_end in zip(gaps.gap_start_times, gaps.gap_end_times, strict=False):
+        overlap = min(hi, gap_end) - max(lo, gap_start)
+        if overlap > 0.0:
+            total += overlap
+    return total
+
+
+def window_coverage_fraction(gaps: QualityGapIntervals, lo: float, hi: float) -> float | None:
+    """`clamp(1 - overlap/(hi-lo), 0, 1)` -- the fraction of window `[lo, hi]` NOT covered by a
+    quality-mask gap, via `window_gap_overlap_duration`. Returns `None` -- never `0.0` -- when
+    `hi <= lo` (a degenerate/zero-width window has no coverage fraction to measure), matching the
+    existing `None`-is-not-zero discipline already used for `fraction_transits_affected`-style
+    fields elsewhere in this module."""
+    width = hi - lo
+    if width <= 0.0:
+        return None
+    overlap = window_gap_overlap_duration(gaps, lo, hi)
+    return max(0.0, min(1.0, 1.0 - overlap / width))
+
+
+def compute_transit_coverage(
     gaps: QualityGapIntervals,
     observation_start_btjd: float,
     observation_end_btjd: float,
@@ -273,31 +336,58 @@ def compute_transit_gap_overlap(
     case_label: str,
     rp_rs: float,
     overlap_threshold_transit_durations: float = DEFAULT_OVERLAP_THRESHOLD_TRANSIT_DURATIONS,
-) -> TransitGapOverlapResult:
+) -> TransitCoverageResult:
     """Enumerates transit epochs `t0_btjd + n*period_days` falling within
-    [observation_start_btjd, observation_end_btjd], then checks whether each epoch's window
-    [epoch - threshold*duration, epoch + threshold*duration] overlaps ANY gap interval (interval
-    overlap, inclusive at the boundary -- see `_overlaps_any_gap`)."""
+    [observation_start_btjd, observation_end_btjd], then computes TWO independent per-epoch
+    measurements against `gaps`:
+
+    1. The continuous coverage fraction `c_i = window_coverage_fraction(gaps, epoch - D/2, epoch +
+       D/2)` (D = `duration_days`) for every epoch -- `N_eff = sum(c_i)` over the epochs where `c_i`
+       is measurable. `N_eff` is defined so `sqrt(N_eff)` is the relative SNR versus a fully-sampled
+       star (MES ~ sqrt(number of in-transit points), and time-coverage fraction proxies point-count
+       fraction for near-uniform per-star cadence). The sqrt only ever appears when converting
+       `N_eff` to an SNR statement -- it never appears in bucketing arithmetic, and `c_i` never
+       multiplies a depth anywhere.
+    2. The RETAINED, UNCHANGED `+/-threshold*duration` "touches a gap at all" test
+       (`_overlaps_any_gap`), counted into `n_epochs_touching_gap_window` -- a coarser, near-gap
+       systematics signal, a different quantity from (1); see the module docstring."""
     epochs = _enumerate_transit_epochs(
         t0_btjd, period_days, observation_start_btjd, observation_end_btjd
     )
+    half_duration = duration_days / 2.0
     half_window = overlap_threshold_transit_durations * duration_days
 
-    n_overlapping = 0
+    epoch_coverage_fractions: list[float] = []
+    n_unmeasurable = 0
+    n_touching = 0
     for epoch in epochs:
+        coverage = window_coverage_fraction(gaps, epoch - half_duration, epoch + half_duration)
+        if coverage is None:
+            n_unmeasurable += 1
+        else:
+            epoch_coverage_fractions.append(coverage)
         if _overlaps_any_gap(epoch - half_window, epoch + half_window, gaps):
-            n_overlapping += 1
+            n_touching += 1
 
-    n_observed = len(epochs)
-    fraction = (n_overlapping / n_observed) if n_observed > 0 else None
+    if epoch_coverage_fractions:
+        n_effective_transits = sum(epoch_coverage_fractions)
+        mean_coverage_fraction = n_effective_transits / len(epoch_coverage_fractions)
+    else:
+        n_effective_transits = None
+        mean_coverage_fraction = None
+    n_with_any_coverage = sum(1 for c in epoch_coverage_fractions if c > 0.0)
 
-    return TransitGapOverlapResult(
+    return TransitCoverageResult(
         case_label=case_label,
         rp_rs=rp_rs,
         duration_days=duration_days,
-        n_transits_observed=n_observed,
-        n_transits_overlapping_gap=n_overlapping,
-        fraction_transits_affected=fraction,
+        n_epochs=len(epochs),
+        epoch_coverage_fractions=epoch_coverage_fractions,
+        n_effective_transits=n_effective_transits,
+        mean_coverage_fraction=mean_coverage_fraction,
+        n_epochs_with_any_coverage=n_with_any_coverage,
+        n_epochs_unmeasurable=n_unmeasurable,
+        n_epochs_touching_gap_window=n_touching,
         overlap_threshold_transit_durations=overlap_threshold_transit_durations,
     )
 
