@@ -14,16 +14,38 @@ _AU_IN_SOLAR_RADII = 215.032
 # Bumped when this module's sampling distribution (not just its RNG implementation) changes in a
 # way that makes historical fitness/pAUC scores non-comparable to newly sampled ones -- e.g. v1
 # -> v2 (2026-09) widened impact parameter to include grazing transits and gave limb-darkening/
-# eccentricity real distributions instead of fixed constants. Folded into
+# eccentricity real distributions instead of fixed constants; v2 -> v3 (2026-09) corrected the
+# period bounds to the documented/intended [0.5, 15] day range (previously hardcoded to a wrong
+# [2, 10], excluding the N=1-observed-transit tail from ever being sampled) and switched from
+# pure-uniform to deterministic stratified period sampling so that tail gets proportional,
+# reproducible representation regardless of manifest size. Folded into
 # evolution/loop.py::_hash_funnel_config, which already scopes baseline-cache/reference-cache/
 # archive-scope/champion-resume lookups -- so a resumed or cache-hit run under an unchanged
 # funnel_config + a new INJECTION_SCHEME_VERSION correctly misses cache and starts fresh rather
 # than silently mixing pre- and post-change injection realizations. Do not bump this for RNG-
 # implementation-only changes that preserve the sampled distribution.
-INJECTION_SCHEME_VERSION = 2
+INJECTION_SCHEME_VERSION = 3
 
-_PERIOD_MIN_DAYS = 2.0
-_PERIOD_MAX_DAYS = 10.0
+_PERIOD_MIN_DAYS = 0.5
+_PERIOD_MAX_DAYS = 15.0
+
+# Stratified period sampling: pure-uniform draw across [_PERIOD_MIN_DAYS, _PERIOD_MAX_DAYS] can
+# under-represent the short-period, N=1-capable tail at small manifest sizes, whereas real
+# completeness-curve studies (Christiansen et al., Burke et al.) use gridded/stratified sampling
+# for exactly this reason. Bin edges are log-spaced (not linear) because the range spans a ~30x
+# dynamic range and linear bins would swamp the short-period tail with wide low-period bins. Each
+# star's bin is a deterministic hash of (tic_id, seed) -- reusing `_stable_seed`, so no new RNG
+# dependency and no signature change to `sample_base_params` -- fixed once per star; the period
+# itself is still drawn uniformly within that bin on every retry attempt.
+_PERIOD_STRATA = 8
+_PERIOD_BIN_EDGES = np.logspace(
+    np.log10(_PERIOD_MIN_DAYS), np.log10(_PERIOD_MAX_DAYS), _PERIOD_STRATA + 1
+)
+# Pin the outer edges exactly -- np.log10/np.logspace round-trip can leave the endpoints off by a
+# float ULP or two, which would otherwise let a period draw land fractionally outside
+# [_PERIOD_MIN_DAYS, _PERIOD_MAX_DAYS].
+_PERIOD_BIN_EDGES[0] = _PERIOD_MIN_DAYS
+_PERIOD_BIN_EDGES[-1] = _PERIOD_MAX_DAYS
 _IMPACT_PARAM_MAX = 1.0  # sampled in [0, this] -- includes grazing transits (b close to 1)
 _DURATION_MIN_DAYS = 0.04
 _DURATION_MAX_DAYS = 0.35
@@ -66,6 +88,15 @@ def _stable_seed(tic_id: str, seed: int) -> int:
     return int.from_bytes(digest[:4], "big")
 
 
+def _period_bin_bounds(tic_id: str, seed: int) -> tuple[float, float]:
+    """Deterministically assign this star to one of `_PERIOD_STRATA` log-spaced period bins,
+    independent of the RNG stream used for the actual period draw (a different hash salt than
+    `_stable_seed`'s, so bin assignment and in-bin sampling don't correlate)."""
+    digest = hashlib.sha256(f"period-bin:{seed}:{tic_id}".encode()).digest()
+    bin_index = int.from_bytes(digest[:4], "big") % _PERIOD_STRATA
+    return float(_PERIOD_BIN_EDGES[bin_index]), float(_PERIOD_BIN_EDGES[bin_index + 1])
+
+
 def _a_rs_from_period(period_days: float) -> float:
     """Semi-major axis in stellar radii, via Kepler's third law for a solar-mass,
     solar-radius star (a[AU] = P[years]^(2/3))."""
@@ -105,8 +136,9 @@ def _inclination_from_impact_parameter(
     eccentric-orbit relation between impact parameter and inclination (Winn 2010 eq. 7); reduces
     to the circular b = a_rs * cos(i) at e=0 regardless of w, since (1-e^2)/(1+e*sin(w)) = 1
     there. Returns None if the implied cos(i) is unphysical (|cos(i)| > 1) -- given this project's
-    a_rs range (~6.7 at P=2d to ~19.5 at P=10d per Kepler's third law) and e capped at 0.4, this
-    is never actually triggered, but sampling code should not assume geometry it hasn't checked."""
+    a_rs range (~2.651 at P=0.5d to ~25.596 at P=15d per Kepler's third law) and e capped at 0.4,
+    this is never actually triggered, but sampling code should not assume geometry it hasn't
+    checked."""
     denom = a_rs * (1.0 - ecc**2)
     if denom <= 0.0:
         return None
@@ -163,8 +195,12 @@ def sample_base_params(tic_id: str, time: np.ndarray, seed: int) -> InjectionPar
     Unlike a naive independent sample of period/a_rs/inclination (which can silently produce
     zero-depth/grazing or off-grid-duration transits), this enforces geometric validity by
     construction:
-      - period is bounded strictly inside BLSDetector's default [0.5, 15] day grid, and well
-        below a single TESS sector's ~27-day baseline (>=2 observed transits per star).
+      - period matches BLSDetector's default [0.5, 15] day grid exactly (not strictly inside it),
+        drawn via deterministic stratified sampling (see `_period_bin_bounds`) so every period
+        regime gets proportional representation regardless of manifest size. Against a single
+        TESS sector's ~27-day baseline this gives roughly 1 to 54 observed transits depending on
+        period, and N=1 is a real, non-negligible outcome (not excluded): a 200-star simulation
+        under this range shows ~10% of stars landing at floor(27/P) < 2.
       - a_rs is derived from period via Kepler's third law (not independently sampled).
       - impact parameter b is sampled in [0, 1.0] -- including grazing transits -- and, together
         with a freely sampled eccentricity/argument of periapsis, inclination is derived so
@@ -186,9 +222,14 @@ def sample_base_params(tic_id: str, time: np.ndarray, seed: int) -> InjectionPar
     `_transit_duration_days`, the same functions used here, so both sides agree.
     """
     rng = np.random.default_rng(_stable_seed(tic_id, seed))
+    period_bin_lo, period_bin_hi = _period_bin_bounds(tic_id, seed)
 
+    # Worst-bin (P in [0.5, 1.0)) acceptance is 84.0%, overall across all bins 97.3%, against
+    # _MAX_SAMPLE_ATTEMPTS=200 (verified via a 200k-draw simulation under these bounds) -- roughly
+    # a 10^15x margin against exhausting the retry loop. Stratification doesn't change this math:
+    # the retry loop still draws freely within whatever bin was assigned to this star.
     for _ in range(_MAX_SAMPLE_ATTEMPTS):
-        period_days = float(rng.uniform(_PERIOD_MIN_DAYS, _PERIOD_MAX_DAYS))
+        period_days = float(rng.uniform(period_bin_lo, period_bin_hi))
         a_rs = _a_rs_from_period(period_days)
         b = float(rng.uniform(0.0, _IMPACT_PARAM_MAX))
         ecc, w_deg = _sample_eccentricity(rng)

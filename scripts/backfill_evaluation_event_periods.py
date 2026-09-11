@@ -27,6 +27,15 @@ this script against pre-scheme-v2 orphaned rows with post-scheme-v2 code install
 needed, pin/vendor the sampler logic that was live when those rows were created rather than trusting
 whatever `injection/sampling.py` currently contains.
 
+The v2 -> v3 (2026-09) bump is a STRICTLY WORSE case for this same hazard: unlike v1 -> v2, it
+changes the period draw ITSELF -- the bounds widened from the buggy `[2,10]` to the corrected
+`[0.5,15]` days and the draw switched from pure-uniform to deterministic stratified sampling. Every
+period this script would recompute for a pre-v3 row using the v3 sampler is drawn from a completely
+different distribution than what was actually injected, so this is not a "mismatched metadata"
+risk like v1 -> v2 -- it would silently substitute a WRONG period value, not just a period computed
+under slightly different rejection conditions. Never run this script against pre-v3 orphaned rows
+with post-v3 code installed.
+
 `recovered_period_days` is deliberately left NULL by this backfill -- it's the actual detector
 output from the ORIGINAL sandboxed run, which is genuinely unrecoverable after the fact (nothing
 else about it is deterministic/reconstructible), and it has no downstream consumer beyond display

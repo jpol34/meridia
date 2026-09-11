@@ -822,6 +822,13 @@ def compute_gap_recall_impact(
 # not on the old binary "usable/not usable" epoch counts -- see `quality_gaps.py`'s module
 # docstring for the model and its adversarial-review history.
 #
+# That PR #122 5.7%-62.3% figure is now INVALIDATED, not merely provisional: it was computed under
+# `injection/sampling.py`'s pre-fix `[2,10]` day period distribution, which structurally excluded
+# N=1 and under-represented N=2 relative to the documented/intended `[0.5,15]` day range that
+# sampler now actually draws from (v3, stratified -- see that module's version-history comment). A
+# re-run against the corrected sampler is the next (human-triggered) validation step; the figure
+# above should not be treated as a valid (even if loose) bound on the real picture.
+#
 # It reuses `_row_key` and the exact (tic_id, sector, seed, case) join this module's coverage
 # analysis already uses, `matched_fpr_threshold`/`_row_recovered` for the recovery outcome, and
 # `completeness_regimes.wilson_interval`/`stratum_label_for` for the bucketing and CI. It does NOT
