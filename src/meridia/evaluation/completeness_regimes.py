@@ -86,7 +86,22 @@ def wilson_interval(successes: int, n: int, z: float = _WILSON_Z_95) -> tuple[fl
     row-level Wilson interval is anti-conservative there and is labelled as such at every point it
     is printed. It is kept anyway as a cheap scale-of-noise indicator, exactly as
     `compute_gap_recall_impact` keeps `bootstrap_ci_baseline` as a cross-check rather than a claim.
+
+    Raises ValueError if `successes`/`n` are not integers (roadmap 6.0.8 guard): `phat = successes
+    / n` and the variance terms below silently understate variance for a non-integer `k`/`n` (a
+    proportion computed from a real-valued count, e.g. a coverage-weighted sum, is not what this
+    binomial formula models), so this is a fail-fast check rather than a silent miscalibration.
+    `bool` is rejected too (a `bool` is an `int` subclass in Python but is never a meaningful count
+    here).
     """
+    if isinstance(successes, bool) or isinstance(n, bool):
+        raise ValueError(f"successes/n must be plain integers, got bool: {successes!r}, {n!r}")
+    if not isinstance(successes, int) or not isinstance(n, int):
+        raise ValueError(
+            f"successes/n must be integers (non-integer k/n silently understates Wilson's "
+            f"variance) -- got successes={successes!r} ({type(successes).__name__}), "
+            f"n={n!r} ({type(n).__name__})"
+        )
     if n <= 0:
         return None
     phat = successes / n
@@ -96,7 +111,11 @@ def wilson_interval(successes: int, n: int, z: float = _WILSON_Z_95) -> tuple[fl
     return max(0.0, center - margin), min(1.0, center + margin)
 
 
-def stratum_label_for(n_observed_events: int) -> str:
+def stratum_label_for(n_observed_events: int | float) -> str:
+    """Widened from `int` to `int | float` (roadmap 6.0.8): `gap_recall_impact.py`'s N-mix report
+    now buckets on `N_eff` (a continuous coverage-weighted effective transit count), not a raw
+    epoch count, and this is the shared source of truth both callers bucket against. The
+    comparison itself (`<=`) is unchanged and works identically for either type."""
     return FEW_EVENT_LABEL if n_observed_events <= FEW_EVENT_MAX_N else MANY_EVENT_LABEL
 
 

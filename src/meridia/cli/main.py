@@ -926,35 +926,41 @@ def benchmark_n_mix_command(
         "structured numbers rather than only the text blob.",
     ),
 ) -> None:
-    """Roadmap 6.0.4: report this benchmark's own POPULATION MIX by observed-transit count -- what
-    fraction of injected case-rows sit at N<=2 (the few-transit regime, where the achievable
-    completeness ceiling is ~50-60%) vs N>=3 -- plus each bucket's recovery rate at the matched-FPR
-    threshold.
+    """Roadmap 6.0.4/6.0.8: report this benchmark's own POPULATION MIX by observed-transit count --
+    what fraction of injected case-rows sit in the few-transit regime (N_eff<=2, where the
+    achievable completeness ceiling is ~50-60%) vs many-transit (N_eff>=3) -- plus each bucket's
+    recovery rate at the matched-FPR threshold.
 
     This is the "calibrate" half of 6.0.4: everywhere else the fix is a caveat saying a figure is a
     mixed-N aggregate; this command says by how much. It does NOT restratify F(q) itself (an
     explicit non-goal -- a candidate's F(q) is averaged over many stars/cases/seeds spanning a
     range of N and has no single principled N to bucket by).
 
-    The few-transit share is reported as a BRACKET across two counting bases, not a single number:
-    "nominal" counts every enumerated transit epoch in the observation window (including epochs
-    whose window overlaps a quality-mask gap), "gap-corrected" subtracts those. On real data the
-    difference is large -- PR #110 found 76-79% of stars have >=50% of their observed transits
-    gap-affected -- so quoting only the nominal figure would materially understate the few-transit
-    share. See `evolution/gap_recall_impact.py::NOMINAL_BASIS`/`GAP_CORRECTED_BASIS`.
+    The few-transit share is reported as ONE CONTINUOUS NUMBER (roadmap 6.0.8), not a bracket: each
+    row's `N_eff` -- a coverage-weighted effective transit count from
+    `data/quality_gaps.py::compute_transit_coverage` (`N_eff = sum(c_i)`, `c_i` a per-epoch
+    coverage fraction against quality-mask gap intervals, `sqrt(N_eff)` the relative SNR versus a
+    fully-sampled star) -- replaces the original 6.0.4 report's two hardcoded counting extremes
+    ("nominal": every enumerated epoch, including gap-overlapping ones; "gap-corrected": those
+    epochs subtracted entirely), which on the real PR #122 production run bracketed the few-transit
+    share 5.7%-62.3% -- too wide to be a useful single number. See
+    `evolution/gap_recall_impact.py::compute_benchmark_n_mix`'s docstring for the model and
+    `data/quality_gaps.py`'s module docstring for why the fix is continuous coverage, not a
+    narrower bracket.
+
+    PROVISIONAL/UNCALIBRATED: validated against synthetic fixtures plus one production run
+    (seed=42, PR #122); not validated against a second independent seed or dataset. This is a
+    precision change (one number instead of a bracket), not an accuracy/calibration change -- no
+    calibrated absolute few-transit share is claimed.
 
     OFFLINE ANALYSIS. Reads only already-cached `baseline_cache`/`reference_cache` rows; never
     triggers a fresh funnel/benchmark pass, never downloads anything new. It does pay one FITS
     read + `clean_light_curve` per UNIQUE star in scope to recompute each row's transit geometry
     from that row's own real seed/injected_rp_rs -- the same per-star cost `gap-recall-impact`
     pays, and for the same reason (a persisted `quality_gap_checks` join cannot supply this: since
-    PR #114 that table stores no transit counts at all, and its older rows were single-seed).
-
-    NOT YET RUN AGAINST REAL PRODUCTION STATE as of the 6.0.4 PR: no `evolve.db` in this checkout
-    has the populated rows this needs, and populating them requires a real Railway run. The
-    computation is unit-tested against fixture data; the numbers are for a human to produce."""
+    PR #114 that table stores no transit counts at all, and its older rows were single-seed)."""
     from meridia.evolution.gap_recall_impact import (
-        build_gap_lookup_for_rows,
+        build_coverage_lookup_for_rows,
         compute_benchmark_n_mix,
         format_benchmark_n_mix_report,
     )
@@ -972,7 +978,7 @@ def benchmark_n_mix_command(
             store, detector, manifest_hash, seed, funnel_config_hash
         )
 
-        gap_lookup = build_gap_lookup_for_rows(
+        gap_lookup = build_coverage_lookup_for_rows(
             rows, cache_dir, log=lambda msg: typer.echo(msg, err=True)
         )
 
@@ -1055,7 +1061,7 @@ def gap_recall_impact_command(
     recall shift -- don't over-read this as universal."""
     from meridia.data.quality_gaps import DEFAULT_AGGREGATE_FLAG_FRACTION
     from meridia.evolution.gap_recall_impact import (
-        build_gap_lookup_for_rows,
+        build_coverage_lookup_for_rows,
         compute_gap_recall_impact,
     )
     from meridia.evolution.loop import _hash_funnel_config, _hash_manifest
@@ -1078,7 +1084,7 @@ def gap_recall_impact_command(
             store, detector, manifest_hash, seed, funnel_config_hash
         )
 
-        gap_lookup = build_gap_lookup_for_rows(
+        gap_lookup = build_coverage_lookup_for_rows(
             rows, cache_dir, log=lambda msg: typer.echo(msg, err=True)
         )
 
@@ -1147,6 +1153,24 @@ def gap_recall_impact_command(
                 f"n_affected={tier.n_affected} n_unaffected={tier.n_unaffected} "
                 f"significant={significant_s}"
             )
+            # Roadmap 6.0.8: recall_downweighted's own CI (previously had none), and the NEW
+            # fine-grained coverage measure -- a DIFFERENT, more granular quantity from the
+            # gap-touching fraction above, never conflated with it.
+            recall_dw_ci_s = (
+                "n/a"
+                if tier.recall_downweighted_ci is None
+                else f"[{tier.recall_downweighted_ci[0]:.3f},{tier.recall_downweighted_ci[1]:.3f}]"
+            )
+            mean_coverage_s = (
+                "n/a"
+                if tier.mean_coverage_fraction is None
+                else f"{tier.mean_coverage_fraction:.3f}"
+            )
+            typer.echo(
+                f"    recall_downweighted_ci={recall_dw_ci_s} "
+                f"mean_coverage_fraction={mean_coverage_s} "
+                f"n_rows_coverage_measured={tier.n_rows_coverage_measured}"
+            )
 
             store.insert_gap_recall_impact_check(
                 detector_name=stats.detector_name,
@@ -1187,6 +1211,14 @@ def gap_recall_impact_command(
                     None if tier.rate_difference_ci is None else tier.rate_difference_ci[1]
                 ),
                 significant=tier.significant,
+                recall_downweighted_ci_low=(
+                    None if tier.recall_downweighted_ci is None else tier.recall_downweighted_ci[0]
+                ),
+                recall_downweighted_ci_high=(
+                    None if tier.recall_downweighted_ci is None else tier.recall_downweighted_ci[1]
+                ),
+                mean_coverage_fraction=tier.mean_coverage_fraction,
+                n_rows_coverage_measured=tier.n_rows_coverage_measured,
             )
 
         # Roadmap 6.0.4: every recall figure this command prints is a mixed-N aggregate. Say so in
