@@ -207,8 +207,15 @@ try:
 except Exception:
     commit = ""
 
+# Explicit status field: a reader of this artifact must not have to infer "did every detector
+# fail" from an empty `reports_by_detector` dict looking identical to a genuinely empty scope
+# (found by /code-review) -- "all_detectors_failed" makes a total-failure run self-describing
+# rather than indistinguishable from a real (if degenerate) result on inspection alone.
+status = "all_detectors_failed" if not reports else "ok"
+
 envelope = {
     "nmix_run_id": run_id,
+    "status": status,
     "environment": {
         "railway_deployment_id": os.environ.get("RAILWAY_DEPLOYMENT_ID", ""),
         "railway_git_commit_sha": os.environ.get("RAILWAY_GIT_COMMIT_SHA", "") or commit,
@@ -222,7 +229,13 @@ envelope = {
 }
 with open(out_path, "w") as f:
     json.dump(envelope, f, indent=2, default=str)
-print(f"[run_benchmark_n_mix_job] merged report written to {out_path}")
+print(f"[run_benchmark_n_mix_job] merged report written to {out_path} (status={status})")
+if status != "ok":
+    print(
+        "[run_benchmark_n_mix_job] WARNING: every detector failed -- this artifact carries no "
+        "usable report, see the uploaded per-detector logs for the cache-miss/failure reason",
+        file=sys.stderr,
+    )
 PYEOF
 
 # --- 7. Upload report + logs to NMIX_RESULTS_TAG, never to evolve-state -------------------------
