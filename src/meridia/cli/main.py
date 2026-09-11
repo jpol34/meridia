@@ -916,6 +916,15 @@ def benchmark_n_mix_command(
     q: float = typer.Option(
         0.10, "--q", help="Matched-FPR quantile, same convention as fitness.py/selection.yaml"
     ),
+    json_out: Path | None = typer.Option(
+        None,
+        "--json-out",
+        help="Optional path to also dump the report as JSON (dataclasses.asdict(report), plain "
+        "str/int/float/None/list-of-dataclass fields only -- no encoder needed). Additive: the "
+        "human-readable text report above is always printed regardless of this flag. Exists so a "
+        "durable artifact (e.g. a Railway job uploading this to a results tag) can carry real "
+        "structured numbers rather than only the text blob.",
+    ),
 ) -> None:
     """Roadmap 6.0.4: report this benchmark's own POPULATION MIX by observed-transit count -- what
     fraction of injected case-rows sit at N<=2 (the few-transit regime, where the achievable
@@ -970,6 +979,12 @@ def benchmark_n_mix_command(
         report = compute_benchmark_n_mix(rows, gap_lookup, q, detector_name, seed)
         typer.echo("")
         typer.echo(format_benchmark_n_mix_report(report))
+        if json_out is not None:
+            import dataclasses
+
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            json_out.write_text(json.dumps(dataclasses.asdict(report), indent=2, default=str))
+            typer.echo(f"\nJSON report written to {json_out}")
     finally:
         store.close()
 
